@@ -29,7 +29,7 @@ Tauri desktop editor.
 | ChronoNode archive | ✅ `archive submit/verify` sends `X-API-Key` from `CHRONONODE_API_KEY` when set, updates manifest archive fields with content hash/pointer |
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages; restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
-| AI assistant | ⚠️ Library module (`src/ai/`) exists with tests; frontend panel is still a placeholder |
+| AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
 | Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
 | DormancyOracle | ✅ Validates, simulates, builds a verified artifact (`tests/golden/dormancy_oracle/`) and deployed to a local BaaLS node: `VerifySignature` calls `env.baals_verify_signature` via byte descriptors, `DecodeProof` folds its constant `proof_json` property, `If` guards `WriteStorage`. ChronoNode, Resurgence and dynamic proof JSON still need BaaLS host functions |
 
@@ -38,7 +38,7 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 280 tests passing
+cargo test --jobs 2                 # 281 tests passing
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
@@ -49,7 +49,12 @@ cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
 
 Desktop build verified via CDP (`--remote-debugging-port=9222`): editor renders,
 Registry → Node Packs loads through `get_node_packs`, production CSP blocks an
-injected inline script, no console errors.
+injected inline script, no console errors. The AI panel was also checked via
+CDP: dragging `Add` and `Write Storage` onto the canvas and clicking Analyze
+invokes `analyze_patterns` and renders the backend findings (`Unchecked
+Arithmetic`, `Missing Access Control`, `Integer Overflow` / CVE-2018-10299,
+`Access Control Bypass`, suggestions); Analyze on an empty graph shows the
+inline `role="alert"` message.
 
 ## Milestones
 
@@ -172,9 +177,17 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    by the compiler/back end, convert remaining graph node types, remaining
    text rules/type checker, keeping all existing test graphs green through the
    new core.
-8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
-   instead of placeholder UI data; keep AI pre-audit opt-in and outside the
-   signed pass/fail per the product plan.
+8. ✅ **Wire the AI assistant panel** — `AiAssistant`'s `PatternAnalysis` and
+   nested types serialize to JSON; the Tauri command `analyze_patterns` runs
+   the library `AiAssistant` on the graph and is registered in
+   `generate_handler!`. `AiAssistant.tsx` calls
+   `TauriService.analyzePatterns`, shows inline `role="alert"` errors instead
+   of placeholders, and labels the pre-audit as advisory and outside the signed
+   safety report (opt-in button; nothing leaves the app).
+   `tauriService.toBackendGraph` converts the canvas graph (React Flow node ids
+   / labels / `edges`) into `canvas.graph.v1` with deterministic UUIDs for
+   `analyze_patterns`, `validate_graph`, `compile_contract` and `debug_start`.
+   Verified end-to-end via CDP on the Tauri debug exe.
 9. **Hardening** — property/fuzz tests for graph JSON and proof JSON parsers,
    malicious WASM corpus, signed release artifacts; every change through a
    reviewed PR.

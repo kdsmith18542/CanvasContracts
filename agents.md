@@ -135,6 +135,10 @@ signatures never satisfy `--trusted-signers`.
 - **Frontend hooks**: keep route-level components separate when they use
   different hook sets (React hook-order rule). `EditorApp` and `RegistryLayout`
   in `App.tsx` are separate for this reason.
+- **Frontend → Tauri graph shape**: the canvas store holds React Flow style
+  nodes/edges; `tauriService.toBackendGraph` converts them to
+  `canvas.graph.v1` (UUID node ids, `node_type`, `connections`) before calling
+  `analyze_patterns`, `validate_graph`, `compile_contract` or `debug_start`.
 - **Windows line endings**: `.gitattributes` enforces `* text=auto eol=lf`.
 
 ## Testing the Desktop App
@@ -152,8 +156,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 - ChronoNode, Resurgence and dynamic `DecodeProof` inputs still lack BaaLS
   host functions, so graphs using them beyond the DormancyOracle template are
   simulation-only.
-- AI assistant panel uses placeholder data; `analyze_patterns` isn't registered
-  in `src-tauri/src/main.rs`.
+- The desktop AI panel runs the local rule-based `analyze_patterns` pre-audit
+  (advisory, not part of the signed safety report); there is no external LLM
+  integration.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

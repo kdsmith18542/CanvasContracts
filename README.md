@@ -24,7 +24,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 - **Artifact pipeline**: `artifact build/verify/sign/inspect`, runtime profile checks, WIT hashing, safety reports
 - **Node-pack registry**: 8 official `canvas.nodepack.v1` packs cover all 39 built-in nodes, validated against compiler categories/gas/host imports; `artifact build` pins the packs a graph uses in `node-pack.lock`, `artifact verify` re-checks it, and `nodepack list/validate/lock` expose the registry
 - **Archive integration**: ChronoNode archive submit (sends `X-API-Key` from `CHRONONODE_API_KEY` when set) + content-hash verification + manifest archive writeback
-- **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor
+- **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor; AI Assistant panel backed by the local `analyze_patterns` Tauri command (opt-in advisory pre-audit, outside the signed safety report)
 - **Debugger**: Breakpoints, step-through, wired to GraphExecutor
 - **DormancyOracle**: Resurgence Protocol oracle graph validates, simulates and builds a verified `baals-wasm-v1` artifact, and deploys to a local BaaLS node. `VerifySignature` calls `env.baals_verify_signature` with byte descriptors, `DecodeProof` folds its constant `proof_json` property, and `If` guards `WriteStorage`. Runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions and stay simulation-only
 

@@ -92,6 +92,20 @@ async fn validate_graph(
     Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
 }
 
+/// Advisory AI pre-audit: runs the local rule-based `AiAssistant` over the
+/// current graph and returns its `PatternAnalysis` JSON for the AI panel.
+/// It is opt-in (button click), never sends the graph anywhere, and is not
+/// part of the signed safety report's pass/fail result.
+#[tauri::command]
+async fn analyze_patterns(graph: VisualGraph) -> Result<serde_json::Value, String> {
+    let config = canvas_contracts::config::Config::default();
+    let assistant = canvas_contracts::ai::AiAssistant::new(&config).map_err(|e| e.to_string())?;
+    let analysis = assistant
+        .analyze_patterns(&graph)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(analysis).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct DeployRequest {
     wasm_bytes: Vec<u8>,
@@ -264,6 +278,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             compile_contract,
             validate_graph,
+            analyze_patterns,
             get_node_definitions,
             get_node_packs,
             deploy_contract,

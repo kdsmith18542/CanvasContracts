@@ -1,55 +1,32 @@
 import React, { useState } from 'react'
 import { Brain, AlertTriangle, CheckCircle, Info, Zap } from 'lucide-react'
 import { useCanvasStore } from '../store/useCanvasStore'
-
-interface AnalysisResult {
-    patterns_found: Array<{
-        name: string
-        description: string
-        confidence: number
-        category: string
-    }>
-    anti_patterns: Array<{
-        name: string
-        description: string
-        severity: string
-        suggestion: string
-    }>
-    security_issues: Array<{
-        name: string
-        description: string
-        severity: string
-        cve_reference?: string
-        mitigation: string
-    }>
-    suggestions: string[]
-}
+import { TauriService } from '../services/tauriService'
+import type { AiPatternAnalysis } from '../services/tauriService'
 
 export const AiAssistant: React.FC = () => {
     const [isAnalyzing, setIsAnalyzing] = useState(false)
-    const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null)
+    const [analysisResult, setAnalysisResult] = useState<AiPatternAnalysis | null>(null)
+    const [error, setError] = useState<string | null>(null)
     const [activeTab, setActiveTab] = useState<'patterns' | 'issues' | 'suggestions'>('patterns')
     const { graph } = useCanvasStore()
 
     const handleAnalyze = async () => {
         if (graph.nodes.length === 0) {
-            alert('Please add some nodes to the canvas first')
+            setError('Add some nodes to the canvas before running the AI pre-audit.')
             return
         }
 
         setIsAnalyzing(true)
+        setError(null)
         try {
-            // Placeholder: mock analysis until backend is ungated
-            const result: AnalysisResult = {
-                patterns_found: [],
-                anti_patterns: [],
-                security_issues: [],
-                suggestions: ['AI analysis requires backend module. Build with ai feature to enable.']
-            }
+            // Opt-in, local rule-based pre-audit through the Tauri backend.
+            // Results are advisory and never part of the signed safety report.
+            const result = await TauriService.analyzePatterns(graph)
             setAnalysisResult(result)
-        } catch (error) {
-            console.error('Analysis failed:', error)
-            alert('Analysis failed. Please try again.')
+        } catch (err) {
+            setAnalysisResult(null)
+            setError(err instanceof Error ? err.message : String(err))
         } finally {
             setIsAnalyzing(false)
         }
@@ -100,7 +77,20 @@ export const AiAssistant: React.FC = () => {
                         {isAnalyzing ? 'Analyzing...' : 'Analyze'}
                     </button>
                 </div>
+                <p className="text-xs text-gray-500 mt-2">
+                    Advisory local pattern pre-audit. Results stay outside the signed safety report and never pass or fail a contract.
+                </p>
             </div>
+
+            {error && (
+                <div
+                    role="alert"
+                    className="m-4 p-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md flex items-start"
+                >
+                    <AlertTriangle className="w-4 h-4 mr-2 mt-0.5 flex-shrink-0" />
+                    <span>{error}</span>
+                </div>
+            )}
 
             {analysisResult && (
                 <div className="flex-1 overflow-y-auto">
@@ -250,7 +240,7 @@ export const AiAssistant: React.FC = () => {
                     <div className="text-center">
                         <Brain className="w-12 h-12 text-gray-400 mx-auto mb-4" />
                         <p className="text-sm text-gray-500">
-                            Click "Analyze" to get AI-powered insights about your contract
+                            Click "Analyze" to run the local advisory pre-audit on the current graph
                         </p>
                     </div>
                 </div>
