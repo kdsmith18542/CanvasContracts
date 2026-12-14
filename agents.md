@@ -29,6 +29,8 @@ src/
   main.rs               clap CLI
 frontend/               React + Vite + Tailwind + @xyflow/react
 frontend/src-tauri/     Tauri 1.8 desktop shell (invoke handlers)
+lean/                   Lean 4 (4.36.0) CoreIR spec, reference interpreter and
+                        Token/Escrow `#guard` examples (`cd lean && lake build`)
 node-packs/             Official node-pack manifests (embedded via include_str!)
 wit/baals-contract-v1/  Canonical WIT ABI files (LF only; hashed byte-for-byte)
 docs/                   Guides, specs, reference docs
@@ -47,6 +49,10 @@ cd frontend
 npm ci
 npm run build            # tsc + vite production build
 npm run tauri dev        # desktop app (Vite on :1420 + Tauri debug build)
+
+# Lean 4 CoreIR spec (requires elan; toolchain pinned in lean/lean-toolchain)
+cd lean
+lake build
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
