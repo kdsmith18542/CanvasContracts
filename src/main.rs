@@ -16,6 +16,7 @@ use canvas_contracts::{
         sign_artifact_bundle, verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus,
         TrustedSigners,
     },
+    ccl::{graph_to_ccl, parse_contract},
     chrononode::{submit_artifact_bundle, validate_content_hash_format},
     compiler::{Compiler, GraphExecutor},
     config::ConfigManager,
@@ -158,6 +159,34 @@ enum Commands {
     Nodepack {
         #[command(subcommand)]
         action: NodepackCommands,
+    },
+
+    /// Format CCL text contracts and migrate legacy graphs to CCL text
+    Ccl {
+        #[command(subcommand)]
+        action: CclCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CclCommands {
+    /// Parse a CCL file and print its canonical text
+    Format {
+        /// Input CCL file
+        #[arg(short, long)]
+        input: String,
+    },
+    /// Convert a legacy canvas graph JSON file to canonical CCL text
+    Migrate {
+        /// Input graph JSON file
+        #[arg(short, long)]
+        input: String,
+        /// Also write the CCL text to this file
+        #[arg(short, long)]
+        out: Option<String>,
+        /// Emit a JSON report (contract, hashes, text, notes) instead of text only
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -461,6 +490,13 @@ fn main() -> CanvasResult<()> {
             }
         },
 
+        Some(Commands::Ccl { action }) => match action {
+            CclCommands::Format { input } => ccl_format(input)?,
+            CclCommands::Migrate { input, out, json } => {
+                ccl_migrate(input, out.as_deref(), *json)?;
+            }
+        },
+
         None => {
             // Default: start the visual editor
             start_editor(3000, "localhost", &config_manager)?
@@ -556,6 +592,46 @@ fn nodepack_lock(input: &str, out: Option<&str>) -> CanvasResult<()> {
             "  {} v{} ({})",
             entry.name, entry.version, entry.manifest_hash
         );
+    }
+    Ok(())
+}
+
+fn ccl_format(input: &str) -> CanvasResult<()> {
+    let source = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let contract = parse_contract(&source)
+        .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
+    print!("{}", contract.canonical_text());
+    Ok(())
+}
+
+fn ccl_migrate(input: &str, out: Option<&str>, json: bool) -> CanvasResult<()> {
+    let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let graph: VisualGraph =
+        serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
+    let migrated =
+        graph_to_ccl(&graph).map_err(|error| CanvasError::Validation(error.to_string()))?;
+    if let Some(out_path) = out {
+        std::fs::write(out_path, &migrated.text).map_err(CanvasError::Io)?;
+    }
+    if json {
+        let core_ir_hash = migrated
+            .contract
+            .core_ir_hash()
+            .map_err(|error| CanvasError::Validation(error.to_string()))?;
+        let report = serde_json::json!({
+            "contract": migrated.contract.name,
+            "handler": migrated.handler_name,
+            "text": migrated.text,
+            "text_hash": migrated.text_hash,
+            "core_ir_hash": core_ir_hash,
+            "notes": migrated.notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", migrated.text);
+        for note in &migrated.notes {
+            eprintln!("note: {note}");
+        }
     }
     Ok(())
 }

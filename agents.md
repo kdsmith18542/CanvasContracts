@@ -20,7 +20,9 @@ src/
                         differential harness + Lean checker client, graph→CoreIR
                         lowering (docs/reference/graph-migration.md)
   ccl/                  CCL text syntax: lexer/parser, canonical formatter +
-                        text_hash, lowering to CoreIR (docs/reference/ccl-text.md)
+                        text_hash, lowering to CoreIR, CoreIR->text printer
+                        (from_core.rs), graph->CCL migration (migrate.rs)
+                        (docs/reference/ccl-text.md)
   artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing
   abi/                  WIT package generation/validation/hashing
   wasm/                 wasmtime runtime, fuel metering, BaaLS env host functions
@@ -71,6 +73,11 @@ lean/.lake/build/bin/core_cli check core.cbor   # JSON report; exit 0/1
 # Hardening: parser/mutation properties and malicious WASM corpus
 cargo test --test hardening_property_tests -- --nocapture
 cargo test --test malicious_wasm_tests -- --nocapture
+
+# CCL text <-> CoreIR round-trip and graph -> CCL migration
+cargo test --test ccl_text_tests -- --nocapture
+cargo test --test ccl_migration_tests -- --nocapture
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
@@ -96,6 +103,8 @@ canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dis
 canvas-contracts artifact verify --manifest dist/StorageRW/canvas.contract.json
 canvas-contracts nodepack list --json
 canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
+canvas-contracts ccl format --input storage_rw.ccl
 canvas-contracts wasm validate --wasm dist/StorageRW/contract.wasm
 canvas-contracts wit validate --wit dist/StorageRW/wit
 ```

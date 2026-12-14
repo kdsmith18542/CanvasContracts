@@ -2,7 +2,7 @@
 //! CoreIR, source-level rule errors, interpreter behaviour and (when the Lean
 //! runner is built) the per-build checker over canonical CBOR.
 
-use canvas_contracts::ccl::{compile_text, parse_contract};
+use canvas_contracts::ccl::{compile_text, core_to_text, parse_contract};
 use canvas_contracts::core::{
     lean_checker::run_lean_checker, AbortReason, AssetDecl, AssetKind, AssetTransfer, BinaryOp,
     Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
@@ -1087,4 +1087,147 @@ contract Calc {
             ..
         }
     ));
+}
+
+#[test]
+fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
+    for (name, source) in [
+        ("Token", TOKEN_CCL),
+        ("Escrow", ESCROW_CCL),
+        ("AllTypes", ALL_TYPES_CCL),
+        ("Precedence", PRECEDENCE_CCL),
+    ] {
+        let (_, core) = compile_text(source).unwrap();
+        let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let (tree, lowered) = compile_text(&text)
+            .unwrap_or_else(|error| panic!("{name}: printed text failed: {error}\n{text}"));
+        assert_eq!(lowered, core, "{name}: CoreIR round-trip");
+        assert_eq!(
+            lowered.core_ir_hash().unwrap(),
+            core.core_ir_hash().unwrap(),
+            "{name}: core hash"
+        );
+        assert_eq!(tree.canonical_text(), text, "{name}: canonical fixed point");
+        assert_eq!(
+            parse_contract(&text).unwrap(),
+            tree,
+            "{name}: AST round-trip"
+        );
+        assert_eq!(
+            parse_contract(&tree.canonical_text()).unwrap().text_hash(),
+            tree.text_hash(),
+            "{name}: text hash fixed point"
+        );
+        assert_lean_accepts(name, &lowered);
+        eprintln!(
+            "core -> CCL text -> core round-trip ok for '{name}' ({} lines, {})",
+            text.lines().count(),
+            tree.text_hash()
+        );
+    }
+}
+
+const PRECEDENCE_CCL: &str = r#"
+contract Calc {
+  handler run(a: u128, b: u128, c: u128)
+    by anyone
+    uses emit(Calc)
+  {
+    let x = (a + b) * c
+    let y = a + b * c
+    let z = !(x < y)
+    emit Calc(x, y, z, -42, "a\"b\\c\n", b"00ff", sender)
+  }
+}
+"#;
+
+#[test]
+fn core_to_text_refuses_forms_ccl_cannot_represent() {
+    let set_state = CoreContract::new("WithSetState")
+        .with_states(&["Open", "Closed"])
+        .with_handler(Handler {
+            name: "close".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![Stmt::SetState {
+                state: "Closed".to_string(),
+            }],
+            sends: vec![],
+        });
+    let error = core_to_text(&set_state).unwrap_err().to_string();
+    assert!(error.contains("SetState"), "{error}");
+
+    let const_bind = CoreContract::new("ConstBind").with_handler(Handler {
+        name: "run".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![bind(
+            0,
+            false,
+            ExprKind::Const {
+                value: Literal::UInt(1),
+            },
+        )],
+        sends: vec![],
+    });
+    let error = core_to_text(&const_bind).unwrap_err().to_string();
+    assert!(error.contains("constant"), "{error}");
+
+    let param_bind = CoreContract::new("ParamBind").with_handler(Handler {
+        name: "run".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![param("a", uint_ty())],
+        body: vec![bind(0, false, ExprKind::Param { index: 0 })],
+        sends: vec![],
+    });
+    let error = core_to_text(&param_bind).unwrap_err().to_string();
+    assert!(error.contains("parameter"), "{error}");
+
+    let vault_asset = CoreContract::new("VaultAsset").with_assets(vec![AssetDecl {
+        name: "V".to_string(),
+        kind: AssetKind::Vault,
+    }]);
+    let error = core_to_text(&vault_asset).unwrap_err().to_string();
+    assert!(error.contains("vault"), "{error}");
+
+    let capped_map = CoreContract::new("CappedMap").with_storage(vec![StorageField {
+        name: "m".to_string(),
+        ty: CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(uint_ty()),
+            max_entries: Some(4),
+        },
+    }]);
+    let error = core_to_text(&capped_map).unwrap_err().to_string();
+    assert!(error.contains("max_entries"), "{error}");
+
+    let bad_name = CoreContract::new("Bad Name");
+    let error = core_to_text(&bad_name).unwrap_err().to_string();
+    assert!(error.contains("not a CCL identifier"), "{error}");
+
+    let bare_send = CoreContract::new("BareSend").with_handler(Handler {
+        name: "send_out".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Send("native".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("to", addr_ty())],
+        body: vec![],
+        sends: vec![SendMessage {
+            route: "native".to_string(),
+            recipient: param_op(0),
+            value: None,
+        }],
+    });
+    let error = core_to_text(&bare_send).unwrap_err().to_string();
+    assert!(error.contains("without a value"), "{error}");
 }

@@ -11,7 +11,11 @@ first slice lives in [`src/ccl/`](../../src/ccl):
   the canonical text; comments and whitespace never change the hash);
 - `lower.rs` — lowers the tree to CoreIR v1 (`core::CoreContract`), enforcing
   the source-level rules below before the Lean per-build checker runs on the
-  canonical CBOR.
+  canonical CBOR;
+- `from_core.rs` — prints CoreIR v1 back to canonical CCL text and self-checks
+  that parsing/lowering the text returns the same CoreIR;
+- `migrate.rs` — converts legacy `canvas.graph.v1` graphs to canonical CCL text
+  through graph → CoreIR lowering and `from_core`.
 
 ## Example
 
@@ -121,13 +125,91 @@ These are not part of CoreIR v1 and are reported as unsupported (parser
 errors such as `` `ensures` clauses are not part of CoreIR v1 yet ``), not
 silently ignored. Logical `&&`/`||` are likewise not in CoreIR v1.
 
+## Printing CoreIR back to text
+
+`canvas_contracts::ccl::core_to_text(&CoreContract)` reconstructs the CCL
+syntax tree and prints one canonical text; it self-checks that
+`parse(text).to_core() == core`, so it refuses rather than silently changing a
+contract whose CoreIR hash would move. It prints every contract currently
+produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
+the migrated arithmetic/storage fixtures).
+
+Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
+`CoreToTextError` with a reason: explicit `SetState` statements (declare
+`in State -> NextState` on the handler instead), `Bind` of a constant or
+parameter (CCL inlines those into operands), asset kind `vault`, `Map`
+`max_entries`, `unit` literals, non-negative `int` literals, sends without a
+linear asset value or with a literal recipient, and names that are not CCL
+identifiers.
+
+## Graph → CCL migration
+
+`canvas_contracts::ccl::graph_to_ccl(&VisualGraph)` runs
+[`graph_lowering::lower_graph`](graph-migration.md), rewrites a graph title
+that is not a CCL identifier with `contract_identifier` (recording a note in
+`notes`), and prints canonical CCL via `core_to_text`. Unsupported graphs,
+unsupported nodes and lowering limitations are refused with the lowering
+reason (never silently changed). The result carries `contract`, `text`,
+`text_hash`, `handler_name` and `notes`.
+
+```rust
+use canvas_contracts::ccl::graph_to_ccl;
+
+let migrated = graph_to_ccl(&graph)?;
+println!("{}", migrated.text);
+let tree = canvas_contracts::ccl::parse_contract(&migrated.text)?;
+let core = tree.to_core()?; // == migrated.contract
+```
+
+`tests/fixtures/storage_rw.json` migrates to:
+
+```rust
+contract Storage_Read_Write {
+  storage {
+    storage: Map<text, u128>
+  }
+
+  handler main()
+    by anyone
+    uses write(storage), read(storage), emit(GraphResult)
+  {
+    storage.put("stored_value", 42)
+    let v0 = storage.get("stored_value")
+    emit GraphResult(v0)
+  }
+}
+```
+
+CLI:
+
+```bash
+canvas-contracts ccl format --input contract.ccl
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
+```
+
+`ccl format` parses a CCL file and prints its canonical text. `ccl migrate`
+prints canonical CCL text and writes notes to stderr; `--out` also writes the
+text to a file, and `--json` emits `{ "contract", "handler", "text",
+"text_hash", "core_ir_hash", "notes" }`.
+
 ## Tests
 
 `tests/ccl_text_tests.rs` covers Token and Escrow from the design document
 (parse, canonical format round-trip, text hash stability, lowering equal to
-the hand-written CoreIR fixtures, interpreter runs, Lean checker acceptance)
-and an `AllTypes` contract exercising every type, literal and expression form.
-It also checks source-level refusals for dropped/reused/copied linear values,
-missing capabilities, undeclared names/types/maps/states/roles, missing
-effects, statements after `send`, non-linear sends, duplicate handlers and
-unsupported clauses.
+the hand-written CoreIR fixtures, interpreter runs, Lean checker acceptance),
+an `AllTypes` contract exercising every type, literal and expression form, and
+CoreIR → CCL text → CoreIR round-trips that preserve the exact CoreIR hash and
+pass the Lean checker (plus refusal cases for non-representable forms). It also
+checks source-level refusals for dropped/reused/copied linear values, missing
+capabilities, undeclared names/types/maps/states/roles, missing effects,
+statements after `send`, non-linear sends, duplicate handlers and unsupported
+clauses.
+
+`tests/ccl_migration_tests.rs` checks graph → CCL migration for
+`simple_arithmetic`, `multi_arithmetic` and `storage_rw` (canonical text,
+parser fixed point, CoreIR equality with direct lowering, notes preserved,
+Lean checker acceptance), refusal of `branching_true`/`branching_false`/
+`dormancy_oracle` with their lowering reasons, contract-name sanitization, and
+the `ccl migrate` / `ccl format` CLI commands (text, `--json`, `--out`,
+errors).

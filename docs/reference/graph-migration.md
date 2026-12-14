@@ -4,7 +4,11 @@ The first slice of the graph migration described in
 [`docs/plan/LANGUAGE_CORE_DESIGN.md`](../plan/LANGUAGE_CORE_DESIGN.md): a
 converter from today's `canvas.graph.v1` graphs to CoreIR v1 that reports
 behaviour the new rules cannot express instead of silently changing it. The
-implementation is [`src/core/graph_lowering.rs`](../../src/core/graph_lowering.rs).
+lowering lives in [`src/core/graph_lowering.rs`](../../src/core/graph_lowering.rs);
+canonical CCL text output and the one-time graph → CCL converter live in
+[`src/ccl/from_core.rs`](../../src/ccl/from_core.rs) and
+[`src/ccl/migrate.rs`](../../src/ccl/migrate.rs) (see
+[CCL text syntax](ccl-text.md)).
 
 ```rust
 use canvas_contracts::core::graph_lowering::lower_graph;
@@ -12,6 +16,49 @@ use canvas_contracts::core::graph_lowering::lower_graph;
 let lowered = lower_graph(&graph)?;      // LoweredGraph { contract, handler_name: "main", notes }
 let mut interp = canvas_contracts::core::Interpreter::new(lowered.contract.clone());
 let outcome = interp.call(&lowered.handler_name, &[], &Caller::anyone())?;
+```
+
+## Converting a graph to CCL text
+
+```rust
+use canvas_contracts::ccl::graph_to_ccl;
+
+let migrated = graph_to_ccl(&graph)?;    // MigratedGraph { contract, text, text_hash, handler_name, notes }
+// migrated.text parses and lowers back to migrated.contract exactly.
+```
+
+`graph_to_ccl` composes `lower_graph` with `ccl::core_to_text`, preserves the
+lowering notes (checked arithmetic, folded `If`, missing access-control guard,
+`GraphResult` event), and rewrites a non-identifier graph title into a valid
+CCL name (`Simple Arithmetic` → `Simple_Arithmetic`) with a note. The printed
+text is self-checked: parsing and lowering it must produce the same CoreIR, or
+the migration fails instead of emitting text with a different meaning/hash.
+Unsupported graphs return `GraphToCclError` carrying the lowering reason.
+
+CLI:
+
+```bash
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
+```
+
+`storage_rw.json` becomes:
+
+```rust
+contract Storage_Read_Write {
+  storage {
+    storage: Map<text, u128>
+  }
+
+  handler main()
+    by anyone
+    uses write(storage), read(storage), emit(GraphResult)
+  {
+    storage.put("stored_value", 42)
+    let v0 = storage.get("stored_value")
+    emit GraphResult(v0)
+  }
+}
 ```
 
 ## Mapping
@@ -79,11 +126,22 @@ constant `If` branches (only the active branch is lowered), a read → add
 arithmetic flow (`42 + 8 = 50`), an empty `Start → End` no-op, and refusal
 cases for every limitation above.
 
+## Tests for the CCL conversion
+
+`tests/ccl_migration_tests.rs` runs `graph_to_ccl` over the supported
+fixtures, checks the canonical text fixes point, lowerings equal direct
+`lower_graph` output (modulo sanitized name), notes are preserved, and the Lean
+checker accepts the migrated contract's canonical CBOR. It also checks the
+refusal reasons for `branching_true`, `branching_false` and `dormancy_oracle`,
+contract identifier sanitization, and the `ccl migrate`/`ccl format` CLI
+commands.
+
 ## Not yet done
 
 - `artifact build` still uses the legacy graph → AST → WASM pipeline; wiring
   CoreIR and `core::lean_checker` into the build output waits for the BaaLS
   back end to emit CoreIR bundles.
-- Emitting CCL text from the lowered CoreIR and converting the remaining
-  nodes (crypto/proof/system access, messages, value transfer, strings/bools
-  in storage, dynamic branching) comes with the back-end and library work.
+- Converting the remaining nodes (crypto/proof/system access, messages, value
+  transfer, strings/bools in storage, dynamic branching) comes with the
+  back-end and library work; those graphs are refused by both `lower_graph`
+  and `graph_to_ccl` with reasons.
