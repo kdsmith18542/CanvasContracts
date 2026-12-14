@@ -13,8 +13,8 @@ use canvas_contracts::{
         hash::{canonical_graph_hash, hash_bytes_prefixed, GRAPH_CANONICALIZATION},
         inspect_artifact_manifest,
         manifest::ContractManifest,
-        sign_artifact_manifest, verify_artifact_manifest_with_trust, SignatureCheck,
-        SignatureStatus, TrustedSigners,
+        sign_artifact_bundle, verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus,
+        TrustedSigners,
     },
     chrononode::{submit_artifact_bundle, validate_content_hash_format},
     compiler::{Compiler, GraphExecutor},
@@ -618,6 +618,23 @@ fn report_signature_check(check: &SignatureCheck) {
     }
 }
 
+fn report_safety_report_signature_check(check: &SignatureCheck) {
+    match check.status {
+        SignatureStatus::Trusted => info!(
+            "Safety report signatures: trusted (Ed25519 + ML-DSA-65) from {}",
+            check.trusted_signers.join(", ")
+        ),
+        SignatureStatus::ValidUntrusted => warn!(
+            "Safety report signatures: {} valid ({} hybrid), but no --trusted-signers policy was given, \
+             so nothing confirms who signed the report",
+            check.signature_count, check.hybrid_count
+        ),
+        SignatureStatus::Unsigned => warn!(
+            "Safety report signatures: none. The safety report is not independently signed."
+        ),
+    }
+}
+
 fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResult<()> {
     info!("Verifying artifact manifest {}", manifest);
     let trust = load_trusted_signers(trusted_signers)?;
@@ -631,6 +648,7 @@ fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResul
     info!("ABI hash: {}", result.json_abi_hash);
     info!("Safety report hash: {}", result.safety_report_hash);
     report_signature_check(&result.signatures);
+    report_safety_report_signature_check(&result.safety_report_signatures);
     Ok(())
 }
 
@@ -669,7 +687,7 @@ fn sign_artifact(
                     .to_string(),
             )),
         };
-    let sig = sign_artifact_manifest(
+    let (sig, report_sig) = sign_artifact_bundle(
         std::path::Path::new(manifest),
         &ed25519_hex,
         pq_hex.as_deref(),
@@ -683,6 +701,11 @@ fn sign_artifact(
             &pq_public_key[..32.min(pq_public_key.len())]
         );
     }
+    info!(
+        "Signed safety-report.json -> {} ({})",
+        canvas_contracts::artifact::SAFETY_REPORT_SIG_FILE,
+        report_sig.algorithm
+    );
     Ok(())
 }
 
@@ -1225,6 +1248,7 @@ fn resolve_deploy_wasm(
             let manifest_path = std::path::PathBuf::from(manifest_path);
             let verified = verify_artifact_manifest_with_trust(&manifest_path, trust)?;
             report_signature_check(&verified.signatures);
+            report_safety_report_signature_check(&verified.safety_report_signatures);
             let bundle_dir = manifest_path.parent().ok_or_else(|| {
                 CanvasError::Validation("Manifest path must have a parent directory".to_string())
             })?;

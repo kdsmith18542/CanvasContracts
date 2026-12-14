@@ -16,6 +16,7 @@ pub mod error;
 pub mod node_packs;
 pub mod nodes;
 pub mod timestamp;
+pub mod tls;
 pub mod types;
 pub mod wasm;
 
@@ -65,6 +66,7 @@ pub const NAME: &str = env!("CARGO_PKG_NAME");
 /// Initialize the Canvas Contracts library
 pub fn init() -> CanvasResult<()> {
     log::info!("Initializing Canvas Contracts v{}", VERSION);
+    tls::ensure_crypto_provider();
     Ok(())
 }
 

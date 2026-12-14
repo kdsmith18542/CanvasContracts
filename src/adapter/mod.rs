@@ -153,7 +153,7 @@ pub struct HttpChronoNodeClient {
 impl HttpChronoNodeClient {
     /// Create a new HTTP ChronoNode client
     pub fn new(base_url: String) -> Self {
-        let client = reqwest::blocking::Client::new();
+        let client = crate::tls::blocking_client();
         Self { client, base_url }
     }
 }

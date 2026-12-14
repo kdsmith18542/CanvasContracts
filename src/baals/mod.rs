@@ -349,6 +349,7 @@ impl HttpBaalsClient {
             }
         }
 
+        crate::tls::ensure_crypto_provider();
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(
                 config.baals.connection_timeout.max(30),

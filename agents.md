@@ -92,7 +92,15 @@ signatures never satisfy `--trusted-signers`.
   imports. Update `node-packs/*.json` + `OFFICIAL_NODE_PACKS` together; tests
   enforce coverage and the golden `node_pack_lock_hash` may change intentionally.
 - **Signing payload** excludes `signatures`, `deployment`, `archive`; deploy and
-  archive receipts don't invalidate signatures.
+  archive receipts don't invalidate signatures. `artifact sign` signs both the
+  manifest and `safety-report.json` (`safety-report.sig.json`); trusted
+  verification requires both signatures from a listed signer.
+- **TLS**: reqwest uses rustls with no built-in provider; always install the
+  aws-lc-rs provider via `tls::ensure_crypto_provider()` (or use
+  `tls::blocking_client()` / `tls::async_client()`) so HTTPS gets hybrid
+  X25519MLKEM768 key exchange.
+- **ChronoNode API key**: `archive submit` reads `CHRONONODE_API_KEY` and sends
+  it as `X-API-Key` when non-empty.
 - **Mock BaaLS** is only active when explicitly configured; never write mock
   results into manifests as receipts.
 - **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test
@@ -114,10 +122,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 
 ## Known Gaps (see plan.md)
 
-- DormancyOracle cannot build for BaaLS yet.
+- DormancyOracle cannot build for BaaLS yet (byte-array host lowering pending).
 - AI assistant panel uses placeholder data; `analyze_patterns` isn't registered
   in `src-tauri/src/main.rs`.
-- ChronoNode client does not yet send `X-API-Key` for protected endpoints.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

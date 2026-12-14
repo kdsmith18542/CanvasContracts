@@ -97,8 +97,13 @@ naming the unsupported import; they still execute through `GraphExecutor`.
   recompute hashes, validate node-pack lock against the registry, validate WIT
   and WASM profile, verify all signatures and optionally enforce trust.
 - `inspect_artifact_manifest(&Path) -> CanvasResult<ContractManifest>`
-- `sign_artifact_manifest`, `generate_signer`,
-  `manifest_signing_payload` — hybrid Ed25519 + ML-DSA-65 signing.
+- `sign_artifact_bundle(&Path, ed_hex, Option<pq_seed_hex>)` — hybrid signs the
+  manifest and writes `safety-report.sig.json`; `sign_artifact_manifest` and
+  `sign_artifact_safety_report` sign one file each.
+- `verify_safety_report_signatures(&serde_json::Value, &ContractManifest, base_dir, Option<&TrustedSigners>)`
+  — verifies the standalone safety-report signature bound to manifest hashes.
+- `SafetyReportSignatureFile` (`canvas.safety-report.sig.v1`),
+  `safety_report_signing_payload`, `generate_signer`, `manifest_signing_payload`.
 - `hash` module: `canonical_graph_value/json/hash`,
   `canonicalize_json_value`, `hash_bytes_prefixed`, `hash_value_prefixed`
   (`canvas-json-c14n-v1`).
@@ -141,8 +146,10 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
 ## ChronoNode Client (`canvas_contracts::chrononode` & `adapter`)
 
 - `submit_artifact_bundle(bundle_path, chrononode_url) -> CanvasResult<ArchiveSubmitResult>`
-  — `POST {url}/v1/artifacts` with `application/octet-stream`; returns
-  `storage_pointer`, `content_hash`, optional `checkpoint_id`.
+  — `POST {url}/v1/artifacts` with `application/octet-stream`; sends
+  `X-API-Key` from `CHRONONODE_API_KEY` when set; returns `storage_pointer`,
+  `content_hash`, optional `checkpoint_id`. `submit_artifact_bundle_with_api_key`
+  takes the key explicitly.
 - `validate_content_hash_format(&str)` — `sha256:<64 hex>`.
 - `adapter::{LedgerAdapter, BaaLSAdapter, ChronoNodeClient, MockChronoNodeClient,
   HttpChronoNodeClient}` — chain adapter / history query interfaces.
@@ -154,6 +161,13 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
   `step_next`, `continue_execution`, `get_state`, `get_trace`,
   `get_breakpoints`, `get_variables`.
 - `DebuggerUtils::analyze_performance(&[ExecutionStep])`.
+
+## TLS (`canvas_contracts::tls`)
+
+- `ensure_crypto_provider()` — installs rustls' aws-lc-rs provider once per
+  process (TLS 1.3 with hybrid X25519MLKEM768 preferred).
+- `blocking_client()` / `async_client()` — reqwest clients with the provider
+  installed; `canvas_contracts::init()` also installs it.
 
 ## Library-Only Modules
 

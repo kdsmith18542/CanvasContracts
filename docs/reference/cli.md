@@ -160,6 +160,12 @@ Every signature present must verify. Without a trust list, an unsigned or
 signed-but-unpinned bundle passes with a warning, because an embedded public
 key alone doesn't say who signed.
 
+When `safety-report.sig.json` is present, its signatures are verified against
+the safety report and the manifest bindings. With `--trusted-signers`, the
+safety report must be signed by a listed signer too (missing
+`safety-report.sig.json` fails verification); `--classical-only` signatures
+never satisfy trust for either file.
+
 **Example:**
 ```bash
 canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json --trusted-signers keys/signer.json
@@ -200,6 +206,13 @@ canvas-contracts artifact sign --manifest <FILE> (--key-env <ENV_VAR> | --key-fi
 The signature covers the build: the manifest minus `signatures`, `deployment`
 and `archive`, so deploy and archive receipts don't invalidate it. Signatures
 made before this format (v1) no longer verify; re-sign those bundles.
+
+`artifact sign` also signs `safety-report.json`: it writes
+`safety-report.sig.json` (`canvas.safety-report.sig.v1`) with a hybrid signature
+over the canonical report bound to the manifest's graph, node-pack, WASM, WIT
+and ABI hashes, target profile and compiler version. Both files use the same
+keys, so a signed report can be verified on its own and cannot be replayed
+against another bundle.
 
 **Examples:**
 ```bash
@@ -320,11 +333,11 @@ canvas-contracts archive submit --bundle <FILE> --chrononode-url <URL>
 
 `POST /v1/artifacts` is a mutating ChronoNode endpoint. If the server has
 `CHRONONODE_API_KEY` configured it requires an `X-API-Key` header (503 when the
-server key is unset, 401 for a wrong key). The Canvas Contracts client does not
-send this header yet, so archive against an unprotected local node until API-key
-support lands. Canonical live endpoint: `https://chrono.resurge.cc` (aliases
-such as `chrono.baals.network` remain live). See
-[Ecosystem Endpoints](ecosystem-endpoints.md).
+server key is unset, 401 for a wrong key). Set the same `CHRONONODE_API_KEY`
+environment variable when running `archive submit` and the client sends it as
+`X-API-Key`; with the variable unset no key header is sent. Canonical live
+endpoint: `https://chrono.resurge.cc` (aliases such as `chrono.baals.network`
+remain live). See [Ecosystem Endpoints](ecosystem-endpoints.md).
 
 **Example:**
 ```bash
