@@ -203,10 +203,18 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    # Run cargo-audit directly. The archived actions-rs/audit-check action
+    # tries to open a GitHub issue for any warning on push builds, which the
+    # workflow token is not allowed to do, so the job failed even with no
+    # vulnerabilities. Vulnerabilities still fail this step; informational
+    # warnings (unmaintained, unsound) are printed but do not.
+    - name: Install cargo-audit
+      run: cargo install cargo-audit --locked
+
     - name: Run cargo audit
-      uses: actions-rs/audit-check@v1
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        cargo generate-lockfile
+        cargo audit
 
     - name: Install cargo-deny
       run: cargo install cargo-deny --locked
