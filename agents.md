@@ -29,8 +29,9 @@ src/
   main.rs               clap CLI
 frontend/               React + Vite + Tailwind + @xyflow/react
 frontend/src-tauri/     Tauri 1.8 desktop shell (invoke handlers)
-lean/                   Lean 4 (4.36.0) CoreIR spec, reference interpreter and
-                        Token/Escrow `#guard` examples (`cd lean && lake build`)
+lean/                   Lean 4 (4.36.0) CoreIR spec, reference interpreter,
+                        Token/Escrow `#guard` examples and `core_cli` scenario
+                        runner for Rust↔Lean differential tests (`lake build`)
 node-packs/             Official node-pack manifests (embedded via include_str!)
 wit/baals-contract-v1/  Canonical WIT ABI files (LF only; hashed byte-for-byte)
 docs/                   Guides, specs, reference docs
@@ -52,7 +53,11 @@ npm run tauri dev        # desktop app (Vite on :1420 + Tauri debug build)
 
 # Lean 4 CoreIR spec (requires elan; toolchain pinned in lean/lean-toolchain)
 cd lean
-lake build
+lake build               # also builds .lake/build/bin/core_cli
+
+# Rust ↔ Lean differential tests (run after lake build; skip without a Lean
+# runner unless CANVAS_REQUIRE_LEAN=1)
+cargo test --test lean_differential_tests -- --nocapture
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use

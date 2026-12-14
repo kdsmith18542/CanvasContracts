@@ -14,16 +14,20 @@ use super::{
     AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, ExprKind, Handler,
     Literal, Operand, SendMessage, Stmt, ValueId,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 /// A runtime value in the core interpreter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Value {
     Unit,
     Bool(bool),
-    UInt(u128),
-    Int(i128),
+    #[serde(rename = "uint")]
+    UInt(#[serde(with = "super::serde_decimal::u128_decimal")] u128),
+    #[serde(rename = "int")]
+    Int(#[serde(with = "super::serde_decimal::i128_decimal")] i128),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -216,6 +220,11 @@ impl Interpreter {
 
     pub fn state(&self) -> Option<&str> {
         self.state.as_deref()
+    }
+
+    /// Current storage entries per map (`BTreeMap` order is deterministic).
+    pub fn storage(&self) -> &BTreeMap<String, BTreeMap<Vec<u8>, u128>> {
+        &self.storage
     }
 
     /// Seeds a storage balance directly (test and migration helper).

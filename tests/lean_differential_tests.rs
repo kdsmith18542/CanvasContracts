@@ -1,0 +1,1179 @@
+//! Rust ↔ Lean differential tests for the CoreIR reference interpreters.
+//!
+//! Each scenario is serialized to JSON from Rust, executed on the Rust
+//! interpreter (`reference` outcome) and on the Lean interpreter via
+//! `lean/.lake/build/bin/core_cli` (or `lake build core_cli` when a Lean
+//! toolchain is available). Both normalized JSON outcomes must be equal.
+//!
+//! If no Lean executable can be found or built, the tests print a skip line and
+//! return; set `CANVAS_REQUIRE_LEAN=1` to make a missing Lean runner a failure.
+
+use canvas_contracts::core::differential::{
+    run_scenario, CallRequest, CallerJson, Scenario, ScenarioOutcome, SeedBalance,
+};
+use canvas_contracts::core::{
+    AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType,
+    Effect, ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField, Value,
+    ValueId,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn lean_cli() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "core_cli.exe"
+    } else {
+        "core_cli"
+    };
+    let built = manifest_dir().join("lean/.lake/build/bin").join(exe_name);
+    if built.is_file() {
+        return Some(built);
+    }
+    let lake = std::env::var("LAKE_BIN").unwrap_or_else(|_| "lake".to_string());
+    let status = Command::new(&lake)
+        .args(["build", "core_cli"])
+        .current_dir(manifest_dir().join("lean"))
+        .status()
+        .ok()?;
+    if status.success() && built.is_file() {
+        Some(built)
+    } else {
+        None
+    }
+}
+
+fn run_lean(cli: &Path, scenario_path: &Path) -> serde_json::Value {
+    let output = Command::new(cli)
+        .arg(scenario_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {}", cli.display(), e));
+    assert!(
+        output.status.success(),
+        "core_cli failed on {}: {}",
+        scenario_path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("core_cli stdout must be valid JSON")
+}
+
+fn assert_matches_lean(name: &str, scenario: &Scenario) {
+    let Some(cli) = lean_cli() else {
+        if std::env::var("CANVAS_REQUIRE_LEAN").as_deref() == Ok("1") {
+            panic!("CANVAS_REQUIRE_LEAN=1 but the Lean core_cli runner is not available");
+        }
+        eprintln!(
+            "skipping Lean differential scenario '{name}': core_cli not built and lake unavailable"
+        );
+        return;
+    };
+
+    let rust_outcome = run_scenario(scenario).expect("Rust reference interpreter run");
+    let dir = tempfile::tempdir().unwrap();
+    let scenario_path = dir.path().join(format!("{name}.json"));
+    std::fs::write(&scenario_path, serde_json::to_string(scenario).unwrap()).unwrap();
+
+    let lean_json = run_lean(&cli, &scenario_path);
+    let rust_json = serde_json::to_value(&rust_outcome).unwrap();
+    assert_eq!(
+        lean_json, rust_json,
+        "Rust and Lean outcomes differ for scenario '{name}'"
+    );
+    eprintln!(
+        "scenario '{name}': Rust and Lean agree on {} call(s), final state {:?}, {} storage map(s)",
+        rust_outcome.results.len(),
+        rust_outcome.state,
+        rust_outcome.storage.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario builders shared with src/core/interp.rs tests
+// ---------------------------------------------------------------------------
+
+fn addr_ty() -> CoreType {
+    CoreType::Address { chain: None }
+}
+
+fn uint_ty() -> CoreType {
+    CoreType::UInt { bits: 128 }
+}
+
+fn param(name: &str, ty: CoreType) -> Param {
+    Param {
+        name: name.to_string(),
+        ty,
+    }
+}
+
+fn caller(address: Option<&str>, roles: &[&str], actors: &[(&str, &str)]) -> CallerJson {
+    CallerJson {
+        address: address.map(str::to_string),
+        roles: roles.iter().map(|role| role.to_string()).collect(),
+        actors: actors
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    }
+}
+
+fn call(handler: &str, args: Vec<Value>, caller: CallerJson) -> CallRequest {
+    CallRequest {
+        handler: handler.to_string(),
+        args,
+        caller,
+    }
+}
+
+fn bind(result: u32, linear: bool, expr: ExprKind) -> Stmt {
+    Stmt::Bind {
+        result: ValueId(result),
+        linear,
+        expr,
+    }
+}
+
+fn var(id: u32) -> Operand {
+    Operand::Var(ValueId(id))
+}
+
+fn param_op(index: u32) -> Operand {
+    Operand::Param(index)
+}
+
+fn lit(value: Literal) -> Operand {
+    Operand::Lit(value)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn balance_field() -> StorageField {
+    StorageField {
+        name: "balances".to_string(),
+        ty: CoreType::Map {
+            key: Box::new(addr_ty()),
+            value: Box::new(CoreType::Asset("Coin".to_string())),
+            max_entries: None,
+        },
+    }
+}
+
+fn token_contract() -> CoreContract {
+    CoreContract::new("Token")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_roles(&["Minter"])
+        .with_storage(vec![balance_field()])
+        .with_handler(Handler {
+            name: "transfer".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::CallerAddress),
+                bind(
+                    1,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: var(0),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(1),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "mint".to_string(),
+            by: CallerSpec::Role("Minter".to_string()),
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::AssetMint {
+                        asset: "Coin".to_string(),
+                        cap: "Minter".to_string(),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+fn token_scenario() -> Scenario {
+    Scenario {
+        contract: token_contract(),
+        initial_balances: vec![],
+        calls: vec![
+            call(
+                "mint",
+                vec![text("alice"), Value::UInt(100)],
+                caller(None, &["Minter"], &[]),
+            ),
+            call(
+                "transfer",
+                vec![text("bob"), Value::UInt(40)],
+                caller(Some("alice"), &[], &[]),
+            ),
+            call(
+                "transfer",
+                vec![text("bob"), Value::UInt(1_000)],
+                caller(Some("alice"), &[], &[]),
+            ),
+            call(
+                "transfer",
+                vec![text("bob"), Value::UInt(10)],
+                caller(Some("alice"), &[], &[]),
+            ),
+            call(
+                "mint",
+                vec![text("mallory"), Value::UInt(5)],
+                caller(Some("mallory"), &[], &[]),
+            ),
+            call("burn", vec![], caller(Some("alice"), &[], &[])),
+        ],
+    }
+}
+
+fn escrow_contract() -> CoreContract {
+    CoreContract::new("Escrow")
+        .with_assets(vec![AssetDecl {
+            name: "Native".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_roles(&["Arbiter"])
+        .with_states(&["Open", "Released", "Refunded"])
+        .with_storage(vec![StorageField {
+            name: "held".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(addr_ty()),
+                value: Box::new(CoreType::Asset("Native".to_string())),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "deposit".to_string(),
+            by: CallerSpec::Actor("buyer".to_string()),
+            uses: vec![Effect::Write("held".to_string())],
+            in_state: Some("Open".to_string()),
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(0, true, ExprKind::Param { index: 0 }),
+                Stmt::PutStorage {
+                    map: "held".to_string(),
+                    key: lit(Literal::Text("escrow".to_string())),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "release".to_string(),
+            by: CallerSpec::Role("Arbiter".to_string()),
+            uses: vec![
+                Effect::Write("held".to_string()),
+                Effect::Send("native".to_string()),
+            ],
+            in_state: Some("Open".to_string()),
+            next_state: Some("Released".to_string()),
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "held".to_string(),
+                        key: lit(Literal::Text("escrow".to_string())),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Released".to_string(),
+                    data: vec![lit(Literal::Text("escrow".to_string()))],
+                },
+            ],
+            sends: vec![SendMessage {
+                route: "native".to_string(),
+                recipient: param_op(0),
+                value: Some(AssetTransfer {
+                    asset: "Native".to_string(),
+                    amount: var(0),
+                }),
+            }],
+        })
+}
+
+fn escrow_scenario() -> Scenario {
+    Scenario {
+        contract: escrow_contract(),
+        initial_balances: vec![],
+        calls: vec![
+            call(
+                "deposit",
+                vec![Value::UInt(50)],
+                caller(Some("0xstranger"), &[], &[]),
+            ),
+            call(
+                "deposit",
+                vec![Value::UInt(50)],
+                caller(Some("0xbuyer"), &[], &[("buyer", "0xbuyer")]),
+            ),
+            call(
+                "release",
+                vec![text("seller"), Value::UInt(20)],
+                caller(Some("0xstranger"), &[], &[]),
+            ),
+            call(
+                "release",
+                vec![text("seller"), Value::UInt(20)],
+                caller(None, &["Arbiter"], &[]),
+            ),
+            call(
+                "release",
+                vec![text("seller"), Value::UInt(30)],
+                caller(None, &["Arbiter"], &[]),
+            ),
+            call(
+                "release",
+                vec![text("seller"), Value::UInt(50)],
+                caller(None, &["Arbiter"], &[]),
+            ),
+        ],
+    }
+}
+
+/// Token contract with two broken handlers exercising the linear-use rules:
+/// `drop_coin` never consumes the taken coin; `reuse_coin` consumes it twice.
+fn linear_rules_scenario() -> Scenario {
+    let contract = CoreContract::new("LinearToken")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_storage(vec![balance_field()])
+        .with_handler(Handler {
+            name: "drop_coin".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::CallerAddress),
+                bind(
+                    1,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: var(0),
+                        amount: param_op(1),
+                    },
+                ),
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "reuse_coin".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::CallerAddress),
+                bind(
+                    1,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: var(0),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(1),
+                },
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(1),
+                },
+            ],
+            sends: vec![],
+        });
+
+    Scenario {
+        contract,
+        initial_balances: vec![SeedBalance {
+            map: "balances".to_string(),
+            key: text("alice"),
+            amount: 10,
+        }],
+        calls: vec![
+            call(
+                "drop_coin",
+                vec![text("bob"), Value::UInt(4)],
+                caller(Some("alice"), &[], &[]),
+            ),
+            call(
+                "reuse_coin",
+                vec![text("bob"), Value::UInt(4)],
+                caller(Some("alice"), &[], &[]),
+            ),
+            call(
+                "drop_coin",
+                vec![text("bob"), Value::UInt(0)],
+                caller(Some("alice"), &[], &[]),
+            ),
+        ],
+    }
+}
+
+/// Contract exercising every CoreType variant, every expression form and all
+/// abort reasons in one scenario.
+fn toolbox_contract() -> CoreContract {
+    let coin_asset = || CoreType::Asset("Coin".to_string());
+    let map_field =
+        |name: &str, key: CoreType, value: CoreType, max_entries: Option<u32>| StorageField {
+            name: name.to_string(),
+            ty: CoreType::Map {
+                key: Box::new(key),
+                value: Box::new(value),
+                max_entries,
+            },
+        };
+    let storage = vec![
+        map_field("data", CoreType::Bytes, coin_asset(), None),
+        map_field(
+            "counters",
+            CoreType::Text,
+            CoreType::UInt { bits: 128 },
+            Some(16),
+        ),
+        map_field("flags", CoreType::Bool, CoreType::UInt { bits: 8 }, None),
+        map_field(
+            "int_keys",
+            CoreType::Int { bits: 128 },
+            CoreType::UInt { bits: 128 },
+            None,
+        ),
+        StorageField {
+            name: "misc".to_string(),
+            ty: CoreType::Option(Box::new(CoreType::Vault(Box::new(CoreType::Asset(
+                "Native".to_string(),
+            ))))),
+        },
+    ];
+
+    let simple_write_handler =
+        |name: &str, by: CallerSpec, cap: &str, asset: &str, key_byte: u8| Handler {
+            name: name.to_string(),
+            by,
+            uses: vec![Effect::Write("data".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::AssetMint {
+                        asset: asset.to_string(),
+                        cap: cap.to_string(),
+                        amount: param_op(0),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "data".to_string(),
+                    key: lit(Literal::Bytes(vec![key_byte])),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        };
+
+    let types_params = vec![
+        param("unit", CoreType::Unit),
+        param("bool", CoreType::Bool),
+        param("uint", CoreType::UInt { bits: 8 }),
+        param("int", CoreType::Int { bits: 64 }),
+        param("decimal", CoreType::Decimal { digits: 2 }),
+        param("bytes", CoreType::Bytes),
+        param("text", CoreType::Text),
+        param("addr_none", CoreType::Address { chain: None }),
+        param(
+            "addr_base",
+            CoreType::Address {
+                chain: Some("base".to_string()),
+            },
+        ),
+        param("asset", CoreType::Asset("Coin".to_string())),
+        param(
+            "vault",
+            CoreType::Vault(Box::new(CoreType::Asset("Native".to_string()))),
+        ),
+        param("cap", CoreType::Cap("Admin".to_string())),
+        param(
+            "map",
+            CoreType::Map {
+                key: Box::new(CoreType::Bytes),
+                value: Box::new(CoreType::UInt { bits: 128 }),
+                max_entries: Some(4),
+            },
+        ),
+        param(
+            "vec",
+            CoreType::BoundedVec {
+                element: Box::new(CoreType::UInt { bits: 8 }),
+                max_len: 32,
+            },
+        ),
+        param("option", CoreType::Option(Box::new(CoreType::Text))),
+        param(
+            "result",
+            CoreType::Result(Box::new(CoreType::Bool), Box::new(CoreType::Text)),
+        ),
+    ];
+
+    let mut contract = CoreContract::new("Toolbox")
+        .with_assets(vec![
+            AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            },
+            AssetDecl {
+                name: "Native".to_string(),
+                kind: AssetKind::Vault,
+            },
+        ])
+        .with_roles(&["Admin"])
+        .with_states(&["Ready", "Done"])
+        .with_storage(storage);
+    contract.initial_state = Some("Ready".to_string());
+
+    contract
+        .with_handler(Handler {
+            name: "put_data".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("data".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Bytes), param("amount", uint_ty())],
+            body: vec![Stmt::PutStorage {
+                map: "data".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "put_flag".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("flags".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "flags".to_string(),
+                    key: param_op(0),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "put_int".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("int_keys".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                param("key", CoreType::Int { bits: 128 }),
+                param("amount", uint_ty()),
+            ],
+            body: vec![Stmt::PutStorage {
+                map: "int_keys".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "sum".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Read("counters".to_string()),
+                Effect::Write("counters".to_string()),
+                Effect::Emit("Sum".to_string()),
+                Effect::Now,
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty()), param("b", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                bind(
+                    1,
+                    false,
+                    ExprKind::Compare {
+                        op: CompareOp::Lt,
+                        left: var(0),
+                        right: param_op(1),
+                    },
+                ),
+                bind(2, false, ExprKind::Not { operand: var(1) }),
+                Stmt::Emit {
+                    event: "Sum".to_string(),
+                    data: vec![var(0), var(1), var(2)],
+                },
+                Stmt::PutStorage {
+                    map: "counters".to_string(),
+                    key: lit(Literal::Text("calls".to_string())),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "sub".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Sub".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty()), param("b", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Sub,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Sub".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "div".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Div".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty()), param("b", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Div,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                bind(
+                    1,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Rem,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Div".to_string(),
+                    data: vec![var(0), var(1)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "int_div".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("IntDiv".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                param("a", CoreType::Int { bits: 128 }),
+                param("b", CoreType::Int { bits: 128 }),
+            ],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Div,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "IntDiv".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "merge".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("data".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty()), param("b", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::AssetMerge {
+                        asset: "Coin".to_string(),
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "data".to_string(),
+                    key: lit(Literal::Bytes(vec![9])),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(simple_write_handler(
+            "mint",
+            CallerSpec::Role("Admin".to_string()),
+            "Admin",
+            "Coin",
+            7,
+        ))
+        .with_handler(simple_write_handler(
+            "mint_bad",
+            CallerSpec::Role("Admin".to_string()),
+            "Admin",
+            "Gold",
+            7,
+        ))
+        .with_handler(simple_write_handler(
+            "bad_cap",
+            CallerSpec::Anyone,
+            "Admin",
+            "Coin",
+            7,
+        ))
+        .with_handler(Handler {
+            name: "read_counters".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Read("counters".to_string()),
+                Effect::Emit("Counters".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::StorageGet {
+                        map: "counters".to_string(),
+                        key: param_op(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Counters".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "bad_map".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![bind(
+                0,
+                false,
+                ExprKind::StorageGet {
+                    map: "missing".to_string(),
+                    key: lit(Literal::Text("x".to_string())),
+                },
+            )],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "unit_key".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![bind(
+                0,
+                false,
+                ExprKind::StorageGet {
+                    map: "counters".to_string(),
+                    key: lit(Literal::Unit),
+                },
+            )],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "missing".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty())],
+            body: vec![bind(
+                0,
+                false,
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: var(9),
+                    right: param_op(0),
+                },
+            )],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "dup".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(1),
+                    },
+                ),
+                bind(
+                    0,
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(2),
+                    },
+                ),
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "arity".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", uint_ty()), param("b", uint_ty())],
+            body: vec![],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "finish".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("counters".to_string())],
+            in_state: Some("Ready".to_string()),
+            next_state: Some("Done".to_string()),
+            params: vec![],
+            body: vec![Stmt::SetState {
+                state: "Done".to_string(),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "types".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: types_params,
+            body: vec![],
+            sends: vec![],
+        })
+}
+
+fn toolbox_scenario() -> Scenario {
+    let nobody = caller(None, &[], &[]);
+    let admin = caller(Some("0xadmin"), &["Admin"], &[]);
+    let no_args = || vec![];
+    let two = |a: Value, b: Value| vec![a, b];
+    let int = Value::Int;
+
+    Scenario {
+        contract: toolbox_contract(),
+        initial_balances: vec![SeedBalance {
+            map: "data".to_string(),
+            key: Value::Bytes(vec![0xee]),
+            amount: 1,
+        }],
+        calls: vec![
+            call(
+                "put_data",
+                two(Value::Bytes(vec![1, 2]), Value::UInt(5)),
+                nobody.clone(),
+            ),
+            call(
+                "put_data",
+                two(Value::Bytes(vec![1, 2]), Value::UInt(7)),
+                nobody.clone(),
+            ),
+            call("put_flag", vec![Value::Bool(true)], nobody.clone()),
+            call("put_int", two(int(-2), Value::UInt(9)), nobody.clone()),
+            call("sum", two(Value::UInt(3), Value::UInt(4)), nobody.clone()),
+            call("sum", two(Value::UInt(5), Value::UInt(6)), nobody.clone()),
+            call(
+                "sum",
+                two(Value::UInt(u128::MAX), Value::UInt(1)),
+                nobody.clone(),
+            ),
+            call("sub", two(Value::UInt(3), Value::UInt(4)), nobody.clone()),
+            call("sub", two(Value::UInt(9), Value::UInt(4)), nobody.clone()),
+            call("div", two(Value::UInt(10), Value::UInt(3)), nobody.clone()),
+            call("div", two(Value::UInt(1), Value::UInt(0)), nobody.clone()),
+            call("int_div", two(int(-7), int(2)), nobody.clone()),
+            call("int_div", two(int(i128::MIN), int(-1)), nobody.clone()),
+            call("int_div", two(int(5), int(0)), nobody.clone()),
+            call("merge", two(Value::UInt(2), Value::UInt(3)), nobody.clone()),
+            call(
+                "merge",
+                two(Value::UInt(u128::MAX), Value::UInt(1)),
+                nobody.clone(),
+            ),
+            call("mint", vec![Value::UInt(5)], admin.clone()),
+            call("mint", vec![Value::UInt(5)], nobody.clone()),
+            call("mint_bad", vec![Value::UInt(5)], admin.clone()),
+            call("bad_cap", vec![Value::UInt(5)], nobody.clone()),
+            call("read_counters", vec![text("calls")], nobody.clone()),
+            call("bad_map", no_args(), nobody.clone()),
+            call("unit_key", no_args(), nobody.clone()),
+            call("missing", vec![Value::UInt(1)], nobody.clone()),
+            call("dup", no_args(), nobody.clone()),
+            call("arity", vec![Value::UInt(1)], nobody.clone()),
+            call(
+                "arity",
+                vec![Value::UInt(1), Value::UInt(2), Value::UInt(3)],
+                nobody.clone(),
+            ),
+            call("finish", no_args(), nobody.clone()),
+            call("finish", no_args(), nobody.clone()),
+            call(
+                "types",
+                vec![
+                    Value::Unit,
+                    Value::Bool(true),
+                    Value::UInt(1),
+                    int(-2),
+                    Value::UInt(2),
+                    Value::Bytes(vec![1]),
+                    text("text"),
+                    text("addr"),
+                    text("base"),
+                    Value::UInt(1),
+                    Value::UInt(2),
+                    Value::UInt(3),
+                    Value::UInt(4),
+                    Value::UInt(5),
+                    text("opt"),
+                    Value::Bool(true),
+                ],
+                nobody.clone(),
+            ),
+            call("nope", no_args(), nobody.clone()),
+        ],
+    }
+}
+
+#[test]
+fn token_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("token", &token_scenario());
+}
+
+#[test]
+fn escrow_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("escrow", &escrow_scenario());
+}
+
+#[test]
+fn linear_use_rules_agree_between_rust_and_lean() {
+    assert_matches_lean("linear_rules", &linear_rules_scenario());
+}
+
+#[test]
+fn toolbox_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("toolbox", &toolbox_scenario());
+}
+
+fn abort_kind(outcome: &ScenarioOutcome, index: usize) -> Option<String> {
+    let value = serde_json::to_value(&outcome.results[index]).unwrap();
+    value
+        .get("error")
+        .and_then(|error| error.get("kind"))
+        .and_then(|kind| kind.as_str())
+        .map(str::to_string)
+}
+
+#[test]
+fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
+    let outcome = run_scenario(&toolbox_scenario()).unwrap();
+    let expected_aborts = [
+        (6, "overflow"),
+        (7, "underflow"),
+        (10, "divide_by_zero"),
+        (12, "overflow"),
+        (13, "divide_by_zero"),
+        (15, "overflow"),
+        (17, "unauthorized"),
+        (18, "type_mismatch"),
+        (19, "missing_capability"),
+        (21, "unknown_storage_map"),
+        (22, "invalid_storage_key"),
+        (23, "missing_value"),
+        (24, "duplicate_value"),
+        (25, "arity_mismatch"),
+        (26, "arity_mismatch"),
+        (28, "wrong_state"),
+        (30, "unknown_handler"),
+    ];
+    for (index, kind) in expected_aborts {
+        assert_eq!(
+            abort_kind(&outcome, index).as_deref(),
+            Some(kind),
+            "call {index}"
+        );
+    }
+    assert!(outcome.results[16].ok);
+    assert!(!outcome.results[17].ok);
+    assert!(outcome.results[27].ok);
+    assert_eq!(outcome.results[27].state.as_deref(), Some("Done"));
+    assert!(outcome.results[29].ok);
+    assert_eq!(outcome.state.as_deref(), Some("Done"));
+
+    // Storage snapshot: tagged keys, truncated signed division, overflow checks
+    // and u128 arithmetic all land in the expected bytes.
+    let snapshot: Vec<(String, Vec<(String, String)>)> = serde_json::to_value(&outcome.storage)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|map| {
+            let name = map["map"].as_str().unwrap().to_string();
+            let entries = map["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["key_hex"].as_str().unwrap().to_string(),
+                        entry["amount"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            (name, entries)
+        })
+        .collect();
+    let expected = vec![
+        (
+            "counters".to_string(),
+            vec![("0263616c6c73".to_string(), "18".to_string())],
+        ),
+        (
+            "data".to_string(),
+            vec![
+                ("030102".to_string(), "12".to_string()),
+                ("0307".to_string(), "5".to_string()),
+                ("0309".to_string(), "5".to_string()),
+                ("03ee".to_string(), "1".to_string()),
+            ],
+        ),
+        (
+            "flags".to_string(),
+            vec![("0401".to_string(), "1".to_string())],
+        ),
+        (
+            "int_keys".to_string(),
+            vec![(
+                "01fffffffffffffffffffffffffffffffe".to_string(),
+                "9".to_string(),
+            )],
+        ),
+    ];
+    assert_eq!(snapshot, expected);
+
+    // Signed division truncates toward zero: -7 / 2 == -3.
+    let int_div = serde_json::to_value(&outcome.results[11]).unwrap();
+    assert_eq!(int_div["events"][0]["data"][0]["value"], "-3");
+}
+
+#[test]
+fn linear_rules_scenario_hits_dropped_and_reused_linear_values() {
+    let outcome = run_scenario(&linear_rules_scenario()).unwrap();
+    assert_eq!(abort_kind(&outcome, 0).as_deref(), Some("linear_dropped"));
+    assert_eq!(
+        abort_kind(&outcome, 1).as_deref(),
+        Some("linear_used_twice")
+    );
+    assert_eq!(abort_kind(&outcome, 2).as_deref(), Some("linear_dropped"));
+    assert_eq!(outcome.storage.len(), 1);
+    assert_eq!(outcome.storage[0].map, "balances");
+    assert_eq!(outcome.storage[0].entries.len(), 1);
+    assert_eq!(outcome.storage[0].entries[0].key_hex, "02616c696365");
+    assert_eq!(outcome.storage[0].entries[0].amount, 10);
+}

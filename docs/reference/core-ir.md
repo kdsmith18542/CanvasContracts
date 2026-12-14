@@ -7,11 +7,12 @@ it, and every back end translates it. The Rust implementation lives in
 [`src/core/`](../../src/core).
 
 > **Status (Phase 2):** the CoreIR data model, canonical CBOR encoding and hash,
-> the executable Rust reference interpreter (`src/core/`) and the Lean 4
-> reference semantics with Token/Escrow scenarios (`lean/`, Lean 4.36.0,
-> `lake build`) are implemented and tested. Still to come: the per-build Lean
-> checker, the differential Rust/Lean harness, graph → CoreIR lowering and the
-> CCL text syntax.
+> the executable Rust reference interpreter (`src/core/`), the Lean 4 reference
+> semantics with Token/Escrow scenarios (`lean/`, Lean 4.36.0, `lake build`),
+> and the Rust ↔ Lean differential harness (`src/core/differential.rs` +
+> `lean/CanvasCore/Differential.lean`) are implemented and tested. Still to
+> come: the per-build Lean checker over canonical CBOR, graph → CoreIR lowering
+> and the CCL text syntax.
 
 ## Data model
 
@@ -106,9 +107,37 @@ cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain
 ```
 
 Run `lake build` in `lean/` alongside `cargo test`; a failing `#guard` or
-theorem fails the build. The per-build checker (re-checking the CBOR emitted
-by Rust) and a differential harness that runs identical contracts and calls
-through both interpreters are the next Phase 2 steps.
+theorem fails the build.
+
+## Differential harness (Rust ↔ Lean)
+
+`src/core/differential.rs` defines a JSON `Scenario` (`contract`,
+`initial_balances`, `calls` with handler, `Value` args and caller) and a
+normalized `ScenarioOutcome` (`results` per call with ok/state/sends/events/
+error, final `state`, sorted storage snapshot with hex-encoded tagged keys).
+`run_scenario` executes it on the Rust interpreter. In Lean,
+`CanvasCore.Differential` decodes the same JSON, runs `Interpreter.call` and
+prints the same outcome shape via the `core_cli` executable
+(`lean/Main.lean`). `128`-bit amounts are decimal strings on the wire because
+`serde_json` numbers are 64-bit.
+
+`tests/lean_differential_tests.rs` serializes each scenario, runs
+`lean/.lake/build/bin/core_cli`, and asserts the Lean JSON equals the Rust
+JSON for:
+
+- **token** — mint, transfers, insufficient balance, unauthorized mint,
+  unknown handler (6 calls);
+- **escrow** — actor guard, arbiter-only release, queued send + event,
+  release-once typestate, atomic abort (6 calls);
+- **linear_rules** — dropped and reused linear coins leave storage untouched
+  (3 calls);
+- **toolbox** — every `CoreType` variant, every expression form, all abort
+  reasons, `u128`/`i128` edge cases, truncated signed division and key
+  encodings for bytes/text/bool/int keys (31 calls).
+
+The tests skip with a printed line when no Lean runner is built; set
+`CANVAS_REQUIRE_LEAN=1` to make a missing runner fail. The next step is the
+per-build Lean checker (re-checking the canonical CBOR emitted by Rust).
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};
