@@ -98,11 +98,15 @@ execute through `GraphExecutor`.
 - `build_artifact_bundle(&VisualGraph, &Config, &Path) -> CanvasResult<ArtifactBuildOutput>`
   — writes `graph.json`, `graph.canonical.json`, `node-pack.lock`,
   `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`,
-  `wit/*.wit`.
+  `wit/*.wit`; for CoreIR-lowerable graphs also `core.cbor` and a deterministic
+  `safety-report.core_ir` section, and when Lean `core_cli` is available
+  `core-check.json` (bound in `manifest.validation.core_check_hash`).
 - `verify_artifact_manifest(&Path) -> CanvasResult<ArtifactVerifyOutput>` and
   `verify_artifact_manifest_with_trust(&Path, Option<&TrustedSigners>)` —
-  recompute hashes, validate node-pack lock against the registry, validate WIT
-  and WASM profile, verify all signatures and optionally enforce trust.
+  recompute hashes, re-derive and validate `core.cbor`/`core-check.json` when
+  present, validate node-pack lock against the registry, validate WIT and WASM
+  profile, verify all signatures and optionally enforce trust.
+- `CoreIrReport`, `CoreCheckReport`, `CORE_CHECK_SCHEMA` (`canvas.core-check.v1`).
 - `inspect_artifact_manifest(&Path) -> CanvasResult<ContractManifest>`
 - `sign_artifact_bundle(&Path, ed_hex, Option<pq_seed_hex>)` — hybrid signs the
   manifest and writes `safety-report.sig.json`; `sign_artifact_manifest` and

@@ -1,0 +1,298 @@
+//! Artifact bundle CoreIR + Lean checker integration tests.
+//!
+//! Graphs that lower to CoreIR v1 emit canonical `core.cbor` and a
+//! deterministic `core_ir` safety-report section; when the Lean `core_cli`
+//! checker is available the build also runs it, writes `core-check.json` and
+//! binds its canonical hash in `manifest.validation.core_check_hash`.
+//! Unsupported graphs record `not_lowerable` plus the lowering reason. Bundle
+//! verification re-derives the CoreIR from the graph and rejects tampered or
+//! missing `core.cbor` / `core-check.json` files.
+
+use canvas_contracts::artifact::hash::{
+    canonicalize_json_value, hash_bytes_prefixed, hash_value_prefixed,
+};
+use canvas_contracts::artifact::{ArtifactBuildOutput, SafetyReport, CORE_CHECK_SCHEMA};
+use canvas_contracts::config::Config;
+use canvas_contracts::core::graph_lowering::lower_graph;
+use canvas_contracts::core::lean_checker::locate_core_cli;
+use canvas_contracts::types::VisualGraph;
+use canvas_contracts::{
+    build_artifact_bundle, inspect_artifact_manifest, verify_artifact_manifest, CoreCheckReport,
+};
+use std::process::Command;
+
+fn load_fixture(name: &str) -> VisualGraph {
+    let path = format!("tests/fixtures/{}.json", name);
+    let data = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
+    serde_json::from_str(&data).unwrap_or_else(|error| panic!("failed to parse {path}: {error}"))
+}
+
+fn build_fixture(fixture: &str) -> (tempfile::TempDir, ArtifactBuildOutput) {
+    let graph = load_fixture(fixture);
+    let tmp = tempfile::tempdir().unwrap();
+    let output = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+    (tmp, output)
+}
+
+#[test]
+fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
+    let graph = load_fixture("storage_rw");
+    let lowered = lower_graph(&graph).unwrap();
+    let expected_bytes = lowered.contract.canonical_bytes().unwrap();
+    let expected_hash = lowered.contract.core_ir_hash().unwrap();
+    let (_tmp, output) = build_fixture("storage_rw");
+
+    let core_path = output.core_path.as_ref().expect("core.cbor path");
+    assert_eq!(core_path, &output.output_dir.join("core.cbor"));
+    let core_bytes = std::fs::read(core_path).unwrap();
+    assert_eq!(core_bytes, expected_bytes);
+    assert_eq!(hash_bytes_prefixed(&core_bytes), expected_hash);
+
+    let report: SafetyReport =
+        serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
+            .unwrap();
+    assert_eq!(report.core_ir.status, "lowered");
+    assert_eq!(
+        report.core_ir.contract.as_deref(),
+        Some(lowered.contract.name.as_str())
+    );
+    assert_eq!(report.core_ir.handler.as_deref(), Some("main"));
+    assert_eq!(
+        report.core_ir.core_ir_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(report.core_ir.cbor_size_bytes, Some(expected_bytes.len()));
+    assert_eq!(report.core_ir.notes, lowered.notes);
+    assert_eq!(report.core_ir.reason, None);
+
+    let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(
+        verified.core_ir_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    if locate_core_cli().is_some() {
+        let check_path = output
+            .core_check_path
+            .as_ref()
+            .expect("core-check.json path");
+        assert_eq!(check_path, &output.output_dir.join("core-check.json"));
+        let check_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(check_path).unwrap()).unwrap();
+        let expected_check_hash =
+            hash_value_prefixed(&canonicalize_json_value(&check_value)).unwrap();
+        assert_eq!(
+            manifest.validation.core_check_hash.as_deref(),
+            Some(expected_check_hash.as_str())
+        );
+        assert_eq!(
+            verified.core_check_hash.as_deref(),
+            Some(expected_check_hash.as_str())
+        );
+        let check: CoreCheckReport = serde_json::from_value(check_value).unwrap();
+        assert_eq!(check.schema, CORE_CHECK_SCHEMA);
+        assert_eq!(check.core_ir_hash, expected_hash);
+        assert_eq!(check.checker, "lean-core-cli");
+        assert!(check.accepted);
+        assert_eq!(check.exit_code, Some(0));
+        assert!(check.violations.is_empty());
+        assert!(check.error.is_none());
+        eprintln!(
+            "artifact build lowered storage_rw to CoreIR {} and Lean checker accepted it ({})",
+            expected_hash, expected_check_hash
+        );
+    } else {
+        assert!(output.core_check_path.is_none());
+        assert!(manifest.validation.core_check_hash.is_none());
+        assert!(verified.core_check_hash.is_none());
+        eprintln!("core_cli not available at build time; checker sidecar assertions skipped");
+    }
+}
+
+#[test]
+fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
+    let (_tmp, output) = build_fixture("dormancy_oracle");
+    assert!(output.core_path.is_none());
+    assert!(output.core_check_path.is_none());
+    assert!(!output.output_dir.join("core.cbor").exists());
+    assert!(!output.output_dir.join("core-check.json").exists());
+
+    let report: SafetyReport =
+        serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
+            .unwrap();
+    assert_eq!(report.core_ir.status, "not_lowerable");
+    assert!(report.core_ir.core_ir_hash.is_none());
+    assert!(report.core_ir.contract.is_none());
+    assert!(report.core_ir.notes.is_empty());
+    let reason = report.core_ir.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("DecodeProof") && reason.contains("VerifySignature"),
+        "reason: {reason}"
+    );
+
+    let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    assert!(manifest.validation.core_check_hash.is_none());
+    let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert!(verified.core_ir_hash.is_none());
+    assert!(verified.core_check_hash.is_none());
+}
+
+#[test]
+fn verify_rejects_tampered_or_missing_coreir_file() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let core_path = output.core_path.clone().unwrap();
+    let original = std::fs::read(&core_path).unwrap();
+
+    std::fs::write(&core_path, b"not canonical coreir").unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("CoreIR hash mismatch"), "{error}");
+
+    std::fs::remove_file(&core_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("CoreIR file") && error.contains("missing or unreadable"),
+        "{error}"
+    );
+
+    std::fs::write(&core_path, original).unwrap();
+    verify_artifact_manifest(&output.manifest_path).unwrap();
+}
+
+#[test]
+fn verify_rejects_tampered_or_missing_core_checker_report() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let Some(check_path) = output.core_check_path.clone() else {
+        eprintln!("skipping core-check tamper test: Lean core_cli was not available at build time");
+        return;
+    };
+    let original = std::fs::read_to_string(&check_path).unwrap();
+
+    let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+    value["accepted"] = serde_json::json!(false);
+    std::fs::write(&check_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("CoreIR checker report hash mismatch"),
+        "{error}"
+    );
+
+    std::fs::remove_file(&check_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("CoreIR checker report") && error.contains("missing or unreadable"),
+        "{error}"
+    );
+
+    std::fs::write(&check_path, original).unwrap();
+    verify_artifact_manifest(&output.manifest_path).unwrap();
+}
+
+#[test]
+fn verify_rejects_checker_report_for_a_different_coreir_hash() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let Some(check_path) = output.core_check_path.clone() else {
+        eprintln!("skipping core-check hash-binding test: Lean core_cli was not available");
+        return;
+    };
+    let original = std::fs::read_to_string(&check_path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+    value["core_ir_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+    std::fs::write(&check_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    // Update the manifest binding so the checker report hash itself matches;
+    // verification must still reject because it belongs to another CoreIR.
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.core_check_hash =
+        Some(hash_value_prefixed(&canonicalize_json_value(&value)).unwrap());
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("different CoreIR hash"),
+        "unexpected error: {error}"
+    );
+
+    std::fs::write(&check_path, original).unwrap();
+}
+
+#[test]
+fn verify_rejects_core_check_hash_bound_to_non_lowerable_graph() {
+    let (_tmp, output) = build_fixture("dormancy_oracle");
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.core_check_hash = Some(format!("sha256:{}", "0".repeat(64)));
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no lowered CoreIR"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn cli_artifact_build_and_verify_report_coreir() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let tmp = tempfile::tempdir().unwrap();
+    let out_dir = tmp.path().join("bundle");
+
+    let build = Command::new(exe)
+        .args([
+            "artifact",
+            "build",
+            "--input",
+            "tests/fixtures/simple_arithmetic.json",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "artifact build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let core_path = out_dir.join("core.cbor");
+    assert!(core_path.is_file(), "core.cbor should be written");
+    let expected = lower_graph(&load_fixture("simple_arithmetic"))
+        .unwrap()
+        .contract
+        .canonical_bytes()
+        .unwrap();
+    assert_eq!(std::fs::read(&core_path).unwrap(), expected);
+    if locate_core_cli().is_some() {
+        assert!(out_dir.join("core-check.json").is_file());
+    }
+
+    let verify = Command::new(exe)
+        .args([
+            "artifact",
+            "verify",
+            "--manifest",
+            out_dir.join("canvas.contract.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "artifact verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    assert!(output.contains("CoreIR hash: sha256:"), "{output}");
+}

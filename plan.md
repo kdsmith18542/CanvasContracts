@@ -20,7 +20,7 @@ Tauri desktop editor.
 | WASM compilation | ✅ `wasm-encoder` output targeting `baals-wasm-v1` (`env` host imports, `main(args_ptr, args_len) -> i32`), wasmtime-validated; byte values travel as `(ptr << 32) | len` descriptors backed by data segments |
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
-| Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
+| Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock`; CoreIR-lowerable graphs emit `core.cbor` and a deterministic `core_ir` safety-report section, the Lean `core_cli` check runs when available (`core-check.json` bound by `manifest.validation.core_check_hash`), `artifact verify` re-derives CoreIR and validates both files; unsupported graphs record `not_lowerable` + reason |
 | Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw` and synthetic constant-`If`/read-add graphs with GraphExecutor fidelity and Lean checker acceptance, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; checker not yet wired into `artifact build`; specs/limits/`when` guards, remaining graph nodes and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
@@ -39,9 +39,10 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 305 tests passing
+cargo test --jobs 2                 # 312 tests passing
 cargo test --test hardening_property_tests   # proptest + deterministic mutation fuzz
 cargo test --test malicious_wasm_tests       # malicious WASM corpus
+cargo test --test artifact_coreir_tests      # artifact CoreIR emission + Lean checker/verify
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
@@ -196,10 +197,11 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    reasons; `ccl format` prints canonical CCL from a file.
    `tests/ccl_text_tests.rs` (9 tests) and `tests/ccl_migration_tests.rs`
    (5 tests) cover round-trips, refusals, fidelity and the CLI.
-   Still to do: call the checker from `artifact build` once CoreIR is produced
-   by the compiler/back end, convert remaining graph node types, remaining
-   text rules/type checker, keeping all existing test graphs green through the
-   new core.
+   `artifact build` now emits `core.cbor` and runs the Lean checker for
+   lowerable graphs (item 11). Still to do: convert remaining graph node
+   types, remaining text rules/type checker, replace the legacy graph → WASM
+   path with the CoreIR back end, keeping all existing test graphs green
+   through the new core.
 8. ✅ **Wire the AI assistant panel** — `AiAssistant`'s `PatternAnalysis` and
    nested types serialize to JSON; the Tauri command `analyze_patterns` runs
    the library `AiAssistant` on the graph and is registered in
@@ -245,7 +247,29 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
     (`--out`, `--json`). Remaining: dynamic editing/layout file mapping
     between canvas tree ids and text (source-of-truth UI integration) and
     converting the graph nodes CoreIR v1 still lacks.
-11. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
+11. **Artifact CoreIR + Lean per-build checker** — done for graphs CoreIR v1
+    can lower: `artifact build` writes canonical `core.cbor` and adds a
+    deterministic `core_ir` section to `safety-report.json` (`status:
+    "lowered"`, contract, handler, `core_ir_hash`, `cbor_size_bytes`, notes;
+    or `status: "not_lowerable"` with the lowering reason and no CoreIR files).
+    When the Lean `core_cli` is found (`CANVAS_LEAN_CORE_CLI` or
+    `lean/.lake/build/bin/core_cli`) the build runs it on `core.cbor`, fails
+    on refusal/runner error, writes `core-check.json` (`canvas.core-check.v1`)
+    and binds its canonical hash in `manifest.validation.core_check_hash`
+    (covered by manifest signing); `CANVAS_REQUIRE_LEAN=1` makes a missing
+    checker fail lowerable builds, otherwise it warns and keeps the report
+    reproducible across machines. `artifact verify` re-derives the graph's
+    CoreIR, compares `core.cbor` byte for byte, validates the checker sidecar
+    hash/schema/CoreIR-hash/acceptance, and returns `core_ir_hash` +
+    `core_check_hash`. Golden safety-report hashes for `storage_rw` and
+    `dormancy_oracle` were intentionally regenerated; WASM hashes are
+    unchanged. Tests: `tests/artifact_coreir_tests.rs` (7 tests: emitted
+    CoreIR/checker binding, unsupported graph report, tampered/missing CoreIR,
+    tampered/missing checker report, foreign CoreIR hash, non-lowerable
+    binding, CLI build/verify). Remaining: require the checker for every build
+    once all graph nodes lower, emit WASM from CoreIR, and bundle `core_cli`
+    for release binaries.
+12. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
 

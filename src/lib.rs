@@ -45,7 +45,8 @@ pub use adapter::{
 };
 pub use artifact::{
     build_artifact_bundle, inspect_artifact_manifest, sign_artifact_manifest,
-    verify_artifact_manifest, verify_artifact_manifest_with_trust, SignatureStatus, TrustedSigners,
+    verify_artifact_manifest, verify_artifact_manifest_with_trust, CoreCheckReport, CoreIrReport,
+    SignatureStatus, TrustedSigners, CORE_CHECK_SCHEMA,
 };
 pub use baals::{create_client, sign_payload, BaalsClient, MockBaalsClient};
 pub use chrononode::{submit_artifact_bundle, validate_content_hash_format, ArchiveSubmitResult};

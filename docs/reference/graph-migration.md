@@ -138,9 +138,13 @@ commands.
 
 ## Not yet done
 
-- `artifact build` still uses the legacy graph → AST → WASM pipeline; wiring
-  CoreIR and `core::lean_checker` into the build output waits for the BaaLS
-  back end to emit CoreIR bundles.
+- `artifact build` still compiles WASM through the legacy graph → AST → WASM
+  pipeline, but it now lowers supported graphs to CoreIR and emits `core.cbor`
+  plus the deterministic `core_ir` safety-report section, runs the Lean checker
+  when `core_cli` is available (`core-check.json` bound in
+  `manifest.validation.core_check_hash`), and records `not_lowerable` with the
+  reason otherwise. Replacing the WASM path with the CoreIR back end waits for
+  the remaining nodes.
 - Converting the remaining nodes (crypto/proof/system access, messages, value
   transfer, strings/bools in storage, dynamic branching) comes with the
   back-end and library work; those graphs are refused by both `lower_graph`

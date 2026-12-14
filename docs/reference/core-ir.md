@@ -16,8 +16,11 @@ it, and every back end translates it. The Rust implementation lives in
 > formatter, lowering to CoreIR; see [`ccl-text.md`](ccl-text.md)) and the
 > first graph → CoreIR migration slice (arithmetic, constant `If`, integer
 > storage; see [`graph-migration.md`](graph-migration.md)) are implemented and
-> tested. Still to come: wiring the checker into `artifact build` once the
-> compiler emits CoreIR, and converting the remaining graph node types.
+> tested. `artifact build` emits canonical `core.cbor` for lowerable graphs,
+> records a deterministic `core_ir` safety-report section, and runs the Lean
+> checker when `core_cli` is available (see below); still to come: converting
+> the remaining graph node types and replacing the legacy graph → WASM build
+> path with the CoreIR back end.
 
 ## Data model
 
@@ -176,8 +179,39 @@ Lean program re-checks the core form before a build is accepted.
   expression form), refuses 21 deliberately corrupted core forms with the
   expected violation codes, and refuses non-canonical/truncated CBOR.
 
-Wiring the checker into `artifact build` happens when the compiler emits
-CoreIR; today the build pipeline still lowers graphs directly to WASM.
+### Artifact build integration
+
+`artifact build` lowers the graph with `graph_lowering::lower_graph`:
+
+- When lowering succeeds, the bundle carries `core.cbor` (the exact canonical
+  CBOR, SHA-256 = `core_ir_hash`) and `safety-report.json` gains a
+  deterministic `core_ir` section:
+  `{ "status": "lowered", "contract", "handler", "core_ir_hash",
+  "cbor_size_bytes", "notes" }`.
+- When the graph cannot lower yet, the section records
+  `{ "status": "not_lowerable", "reason": "<lowering error>" }` and no
+  `core.cbor` is written; the legacy graph → AST → WASM pipeline still builds
+  the WASM artifact.
+- If `core_cli` is found (`CANVAS_LEAN_CORE_CLI` or
+  `lean/.lake/build/bin/core_cli`), the build runs `core_cli check` on
+  `core.cbor`, fails if the checker refuses or cannot run, and writes
+  `core-check.json` (`canvas.core-check.v1`: `core_ir_hash`, `checker`,
+  `accepted`, `exit_code`, `violations`, `error`). Its canonical JSON hash is
+  bound in `manifest.validation.core_check_hash` (covered by the manifest
+  signature). With `CANVAS_REQUIRE_LEAN=1` a missing checker fails a lowerable
+  build; otherwise a warning says it was skipped.
+- `safety-report.json` stays reproducible across machines: the
+  environment-dependent checker outcome lives only in the signed sidecar
+  binding, while `core_ir` is deterministic.
+- `artifact verify` re-derives the graph's canonical CoreIR, requires
+  `core.cbor` to match byte for byte and the safety-report hash, and when
+  `manifest.validation.core_check_hash` is present validates the sidecar hash,
+  schema, matching `core_ir_hash` and accepted/empty-violations status.
+  `ArtifactVerifyOutput` exposes `core_ir_hash` and `core_check_hash`.
+
+`tests/artifact_coreir_tests.rs` covers the emitted CoreIR, the checker
+sidecar/hash binding, `not_lowerable` reporting, tamper/missing/foreign-hash
+rejections and the CLI build/verify flow.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};
