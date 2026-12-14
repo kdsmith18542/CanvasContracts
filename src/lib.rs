@@ -8,6 +8,7 @@ pub mod abi;
 pub mod adapter;
 pub mod artifact;
 pub mod baals;
+pub mod ccl;
 pub mod chrononode;
 pub mod compiler;
 pub mod config;

@@ -12,9 +12,10 @@ it, and every back end translates it. The Rust implementation lives in
 > the Rust ↔ Lean differential harness (`src/core/differential.rs` +
 > `lean/CanvasCore/Differential.lean`), and the per-build Lean checker over
 > canonical CBOR (`lean/CanvasCore/Cbor.lean`, `Checker.lean`,
-> `core_cli check`) are implemented and tested. Still to come: wiring the
-> checker into `artifact build` once the compiler emits CoreIR, graph → CoreIR
-> lowering and the CCL text syntax.
+> `core_cli check`) and the first CCL text front end (parser, canonical
+> formatter, lowering to CoreIR; see [`ccl-text.md`](ccl-text.md)) are
+> implemented and tested. Still to come: wiring the checker into
+> `artifact build` once the compiler emits CoreIR and graph → CoreIR lowering.
 
 ## Data model
 

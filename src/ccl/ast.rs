@@ -1,0 +1,146 @@
+//! Syntax tree for the CCL text form of a CoreIR contract.
+//!
+//! The text is the source of truth and the canvas is a view of the same tree
+//! (see `docs/plan/LANGUAGE_CORE_DESIGN.md`). This AST is what the parser
+//! produces, the canonical formatter prints, and [`super::lower`] lowers to
+//! CoreIR.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contract {
+    pub name: String,
+    pub assets: Vec<AssetDecl>,
+    pub roles: Vec<String>,
+    pub states: Vec<String>,
+    pub initial_state: Option<String>,
+    pub storage: Vec<StorageDecl>,
+    pub handlers: Vec<Handler>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetDecl {
+    pub name: String,
+    /// Unit type; CoreIR v1 asset amounts are `u128`.
+    pub unit: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handler {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub in_state: Option<String>,
+    pub next_state: Option<String>,
+    pub by: CallerClause,
+    pub uses: Vec<EffectClause>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerClause {
+    Anyone,
+    Role(String),
+    Actor(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectClause {
+    Read(String),
+    Write(String),
+    Send(String),
+    Emit(String),
+    Now,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExpr {
+    Named(String),
+    Address { chain: Option<String> },
+    Generic { name: String, args: Vec<TypeArg> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    Nat(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    Let {
+        name: String,
+        expr: Expr,
+    },
+    Put {
+        map: String,
+        key: Expr,
+        value: Expr,
+    },
+    Emit {
+        event: String,
+        args: Vec<Expr>,
+    },
+    Send {
+        route: String,
+        recipient: Expr,
+        value: Expr,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    UInt(u128),
+    /// Negative integer literal (non-negative values are [`Expr::UInt`]).
+    Int(i128),
+    Bool(bool),
+    Text(String),
+    Bytes(Vec<u8>),
+    /// Implicit caller address (`sender`).
+    Sender,
+    Ident(String),
+    Call {
+        target: String,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Compare {
+        op: CmpOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Not(Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}

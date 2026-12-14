@@ -15,7 +15,10 @@ src/
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
   core/                 CoreIR v1: typed contract/handler model, deterministic CBOR
-                        + SHA-256 hash, executable Rust reference interpreter
+                        + SHA-256 hash, executable Rust reference interpreter,
+                        differential harness + Lean checker client
+  ccl/                  CCL text syntax: lexer/parser, canonical formatter +
+                        text_hash, lowering to CoreIR (docs/reference/ccl-text.md)
   artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing
   abi/                  WIT package generation/validation/hashing
   wasm/                 wasmtime runtime, fuel metering, BaaLS env host functions

@@ -1,0 +1,1090 @@
+//! Tests for the CCL text front end: parser, canonical formatter, lowering to
+//! CoreIR, source-level rule errors, interpreter behaviour and (when the Lean
+//! runner is built) the per-build checker over canonical CBOR.
+
+use canvas_contracts::ccl::{compile_text, parse_contract};
+use canvas_contracts::core::{
+    lean_checker::run_lean_checker, AbortReason, AssetDecl, AssetKind, AssetTransfer, BinaryOp,
+    Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
+    Literal, Operand, Param, SendMessage, Stmt, StorageField, Value, ValueId,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+const TOKEN_CCL: &str = r#"
+// Resurgence-style token from docs/plan/LANGUAGE_CORE_DESIGN.md
+contract Token {
+  asset Coin: u128            // linear: can be split and merged, never copied or dropped
+  role Minter
+
+  storage {
+    balances: Map<Address, Coin>
+  }
+
+  handler transfer(to: Address, amount: u128)
+    by anyone
+    uses write(balances)
+  {
+    let c = balances.take(sender, amount)   // aborts if the sender has less
+    balances.put(to, c)                     // forget this line and it won't compile
+  }
+
+  handler mint(to: Address, amount: u128)
+    by role Minter                          // brings `cap: Cap<Minter>` into scope
+    uses write(balances)
+  {
+    balances.put(to, Coin.mint(cap, amount))
+  }
+}
+"#;
+
+const ESCROW_CCL: &str = r#"
+contract Escrow {
+  asset Native: u128
+  role Arbiter
+  states Open | Released | Refunded
+
+  storage {
+    held: Map<Address, Native>
+  }
+
+  handler deposit(amount: u128) in Open
+    by actor buyer
+    uses write(held)
+  {
+    held.put("escrow", amount)
+  }
+
+  handler release(to: Address, amount: u128) in Open -> Released
+    by role Arbiter
+    uses write(held), send(native), emit(Released)
+  {
+    let c = held.take("escrow", amount)
+    emit Released("escrow")
+    send native to to <- c
+  }
+}
+"#;
+
+const TOKEN_CANONICAL: &str = r#"contract Token {
+  asset Coin: u128
+  role Minter
+
+  storage {
+    balances: Map<Address, Coin>
+  }
+
+  handler transfer(to: Address, amount: u128)
+    by anyone
+    uses write(balances)
+  {
+    let c = balances.take(sender, amount)
+    balances.put(to, c)
+  }
+
+  handler mint(to: Address, amount: u128)
+    by role Minter
+    uses write(balances)
+  {
+    balances.put(to, Coin.mint(cap, amount))
+  }
+}
+"#;
+
+const ESCROW_CANONICAL: &str = r#"contract Escrow {
+  asset Native: u128
+  role Arbiter
+  states Open | Released | Refunded
+
+  storage {
+    held: Map<Address, Native>
+  }
+
+  handler deposit(amount: u128) in Open
+    by actor buyer
+    uses write(held)
+  {
+    held.put("escrow", amount)
+  }
+
+  handler release(to: Address, amount: u128) in Open -> Released
+    by role Arbiter
+    uses write(held), send(native), emit(Released)
+  {
+    let c = held.take("escrow", amount)
+    emit Released("escrow")
+    send native to to <- c
+  }
+}
+"#;
+
+const ALL_TYPES_CCL: &str = r#"
+contract AllTypes {
+  asset Coin: u128
+  asset Native: u128
+  role Minter
+  states Open | Closed
+  initial Open
+
+  storage {
+    data: Map<bytes, Coin>
+    decimals: Map<i64, u128>
+    misc: Option<Vault<Native>>
+  }
+
+  handler types(
+    unit: unit,
+    flag: bool,
+    small: u8,
+    delta: i64,
+    price: Decimal<2>,
+    raw: bytes,
+    label: text,
+    owner: Address,
+    remote: Address@base,
+    coin: Coin,
+    v: Vault<Native>,
+    minter: Cap<Minter>,
+    table: Map<text, u128>,
+    items: BoundedVec<u8, 32>,
+    maybe: Option<text>,
+    outcome: Result<bool, text>
+  )
+    by role Minter
+    uses read(data), now
+  {
+    let _unused = 1
+  }
+
+  handler put_data(key: bytes, amount: u128)
+    by anyone
+    uses write(data)
+  {
+    data.put(key, amount)
+  }
+
+  handler mint(amount: u128)
+    by role Minter
+    uses write(data)
+  {
+    data.put(b"07", Coin.mint(cap, amount))
+  }
+
+  handler get_data(key: bytes)
+    by anyone
+    uses read(data), emit(Got)
+  {
+    let value = data.get(key)
+    emit Got(key, value)
+  }
+
+  handler merge(a: u128, b: u128)
+    by anyone
+    uses write(data)
+  {
+    let sum = Coin.merge(a, b)
+    data.put(b"09", sum)
+  }
+
+  handler calc(a: u128, b: u128) in Open -> Closed
+    by anyone
+    uses emit(Calc), now
+  {
+    let x = a - b
+    let y = x < b
+    let z = !y
+    emit Calc(x, y, z, true, -3, "note", b"0a0b", sender)
+  }
+
+  handler send_out(to: Address, amount: u128)
+    by role Minter
+    uses send(native)
+  {
+    let c = Coin.mint(cap, amount)
+    send native to to <- c
+  }
+}
+"#;
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn lean_cli() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "core_cli.exe"
+    } else {
+        "core_cli"
+    };
+    let built = manifest_dir().join("lean/.lake/build/bin").join(exe_name);
+    if built.is_file() {
+        return Some(built);
+    }
+    let lake = std::env::var("LAKE_BIN").unwrap_or_else(|_| "lake".to_string());
+    let status = Command::new(&lake)
+        .args(["build", "core_cli"])
+        .current_dir(manifest_dir().join("lean"))
+        .status()
+        .ok()?;
+    if status.success() && built.is_file() {
+        Some(built)
+    } else {
+        None
+    }
+}
+
+fn assert_lean_accepts(name: &str, contract: &CoreContract) {
+    let Some(cli) = lean_cli() else {
+        if std::env::var("CANVAS_REQUIRE_LEAN").as_deref() == Ok("1") {
+            panic!("CANVAS_REQUIRE_LEAN=1 but the Lean core_cli runner is not available");
+        }
+        eprintln!("skipping Lean checker for CCL contract '{name}'");
+        return;
+    };
+    let bytes = contract.canonical_bytes().unwrap();
+    let run = run_lean_checker(&cli, &bytes).unwrap();
+    assert!(
+        run.report.accepted(),
+        "Lean checker refused CCL contract '{name}': {:?}",
+        run.report
+    );
+    assert_eq!(run.exit_code, Some(0));
+    eprintln!(
+        "ccl -> core -> Lean checker accepted '{name}' ({} canonical CBOR bytes)",
+        bytes.len()
+    );
+}
+
+fn addr_ty() -> CoreType {
+    CoreType::Address { chain: None }
+}
+
+fn uint_ty() -> CoreType {
+    CoreType::UInt { bits: 128 }
+}
+
+fn param(name: &str, ty: CoreType) -> Param {
+    Param {
+        name: name.to_string(),
+        ty,
+    }
+}
+
+fn bind(result: u32, linear: bool, expr: ExprKind) -> Stmt {
+    Stmt::Bind {
+        result: ValueId(result),
+        linear,
+        expr,
+    }
+}
+
+fn var(id: u32) -> Operand {
+    Operand::Var(ValueId(id))
+}
+
+fn param_op(index: u32) -> Operand {
+    Operand::Param(index)
+}
+
+fn lit(value: Literal) -> Operand {
+    Operand::Lit(value)
+}
+
+fn expected_token_core() -> CoreContract {
+    CoreContract::new("Token")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_roles(&["Minter"])
+        .with_storage(vec![StorageField {
+            name: "balances".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(addr_ty()),
+                value: Box::new(CoreType::Asset("Coin".to_string())),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "transfer".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::CallerAddress),
+                bind(
+                    1,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: var(0),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(1),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "mint".to_string(),
+            by: CallerSpec::Role("Minter".to_string()),
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::AssetMint {
+                        asset: "Coin".to_string(),
+                        cap: "Minter".to_string(),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+fn expected_escrow_core() -> CoreContract {
+    CoreContract::new("Escrow")
+        .with_assets(vec![AssetDecl {
+            name: "Native".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_roles(&["Arbiter"])
+        .with_states(&["Open", "Released", "Refunded"])
+        .with_storage(vec![StorageField {
+            name: "held".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(addr_ty()),
+                value: Box::new(CoreType::Asset("Native".to_string())),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "deposit".to_string(),
+            by: CallerSpec::Actor("buyer".to_string()),
+            uses: vec![Effect::Write("held".to_string())],
+            in_state: Some("Open".to_string()),
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![Stmt::PutStorage {
+                map: "held".to_string(),
+                key: lit(Literal::Text("escrow".to_string())),
+                value: param_op(0),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "release".to_string(),
+            by: CallerSpec::Role("Arbiter".to_string()),
+            uses: vec![
+                Effect::Write("held".to_string()),
+                Effect::Send("native".to_string()),
+                Effect::Emit("Released".to_string()),
+            ],
+            in_state: Some("Open".to_string()),
+            next_state: Some("Released".to_string()),
+            params: vec![param("to", addr_ty()), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "held".to_string(),
+                        key: lit(Literal::Text("escrow".to_string())),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Released".to_string(),
+                    data: vec![lit(Literal::Text("escrow".to_string()))],
+                },
+            ],
+            sends: vec![SendMessage {
+                route: "native".to_string(),
+                recipient: param_op(0),
+                value: Some(AssetTransfer {
+                    asset: "Native".to_string(),
+                    amount: var(0),
+                }),
+            }],
+        })
+}
+
+#[test]
+fn token_text_parses_prints_canonically_and_lowers_to_coreir() {
+    let contract = parse_contract(TOKEN_CCL).unwrap();
+    assert_eq!(contract.canonical_text(), TOKEN_CANONICAL);
+
+    // Canonical text is a fixed point: parse(print(ast)) == ast.
+    let reparsed = parse_contract(&contract.canonical_text()).unwrap();
+    assert_eq!(reparsed, contract);
+    assert_eq!(reparsed.canonical_text(), TOKEN_CANONICAL);
+    assert_eq!(reparsed.text_hash(), contract.text_hash());
+    assert!(contract.text_hash().starts_with("sha256:"));
+
+    // Comments and whitespace are not part of the tree or the text hash.
+    let reformatted = TOKEN_CCL.replace(
+        "// Resurgence-style token from docs/plan/LANGUAGE_CORE_DESIGN.md",
+        "/* another comment */",
+    );
+    let reformatted = reformatted.replace('\n', "\n\n");
+    assert_eq!(
+        parse_contract(&reformatted).unwrap().text_hash(),
+        contract.text_hash()
+    );
+
+    // Changing the contract changes the hash.
+    let changed = TOKEN_CCL.replace("amount: u128", "amount: u64");
+    assert_ne!(
+        parse_contract(&changed).unwrap().text_hash(),
+        contract.text_hash()
+    );
+
+    let core = contract.to_core().unwrap();
+    assert_eq!(core, expected_token_core());
+    assert_lean_accepts("Token", &core);
+}
+
+#[test]
+fn escrow_text_lowers_to_coreir_and_runs_on_the_interpreter() {
+    let contract = parse_contract(ESCROW_CCL).unwrap();
+    assert_eq!(contract.canonical_text(), ESCROW_CANONICAL);
+    assert_eq!(parse_contract(ESCROW_CANONICAL).unwrap(), contract);
+
+    let core = contract.to_core().unwrap();
+    assert_eq!(core, expected_escrow_core());
+    assert_lean_accepts("Escrow", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    let buyer = Caller {
+        address: Some("0xbuyer".to_string()),
+        actors: BTreeMap::from([("buyer".to_string(), "0xbuyer".to_string())]),
+        ..Caller::default()
+    };
+    let intruder = Caller::anyone().with_address("0xstranger");
+    let arbiter = Caller::anyone().with_role("Arbiter");
+    let escrow = Value::Text("escrow".to_string());
+
+    assert_eq!(
+        interpreter
+            .call("deposit", &[Value::UInt(50)], &intruder)
+            .unwrap_err(),
+        AbortReason::Unauthorized("deposit".to_string())
+    );
+    interpreter
+        .call("deposit", &[Value::UInt(50)], &buyer)
+        .unwrap();
+    assert_eq!(interpreter.balance("held", &escrow).unwrap(), 50);
+
+    let outcome = interpreter
+        .call(
+            "release",
+            &[Value::Text("seller".to_string()), Value::UInt(20)],
+            &arbiter,
+        )
+        .unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Released"));
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(outcome.events[0].event, "Released");
+    assert_eq!(outcome.sends.len(), 1);
+    assert_eq!(outcome.sends[0].route, "native");
+    assert_eq!(outcome.sends[0].asset.as_deref(), Some("Native"));
+    assert_eq!(outcome.sends[0].amount, Some(20));
+    assert_eq!(
+        outcome.sends[0].recipient,
+        Value::Text("seller".to_string())
+    );
+    assert_eq!(interpreter.balance("held", &escrow).unwrap(), 30);
+
+    assert_eq!(
+        interpreter
+            .call(
+                "release",
+                &[Value::Text("seller".to_string()), Value::UInt(30)],
+                &arbiter,
+            )
+            .unwrap_err(),
+        AbortReason::WrongState {
+            handler: "release".to_string(),
+            expected: "Open".to_string(),
+            actual: "Released".to_string(),
+        }
+    );
+}
+
+#[test]
+fn token_text_on_the_interpreter_conserves_balances() {
+    let (_, core) = compile_text(TOKEN_CCL).unwrap();
+    let mut interpreter = Interpreter::new(core);
+    let minter = Caller::anyone().with_role("Minter");
+    let alice = Caller::anyone().with_address("alice");
+    let stranger = Caller::anyone().with_address("mallory");
+    let alice_key = Value::Text("alice".to_string());
+    let bob_key = Value::Text("bob".to_string());
+
+    interpreter
+        .call("mint", &[alice_key.clone(), Value::UInt(100)], &minter)
+        .unwrap();
+    interpreter
+        .call("transfer", &[bob_key.clone(), Value::UInt(40)], &alice)
+        .unwrap();
+    assert_eq!(interpreter.balance("balances", &alice_key).unwrap(), 60);
+    assert_eq!(interpreter.balance("balances", &bob_key).unwrap(), 40);
+
+    assert_eq!(
+        interpreter
+            .call("transfer", &[bob_key.clone(), Value::UInt(1_000)], &alice,)
+            .unwrap_err(),
+        AbortReason::InsufficientBalance {
+            map: "balances".to_string(),
+            available: 60,
+            requested: 1_000,
+        }
+    );
+    assert_eq!(
+        interpreter
+            .call("mint", &[bob_key.clone(), Value::UInt(5)], &stranger)
+            .unwrap_err(),
+        AbortReason::Unauthorized("mint".to_string())
+    );
+    assert_eq!(interpreter.balance("balances", &alice_key).unwrap(), 60);
+}
+
+#[test]
+fn all_types_text_roundtrips_and_lowers_to_checked_coreir() {
+    let contract = parse_contract(ALL_TYPES_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    assert_eq!(core.initial_state.as_deref(), Some("Open"));
+    // Every CoreType variant from the text survives lowering.
+    let types_handler = core.handler("types").unwrap();
+    assert_eq!(types_handler.params.len(), 16);
+    assert_eq!(
+        types_handler.params[13].ty,
+        CoreType::BoundedVec {
+            element: Box::new(CoreType::UInt { bits: 8 }),
+            max_len: 32,
+        }
+    );
+    assert_eq!(
+        types_handler.params[12].ty,
+        CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(CoreType::UInt { bits: 128 }),
+            max_entries: None,
+        }
+    );
+    let calc = core.handler("calc").unwrap();
+    assert_eq!(calc.in_state.as_deref(), Some("Open"));
+    assert_eq!(calc.next_state.as_deref(), Some("Closed"));
+    let mut saw_sub = false;
+    let mut saw_lt = false;
+    let mut saw_not = false;
+    for stmt in &calc.body {
+        if let Stmt::Bind { expr, .. } = stmt {
+            match expr {
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Sub, ..
+                } => saw_sub = true,
+                ExprKind::Compare {
+                    op: CompareOp::Lt, ..
+                } => saw_lt = true,
+                ExprKind::Not { .. } => saw_not = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_sub && saw_lt && saw_not);
+    assert_eq!(core.handler("merge").unwrap().body.len(), 2);
+    assert_eq!(core.handler("send_out").unwrap().sends.len(), 1);
+    assert_lean_accepts("AllTypes", &core);
+
+    // Run put/mint/merge/get on the interpreter too.
+    let mut interpreter = Interpreter::new(core);
+    let minter = Caller::anyone().with_role("Minter");
+    interpreter
+        .call(
+            "put_data",
+            &[Value::Bytes(vec![1, 2]), Value::UInt(5)],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    interpreter
+        .call("mint", &[Value::UInt(5)], &minter)
+        .unwrap();
+    interpreter
+        .call(
+            "merge",
+            &[Value::UInt(2), Value::UInt(3)],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .balance("data", &Value::Bytes(vec![0x07]))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        interpreter
+            .balance("data", &Value::Bytes(vec![0x09]))
+            .unwrap(),
+        5
+    );
+    let outcome = interpreter
+        .call(
+            "calc",
+            &[Value::UInt(7), Value::UInt(4)],
+            &Caller::anyone().with_address("alice"),
+        )
+        .unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Closed"));
+    // emit Calc(x, y, z, true, -3, "note", b"0a0b", sender)
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(outcome.events[0].data[0], Value::UInt(3));
+    assert_eq!(outcome.events[0].data[1], Value::Bool(true));
+    assert_eq!(outcome.events[0].data[2], Value::Bool(false));
+    assert_eq!(outcome.events[0].data[4], Value::Int(-3));
+    assert_eq!(outcome.events[0].data[6], Value::Bytes(vec![0x0a, 0x0b]));
+}
+
+fn lower_error(source: &str) -> String {
+    compile_text(source).unwrap_err().to_string()
+}
+
+#[test]
+fn source_level_rules_refuse_bad_programs_with_clear_messages() {
+    // Dropped linear asset: forget balances.put(to, c).
+    let dropped = TOKEN_CCL.replace(
+        "    balances.put(to, c)                     // forget this line and it won't compile\n",
+        "",
+    );
+    assert!(
+        lower_error(&dropped).contains("linear value `c` is never used (dropped)"),
+        "{}",
+        lower_error(&dropped)
+    );
+
+    // Reused linear asset: put the same coin twice.
+    let reused = TOKEN_CCL.replace(
+        "    balances.put(to, c)                     // forget this line and it won't compile\n",
+        "    balances.put(to, c)\n    balances.put(to, c)\n",
+    );
+    assert!(
+        lower_error(&reused).contains("linear value `c` is used more than once"),
+        "{}",
+        lower_error(&reused)
+    );
+
+    // Copying a linear value with `let`.
+    let copied = TOKEN_CCL.replace(
+        "    balances.put(to, c)                     // forget this line and it won't compile\n",
+        "    let d = c\n    balances.put(to, d)\n",
+    );
+    assert!(
+        lower_error(&copied).contains("linear value `c` cannot be copied with `let`"),
+        "{}",
+        lower_error(&copied)
+    );
+
+    // Mint without a role capability in scope.
+    let mint_anyone = TOKEN_CCL.replace(
+        "by role Minter                          // brings `cap: Cap<Minter>` into scope",
+        "by anyone",
+    );
+    assert!(
+        lower_error(&mint_anyone).contains("`cap` is not in scope"),
+        "{}",
+        lower_error(&mint_anyone)
+    );
+
+    // Mint with something other than `cap`.
+    let mint_bad_cap = TOKEN_CCL.replace("Coin.mint(cap, amount)", "Coin.mint(amount, amount)");
+    assert!(
+        lower_error(&mint_bad_cap).contains("must be `cap`"),
+        "{}",
+        lower_error(&mint_bad_cap)
+    );
+
+    // Undeclared asset.
+    let unknown_asset = TOKEN_CCL.replace("Coin.mint(cap, amount)", "Gold.mint(cap, amount)");
+    assert!(
+        lower_error(&unknown_asset).contains("`Gold` is not a declared asset"),
+        "{}",
+        lower_error(&unknown_asset)
+    );
+
+    // Undeclared storage map.
+    let unknown_map = TOKEN_CCL.replace("balances.put(to, c)", "ghost.put(to, c)");
+    assert!(
+        lower_error(&unknown_map).contains("storage map `ghost` is not declared"),
+        "{}",
+        lower_error(&unknown_map)
+    );
+
+    // `put` without the write effect.
+    let no_write = TOKEN_CCL.replace("uses write(balances)", "uses read(balances)");
+    let error = lower_error(&no_write);
+    assert!(
+        error.contains("must declare `write(balances)` in `uses`"),
+        "{}",
+        error
+    );
+
+    // `.take` without read or write effect.
+    let take_no_effect = ESCROW_CCL.replace(
+        "uses write(held), send(native), emit(Released)",
+        "uses send(native), emit(Released)",
+    );
+    let error = lower_error(&take_no_effect);
+    assert!(
+        error.contains("must declare `read(held)` or `write(held)` in `uses`"),
+        "{}",
+        error
+    );
+
+    // Missing emit effect.
+    let no_emit = ESCROW_CCL.replace(
+        "uses write(held), send(native), emit(Released)",
+        "uses write(held), send(native)",
+    );
+    let error = lower_error(&no_emit);
+    assert!(
+        error.contains("must declare `emit(Released)` in `uses`"),
+        "{}",
+        error
+    );
+
+    // Missing send effect.
+    let no_send = ESCROW_CCL.replace(
+        "uses write(held), send(native), emit(Released)",
+        "uses write(held), emit(Released)",
+    );
+    let error = lower_error(&no_send);
+    assert!(
+        error.contains("must declare `send(native)` in `uses`"),
+        "{}",
+        error
+    );
+
+    // `uses` names an undeclared storage field.
+    let ghost_effect = TOKEN_CCL.replace("uses write(balances)", "uses write(ghost)");
+    let error = lower_error(&ghost_effect);
+    assert!(
+        error.contains("storage field `ghost` is not declared"),
+        "{}",
+        error
+    );
+
+    // Unknown role.
+    let unknown_role = TOKEN_CCL.replace(
+        "by role Minter                          // brings `cap: Cap<Minter>` into scope",
+        "by role Owner",
+    );
+    assert!(
+        lower_error(&unknown_role).contains("role `Owner` is not declared"),
+        "{}",
+        lower_error(&unknown_role)
+    );
+
+    // Undeclared state.
+    let bad_state = ESCROW_CCL.replace("in Open -> Released", "in Open -> Bogus");
+    assert!(
+        lower_error(&bad_state).contains("state `Bogus` which is not declared"),
+        "{}",
+        lower_error(&bad_state)
+    );
+
+    // Initial state not declared.
+    let bad_initial = ESCROW_CCL.replace(
+        "states Open | Released | Refunded",
+        "states Open | Released | Refunded\n  initial Missing",
+    );
+    assert!(
+        lower_error(&bad_initial).contains("initial state `Missing` is not declared"),
+        "{}",
+        lower_error(&bad_initial)
+    );
+
+    // Statements after a send are refused (messages queue after the body).
+    let after_send = ESCROW_CCL.replace(
+        "    send native to to <- c\n",
+        "    send native to to <- c\n    emit Released(\"escrow\")\n",
+    );
+    assert!(
+        lower_error(&after_send).contains("statements cannot follow a `send`"),
+        "{}",
+        lower_error(&after_send)
+    );
+
+    // Sending a non-linear value.
+    let send_param = ESCROW_CCL.replace("send native to to <- c", "send native to to <- amount");
+    let error = lower_error(&send_param);
+    assert!(
+        error.contains("`send` value must be a linear asset value"),
+        "{}",
+        error
+    );
+
+    // Unknown names and reserved parameter names.
+    let unknown_name = TOKEN_CCL.replace("balances.put(to, c)", "balances.put(bogus, c)");
+    assert!(
+        lower_error(&unknown_name).contains("unknown name `bogus`"),
+        "{}",
+        lower_error(&unknown_name)
+    );
+    let reserved = TOKEN_CCL.replace("amount: u128)", "sender: u128)");
+    assert!(
+        lower_error(&reserved).contains("`sender` is reserved"),
+        "{}",
+        lower_error(&reserved)
+    );
+
+    // Duplicate handler.
+    let duplicate_handler = TOKEN_CCL.replacen(
+        "  handler mint(to: Address, amount: u128)",
+        "  handler transfer(to: Address, amount: u128)\n    by anyone\n    uses write(balances)\n  {\n    balances.put(to, amount)\n  }\n\n  handler mint(to: Address, amount: u128)",
+        1,
+    );
+    assert!(
+        lower_error(&duplicate_handler).contains("handler `transfer` is declared more than once"),
+        "{}",
+        lower_error(&duplicate_handler)
+    );
+
+    // Redeclaring a local name.
+    let redefined = TOKEN_CCL.replace(
+        "    balances.put(to, c)                     // forget this line and it won't compile\n",
+        "    let c = amount\n    balances.put(to, c)\n",
+    );
+    assert!(
+        lower_error(&redefined).contains("name `c` is already defined"),
+        "{}",
+        lower_error(&redefined)
+    );
+
+    // `cap` used outside mint.
+    let cap_misuse = TOKEN_CCL.replace(
+        "    balances.put(to, Coin.mint(cap, amount))",
+        "    let x = cap\n    balances.put(to, Coin.mint(cap, amount))",
+    );
+    assert!(
+        lower_error(&cap_misuse).contains("`cap` is only valid"),
+        "{}",
+        lower_error(&cap_misuse)
+    );
+
+    // Asset unit type must be u128 in CoreIR v1.
+    let bad_unit = TOKEN_CCL.replace("asset Coin: u128", "asset Coin: u64");
+    assert!(
+        lower_error(&bad_unit).contains("must declare unit type `u128`"),
+        "{}",
+        lower_error(&bad_unit)
+    );
+
+    // Unknown type name.
+    let bad_type = TOKEN_CCL.replace(
+        "balances: Map<Address, Coin>",
+        "balances: Map<Address, Gold>",
+    );
+    assert!(
+        lower_error(&bad_type).contains("unknown type `Gold`"),
+        "{}",
+        lower_error(&bad_type)
+    );
+}
+
+#[test]
+fn parser_errors_have_positions_and_name_unsupported_clauses() {
+    // Missing `by`.
+    let error =
+        parse_contract("contract X {\n  handler h()\n    uses now\n  {\n  }\n}\n").unwrap_err();
+    assert!(
+        error.to_string().contains("missing a `by` clause"),
+        "{error}"
+    );
+
+    // Missing `uses`.
+    let error =
+        parse_contract("contract X {\n  handler h()\n    by anyone\n  {\n  }\n}\n").unwrap_err();
+    assert!(
+        error.to_string().contains("missing a `uses` clause"),
+        "{error}"
+    );
+
+    // Specs from the design sketch are not in CoreIR v1 yet.
+    let error = parse_contract(
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n    ensures true\n  {\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`ensures` clauses are not part of CoreIR v1 yet"),
+        "{error}"
+    );
+    let error = parse_contract(
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n    limit amount <= 10 per day\n  {\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`limit` clauses are not part of CoreIR v1 yet"),
+        "{error}"
+    );
+    let error = parse_contract(
+        "contract X {\n  handler h() in Open\n    by actor buyer when now > deadline\n    uses now\n  {\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`when` clauses are not part of CoreIR v1 yet"),
+        "{error}"
+    );
+
+    // Syntax error positions are line:col.
+    let error =
+        parse_contract("contract X {\n  storage {\n    x: Map<text, u128\n  }\n}\n").unwrap_err();
+    assert!(error.line >= 3, "{error}");
+    assert!(error.to_string().starts_with("line "), "{error}");
+
+    // Unknown contract item.
+    let error = parse_contract("contract X {\n  wallet Foo\n}\n").unwrap_err();
+    assert!(
+        error.to_string().contains("unknown contract item `wallet`"),
+        "{error}"
+    );
+
+    // Logical operators are not in CoreIR v1 yet.
+    let error = parse_contract(
+        "contract X {\n  handler h(a: bool, b: bool)\n    by anyone\n    uses now\n  {\n    let x = a && b\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("logical `&&` / `||` are not part of CoreIR v1 yet"),
+        "{error}"
+    );
+
+    // Bare calls are rejected in favour of method calls.
+    let error = parse_contract(
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n  {\n    let x = take(a)\n  }\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("bare call `take(...)` is not supported"),
+        "{error}"
+    );
+}
+
+#[test]
+fn expression_precedence_and_parentheses_roundtrip_through_canonical_text() {
+    let source = r#"
+contract Calc {
+  handler run(a: u128, b: u128, c: u128)
+    by anyone
+    uses emit(Calc)
+  {
+    let x = (a + b) * c
+    let y = a + b * c
+    let z = !(x < y) && false
+    emit Calc(x, y, z, -42, "a\"b\\c\n", b"00ff")
+  }
+}
+"#;
+    // `&&` is not in CoreIR v1 yet, so replace it with a supported expression.
+    let source = source.replace("!(x < y) && false", "!(x < y)");
+    let contract = parse_contract(&source).unwrap();
+    let canonical = contract.canonical_text();
+    assert!(canonical.contains("let x = (a + b) * c"), "{canonical}");
+    assert!(canonical.contains("let y = a + b * c"), "{canonical}");
+    assert!(canonical.contains("let z = !(x < y)"), "{canonical}");
+    assert!(canonical.contains(r#""a\"b\\c\n""#), "{canonical}");
+    assert!(canonical.contains("b\"00ff\""), "{canonical}");
+    assert!(canonical.contains("-42"), "{canonical}");
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+
+    let core = contract.to_core().unwrap();
+    let run = core.handler("run").unwrap();
+    // x = (a + b) * c: bind 0 = a + b, bind 1 = bind0 * c
+    // y = a + b * c: bind 2 = b * c, bind 3 = a + bind2
+    assert!(matches!(
+        &run.body[0],
+        Stmt::Bind {
+            result: ValueId(0),
+            expr: ExprKind::CheckedBinOp {
+                op: BinaryOp::Add,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[1],
+        Stmt::Bind {
+            result: ValueId(1),
+            expr: ExprKind::CheckedBinOp {
+                op: BinaryOp::Mul,
+                left: Operand::Var(ValueId(0)),
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[2],
+        Stmt::Bind {
+            result: ValueId(2),
+            expr: ExprKind::CheckedBinOp {
+                op: BinaryOp::Mul,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[3],
+        Stmt::Bind {
+            result: ValueId(3),
+            expr: ExprKind::CheckedBinOp {
+                op: BinaryOp::Add,
+                right: Operand::Var(ValueId(2)),
+                ..
+            },
+            ..
+        }
+    ));
+}
