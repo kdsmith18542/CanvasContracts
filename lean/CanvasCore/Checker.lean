@@ -241,6 +241,9 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
   | .array [.text "const", literal] => pure (.const (← decodeLiteral literal))
   | .array [.text "param", .uint index] => pure (.param index)
   | .array [.text "caller_address"] => pure .callerAddress
+  | .array [.text "contract_id"] => pure .contractId
+  | .array [.text "block_height"] => pure .blockHeight
+  | .array [.text "now"] => pure .now
   | .array [.text "checked_binop", .text op, left, right] =>
       pure (.checkedBinOp (← decodeBinaryOp op) (← decodeOperand left) (← decodeOperand right))
   | .array [.text "compare", .text op, left, right] =>
@@ -467,6 +470,12 @@ def usesEmit (handler : Handler) (event : String) : Bool :=
     | .emit name => name == event
     | _ => false)
 
+def usesNow (handler : Handler) : Bool :=
+  handler.uses.any (fun effect =>
+    match effect with
+    | .now => true
+    | _ => false)
+
 /-- Records a use of an operand: parameter bounds, bound values and linear use counts. -/
 def useOperand (state : HandlerCheck) (operand : Operand) : HandlerCheck :=
   match operand with
@@ -503,6 +512,11 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
       if index < state.handler.params.length then state
       else addViolation state (.paramOutOfRange state.handler.name index)
   | .callerAddress => state
+  | .contractId => state
+  | .blockHeight => state
+  | .now =>
+      if usesNow state.handler then state
+      else addViolation state (.missingEffect state.handler.name "now")
   | .checkedBinOp _ left right => useOperand (useOperand state left) right
   | .compare _ left right => useOperand (useOperand state left) right
   | .logicalAnd left right => useOperand (useOperand state left) right

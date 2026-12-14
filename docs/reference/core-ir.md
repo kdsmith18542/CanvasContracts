@@ -16,7 +16,8 @@ it, and every back end translates it. The Rust implementation lives in
 > formatter, lowering to CoreIR, self-checked CoreIR printing and graph to CCL
 > migration; see [`ccl-text.md`](ccl-text.md)) and the graph → CoreIR migration
 > slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
-> `Map<text, u128 | text | bool>` storage, `GetSender`, `CallContract` and
+> `Map<text, u128 | text | bool>` storage, environment reads `GetSender`/
+> `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `CallContract` and
 > `TransferValue` messages; see [`graph-migration.md`](graph-migration.md)) are
 > implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
@@ -32,7 +33,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -81,6 +82,13 @@ rules that the Lean semantics will define:
   match `caller.actors[A]`; `in_state` must equal the current typestate.
 - **Checked arithmetic:** unsigned and signed `Add`/`Sub`/`Mul`/`Div`/`Rem`
   abort with `Overflow`, `Underflow` or `DivideByZero` instead of wrapping.
+- **Environment reads:** `CallerAddress` reads `caller.address` (aborting
+  `unauthorized` when missing); `ContractId`, `BlockHeight` and `Now` read
+  `caller.contract_id` (text), `caller.block_height` (uint) and
+  `caller.block_timestamp` (uint), aborting with `missing_env` (`name` =
+  `contract_id`, `block_height` or `now`) when the call environment omits them.
+  The Lean checker and CCL front end require any handler reading `Now` to
+  declare the `Now` effect (`uses now`).
 - **Boolean connectives:** `And { left, right }`, `Or { left, right }` and
   `Not { operand }` evaluate their operands eagerly (both operands of `And`/
   `Or` are evaluated and consumed before the result is computed; there is no
@@ -171,8 +179,10 @@ JSON for:
   type mismatch that aborts atomically before any message is queued (4 calls).
 - **logic** — eager `And`/`Or`/`Not` truth tables, left/right non-boolean
   `type_mismatch` aborts, and eager evaluation of the right operand even when
-  the left side already decides the result (8 calls; 74 total across all
-  scenarios).
+  the left side already decides the result (8 calls).
+- **environment** — `ContractId`/`BlockHeight`/`Now` reads, environment-based
+  branching and `missing_env` aborts for each field (6 calls; 80 total across
+  all scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -194,7 +204,8 @@ Lean program re-checks the core form before a build is accepted.
   - storage operations target declared `Map` fields with matching `uses`
     effects (`StorageGet`/`StorageTake` need `read(m)` or `write(m)`;
     `PutStorage` needs `write(m)`);
-  - every `emit`/`send` has its `Emit(event)`/`Send(route)` effect;
+  - every `emit`/`send` has its `Emit(event)`/`Send(route)` effect and every
+    `Now` expression is covered by the `Now` effect (`uses now`);
   - `in_state`, `next_state`, `setState` and `initial_state` name declared
     states;
   - parameters are in range, value IDs are bound before use and only once
@@ -210,10 +221,11 @@ Lean program re-checks the core form before a build is accepted.
   `{"ok": bool, "violations": [{"code", "handler", "detail"}], "error": string|null}`
   and exits `0` when accepted, `1` when refused. The Rust client is
   `core::lean_checker::run_lean_checker(cli, cbor) -> CheckerRun`.
-- `tests/lean_checker_tests.rs` accepts valid Token, Escrow and `AllTypes`
-  contracts (the latter uses every `CoreType`, `Literal`, `Effect` and
-  expression form), refuses 21 deliberately corrupted core forms with the
-  expected violation codes, and refuses non-canonical/truncated CBOR.
+- `tests/lean_checker_tests.rs` accepts valid Token, Escrow, `AllTypes`,
+  `IfContract`, `Logic` and `Environment` contracts (the `AllTypes` contract
+  uses every `CoreType`, `Literal`, `Effect` and expression form), refuses 22
+  deliberately corrupted core forms with the expected violation codes, and
+  refuses non-canonical/truncated CBOR.
 
 ### Artifact build integration
 

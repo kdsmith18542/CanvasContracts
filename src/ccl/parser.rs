@@ -675,6 +675,15 @@ impl Parser {
                 if name == "sender" {
                     return Ok(Expr::Sender);
                 }
+                if name == "contract_id" {
+                    return Ok(Expr::ContractId);
+                }
+                if name == "block_height" {
+                    return Ok(Expr::BlockHeight);
+                }
+                if name == "now" {
+                    return Ok(Expr::Now);
+                }
                 if matches!(self.peek_kind(), TokenKind::Dot) {
                     self.bump();
                     let method = self.expect_ident()?;

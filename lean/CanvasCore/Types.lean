@@ -97,6 +97,9 @@ inductive ExprKind where
   | const (value : Literal)
   | param (index : Nat)
   | callerAddress
+  | contractId
+  | blockHeight
+  | now
   | checkedBinOp (op : BinaryOp) (left right : Operand)
   | compare (op : CompareOp) (left right : Operand)
   | logicalAnd (left right : Operand)

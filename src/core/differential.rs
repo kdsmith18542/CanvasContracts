@@ -18,6 +18,12 @@ pub struct CallerJson {
     pub roles: Vec<String>,
     #[serde(default)]
     pub actors: Vec<(String, String)>,
+    #[serde(default)]
+    pub contract_id: Option<String>,
+    #[serde(default, with = "super::serde_decimal::opt_u128_decimal")]
+    pub block_height: Option<u128>,
+    #[serde(default, with = "super::serde_decimal::opt_u128_decimal")]
+    pub block_timestamp: Option<u128>,
 }
 
 impl CallerJson {
@@ -26,7 +32,25 @@ impl CallerJson {
             address: self.address.clone(),
             roles: self.roles.iter().cloned().collect(),
             actors: self.actors.iter().cloned().collect(),
+            contract_id: self.contract_id.clone(),
+            block_height: self.block_height,
+            block_timestamp: self.block_timestamp,
         }
+    }
+
+    pub fn with_contract_id(mut self, contract_id: &str) -> Self {
+        self.contract_id = Some(contract_id.to_string());
+        self
+    }
+
+    pub fn with_block_height(mut self, height: u128) -> Self {
+        self.block_height = Some(height);
+        self
+    }
+
+    pub fn with_block_timestamp(mut self, timestamp: u128) -> Self {
+        self.block_timestamp = Some(timestamp);
+        self
     }
 }
 
@@ -40,6 +64,9 @@ impl From<&Caller> for CallerJson {
                 .iter()
                 .map(|(name, address)| (name.clone(), address.clone()))
                 .collect(),
+            contract_id: caller.contract_id.clone(),
+            block_height: caller.block_height,
+            block_timestamp: caller.block_timestamp,
         }
     }
 }
@@ -167,6 +194,9 @@ pub enum AbortJson {
     ParamOutOfRange {
         index: u32,
     },
+    MissingEnv {
+        name: String,
+    },
 }
 
 impl From<&AbortReason> for AbortJson {
@@ -225,6 +255,7 @@ impl From<&AbortReason> for AbortJson {
                 state: state.clone(),
             },
             AbortReason::ParamOutOfRange(index) => AbortJson::ParamOutOfRange { index: *index },
+            AbortReason::MissingEnv(name) => AbortJson::MissingEnv { name: name.clone() },
         }
     }
 }

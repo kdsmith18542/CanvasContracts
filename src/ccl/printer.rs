@@ -147,6 +147,9 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
         Expr::Text(text) => format_string(text),
         Expr::Bytes(bytes) => format!("b\"{}\"", hex::encode(bytes)),
         Expr::Sender => "sender".to_string(),
+        Expr::ContractId => "contract_id".to_string(),
+        Expr::BlockHeight => "block_height".to_string(),
+        Expr::Now => "now".to_string(),
         Expr::Ident(name) => name.clone(),
         Expr::Call {
             target,

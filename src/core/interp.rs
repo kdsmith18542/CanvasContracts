@@ -55,6 +55,12 @@ pub struct Caller {
     /// Address values of named actors (storage fields or parameters) used by
     /// `by <actor>` guards, e.g. `"buyer" -> "0xbuyer"`.
     pub actors: BTreeMap<String, String>,
+    /// Runtime contract identifier (`ExprKind::ContractId`).
+    pub contract_id: Option<String>,
+    /// Runtime block height (`ExprKind::BlockHeight`).
+    pub block_height: Option<u128>,
+    /// Runtime block timestamp (`ExprKind::Now`).
+    pub block_timestamp: Option<u128>,
 }
 
 impl Caller {
@@ -69,6 +75,21 @@ impl Caller {
 
     pub fn with_address(mut self, address: &str) -> Self {
         self.address = Some(address.to_string());
+        self
+    }
+
+    pub fn with_contract_id(mut self, contract_id: &str) -> Self {
+        self.contract_id = Some(contract_id.to_string());
+        self
+    }
+
+    pub fn with_block_height(mut self, height: u128) -> Self {
+        self.block_height = Some(height);
+        self
+    }
+
+    pub fn with_block_timestamp(mut self, timestamp: u128) -> Self {
+        self.block_timestamp = Some(timestamp);
         self
     }
 }
@@ -152,6 +173,8 @@ pub enum AbortReason {
     UnknownState(String),
     #[error("parameter index {0} is out of range")]
     ParamOutOfRange(u32),
+    #[error("missing environment value '{0}'")]
+    MissingEnv(String),
 }
 
 /// Map value types stored as numeric amounts (balances): missing keys default
@@ -584,6 +607,22 @@ impl Frame<'_> {
                 .clone()
                 .map(Value::Text)
                 .ok_or_else(|| AbortReason::Unauthorized(self.handler.name.clone())),
+            ExprKind::ContractId => self
+                .caller
+                .contract_id
+                .clone()
+                .map(Value::Text)
+                .ok_or_else(|| AbortReason::MissingEnv("contract_id".to_string())),
+            ExprKind::BlockHeight => self
+                .caller
+                .block_height
+                .map(Value::UInt)
+                .ok_or_else(|| AbortReason::MissingEnv("block_height".to_string())),
+            ExprKind::Now => self
+                .caller
+                .block_timestamp
+                .map(Value::UInt)
+                .ok_or_else(|| AbortReason::MissingEnv("now".to_string())),
             ExprKind::CheckedBinOp { op, left, right } => {
                 let left = self.operand(left)?;
                 let right = self.operand(right)?;

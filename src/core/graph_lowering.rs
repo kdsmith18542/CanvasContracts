@@ -8,7 +8,8 @@
 //! Supported nodes: `Start`, `End`, `Add`, `Subtract`, `Multiply`, `Divide`,
 //! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
 //! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
-//! `ReadStorage`, `WriteStorage`, `GetSender`, `CallContract` and
+//! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
+//! `GetBlockHeight`, `GetBlockTimestamp`, `CallContract` and
 //! `TransferValue`. The whole graph becomes one handler `main` with
 //! `by anyone`, no parameters and no typestate:
 //!
@@ -68,6 +69,9 @@ const SUPPORTED_NODES: &[&str] = &[
     "ReadStorage",
     "WriteStorage",
     "GetSender",
+    "GetContractId",
+    "GetBlockHeight",
+    "GetBlockTimestamp",
     "CallContract",
     "TransferValue",
 ];
@@ -626,6 +630,56 @@ impl Lowerer<'_> {
                 self.flow.insert((node.id, "flow_out".to_string()), true);
                 self.notes.push(format!(
                     "GetSender node `{}` lowered to ExprKind::CallerAddress; CoreIR aborts when the caller has no address while GraphExecutor falls back to the zero address",
+                    node.id
+                ));
+            }
+            "GetContractId" => {
+                if node.properties.contains_key("contract_id") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{label}: has a `contract_id` property; GraphExecutor would return the property value while CoreIR reads the call environment, so this graph is not lowered"
+                    )));
+                }
+                let result = self.bind(false, ExprKind::ContractId);
+                self.values
+                    .insert((node.id, "contract_id".to_string()), result);
+                self.value_types
+                    .insert((node.id, "contract_id".to_string()), CoreType::Text);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "GetContractId node `{}` lowered to ExprKind::ContractId; CoreIR aborts with missing_env when the caller environment has no contract_id while GraphExecutor falls back to the zero address",
+                    node.id
+                ));
+            }
+            "GetBlockHeight" => {
+                if node.properties.contains_key("height") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{label}: has a `height` property; GraphExecutor would return the property value while CoreIR reads the call environment, so this graph is not lowered"
+                    )));
+                }
+                let result = self.bind(false, ExprKind::BlockHeight);
+                self.values.insert((node.id, "height".to_string()), result);
+                self.value_types.insert(
+                    (node.id, "height".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "GetBlockHeight node `{}` lowered to ExprKind::BlockHeight; CoreIR aborts with missing_env when the caller environment has no block_height while GraphExecutor falls back to 0",
+                    node.id
+                ));
+            }
+            "GetBlockTimestamp" => {
+                let result = self.bind(false, ExprKind::Now);
+                self.values
+                    .insert((node.id, "timestamp".to_string()), result);
+                self.value_types.insert(
+                    (node.id, "timestamp".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.add_effect(Effect::Now);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "GetBlockTimestamp node `{}` lowered to ExprKind::Now with Effect::Now; CoreIR reads the caller environment's deterministic block_timestamp and aborts with missing_env without it while GraphExecutor returns the local wall clock",
                     node.id
                 ));
             }

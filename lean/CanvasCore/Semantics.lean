@@ -63,12 +63,16 @@ inductive AbortReason where
   | unknownStorageMap (map : String)
   | unknownState (state : String)
   | paramOutOfRange (index : Nat)
+  | missingEnv (name : String)
   deriving Repr, DecidableEq
 
 structure Caller where
   address : Option String := none
   roles : List String := []
   actors : List (String × String) := []
+  contract_id : Option String := none
+  block_height : Option Nat := none
+  block_timestamp : Option Nat := none
   deriving Repr, DecidableEq
 
 structure OutgoingMessage where
@@ -379,6 +383,18 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       match frame.caller.address with
       | some address => .ok (.text address, frame)
       | none => .error (.unauthorized frame.handler.name)
+  | .contractId =>
+      match frame.caller.contract_id with
+      | some id => .ok (.text id, frame)
+      | none => .error (.missingEnv "contract_id")
+  | .blockHeight =>
+      match frame.caller.block_height with
+      | some height => .ok (.uint height, frame)
+      | none => .error (.missingEnv "block_height")
+  | .now =>
+      match frame.caller.block_timestamp with
+      | some timestamp => .ok (.uint timestamp, frame)
+      | none => .error (.missingEnv "now")
   | .checkedBinOp op left right => do
       let (leftValue, frame1) ← evalOperand frame left
       let (rightValue, frame2) ← evalOperand frame1 right

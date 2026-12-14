@@ -15,6 +15,8 @@ use crate::core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+const RESERVED_EXPR_NAMES: &[&str] = &["sender", "cap", "contract_id", "block_height", "now"];
+
 fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
     Err(CclError::new(0, 0, message))
 }
@@ -310,6 +312,22 @@ impl LowerCtx<'_> {
         }
     }
 
+    fn require_now(&self) -> Result<(), CclError> {
+        let declared = self
+            .handler
+            .uses
+            .iter()
+            .any(|effect| matches!(effect, EffectClause::Now));
+        if declared {
+            Ok(())
+        } else {
+            self.error(format!(
+                "handler `{}` must declare `now` in `uses`",
+                self.handler.name
+            ))
+        }
+    }
+
     fn require_send(&self, route: &str) -> Result<(), CclError> {
         let declared = self
             .handler
@@ -383,6 +401,12 @@ impl LowerCtx<'_> {
         }
         match stmt {
             Stmt::Let { name, expr } => {
+                if RESERVED_EXPR_NAMES.contains(&name.as_str()) {
+                    return self.error(format!(
+                        "handler `{}`: `{name}` is reserved and cannot be a local name",
+                        self.handler.name
+                    ));
+                }
                 if self.params.contains_key(name) || self.locals.contains_key(name) {
                     return self.error(format!(
                         "handler `{}`: name `{name}` is already defined",
@@ -590,6 +614,19 @@ impl LowerCtx<'_> {
             Expr::Bytes(value) => Ok(Operand::Lit(Literal::Bytes(value.clone()))),
             Expr::Sender => {
                 let id = self.bind(false, ExprKind::CallerAddress);
+                Ok(Operand::Var(id))
+            }
+            Expr::ContractId => {
+                let id = self.bind(false, ExprKind::ContractId);
+                Ok(Operand::Var(id))
+            }
+            Expr::BlockHeight => {
+                let id = self.bind(false, ExprKind::BlockHeight);
+                Ok(Operand::Var(id))
+            }
+            Expr::Now => {
+                self.require_now()?;
+                let id = self.bind(false, ExprKind::Now);
                 Ok(Operand::Var(id))
             }
             Expr::Ident(name) => {
@@ -857,7 +894,7 @@ fn lower_handler(
     let mut params = Vec::new();
     let mut param_index = BTreeMap::new();
     for (index, param) in handler.params.iter().enumerate() {
-        if param.name == "sender" || param.name == "cap" {
+        if RESERVED_EXPR_NAMES.contains(&param.name.as_str()) {
             return semantic(format!(
                 "`{}` is reserved and cannot be a parameter name in handler `{}`",
                 param.name, handler.name

@@ -212,6 +212,9 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       pure (.const (← decodeLiteral v))
   | "param" => pure (.param (← fieldNat j "index"))
   | "caller_address" => pure .callerAddress
+  | "contract_id" => pure .contractId
+  | "block_height" => pure .blockHeight
+  | "now" => pure .now
   | "checked_bin_op" => do
       let op ← decodeBinaryOp (← fieldStr j "op")
       let left ← decodeOperand (← field j "left")
@@ -355,7 +358,18 @@ def decodeCaller (j : Json) : Decode Caller := do
     match arr.toList with
     | [nameJson, addressJson] => pure (← nameJson.getStr?, ← addressJson.getStr?)
     | _ => throw "actor entry must be [name, address]")
-  pure { address := address, roles := roles, actors := actors }
+  let contractId ← fieldOptStr j "contract_id"
+  let blockHeight ←
+    match ← fieldOpt j "block_height" with
+    | none => pure none
+    | some value => pure (some (← decodeNatString value))
+  let blockTimestamp ←
+    match ← fieldOpt j "block_timestamp" with
+    | none => pure none
+    | some value => pure (some (← decodeNatString value))
+  pure { address := address, roles := roles, actors := actors,
+         contract_id := contractId, block_height := blockHeight,
+         block_timestamp := blockTimestamp }
 
 def decodeScenario (j : Json) : Decode Scenario := do
   let contract ← decodeContract (← field j "contract")
@@ -486,6 +500,8 @@ def abortToJson : AbortReason → Json
       Json.mkObj [("kind", toJson "unknown_state"), ("state", toJson state)]
   | .paramOutOfRange index =>
       Json.mkObj [("kind", toJson "param_out_of_range"), ("index", toJson index)]
+  | .missingEnv name =>
+      Json.mkObj [("kind", toJson "missing_env"), ("name", toJson name)]
 
 def callResultToJson (result : CallResult) : Json :=
   Json.mkObj [

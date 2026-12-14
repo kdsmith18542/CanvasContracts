@@ -103,8 +103,10 @@ contract <Name> {
     branch-local linear value must be consumed inside its branch).
 - **Expressions**: unsigned and negative integer literals (`1_000_000`
   allowed), `true`/`false`, `"strings"` with `\" \\ \n \t \r \0` escapes,
-  `b"<hex>"` bytes, identifiers (parameters or locals), `sender` (the caller
-  address), method calls, `+ - * / %` (checked), `== != < <= > >=`, boolean
+  `b"<hex>"` bytes, identifiers (parameters or locals), environment reads
+  `sender` (the caller address), `contract_id` (the contract identifier),
+  `block_height` and `now` (the block timestamp, requiring `uses now`), method
+  calls, `+ - * / %` (checked), `== != < <= > >=`, boolean
   connectives `&&` and `||` (eager: both operands are evaluated and must be
   `bool`, otherwise the handler aborts with `type_mismatch`), `!`, and
   parentheses. Precedence from loosest to tightest is `||`, `&&`, comparisons,
@@ -133,7 +135,10 @@ rule:
   `emit(Event)`, `send` requires `send(route)`;
 - `send ... <- <expr>` needs a linear asset value; `send ... asset
   Asset(<amount>)` needs a declared asset and a non-linear `u128` amount;
-  value-less sends only need the `send(route)` effect.
+  value-less sends only need the `send(route)` effect;
+- reading `now` requires the `now` effect in `uses`; `sender`, `contract_id`,
+  `block_height`, `now` and `cap` are reserved expression words and cannot be
+  parameter or local names.
 
 The resulting CoreIR is then re-checked independently by the Lean per-build
 checker over the canonical CBOR (`core_cli check`, see
@@ -157,8 +162,9 @@ contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
-`&&`/`||`/`!`, pure handlers with empty `uses`, and the migrated
-arithmetic/storage/branching/message/logic fixtures).
+`&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, pure handlers
+with empty `uses`, and the migrated arithmetic/storage/branching/message/
+logic/system fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
@@ -221,7 +227,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (16 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (17 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -233,13 +239,15 @@ outcomes, non-bool condition abort, send/linear branch refusals), a `Messaging`
 contract with value-less sends, string/`sender` recipients, `asset
 Native(amount)` transfers and runtime queued-send checks (plus a pure handler
 with empty `uses`), a `Logic` contract covering `&&`/`||`/`!` precedence,
-truth tables, eager evaluation and non-boolean aborts, and CoreIR → CCL text →
-CoreIR round-trips that preserve the exact CoreIR hash and pass the Lean
-checker (plus refusal cases for non-representable forms). It also checks
-source-level refusals for dropped/reused/copied linear values, missing
-capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
-statements after `send`, non-linear sends, malformed send syntax, duplicate
-handlers and unsupported clauses.
+truth tables, eager evaluation and non-boolean aborts, a `System` contract
+covering `contract_id`, `block_height` and `now` (with `uses now`, missing
+environment aborts and reserved-name refusals), and CoreIR → CCL text → CoreIR
+round-trips that preserve the exact CoreIR hash and pass the Lean checker
+(plus refusal cases for non-representable forms). It also checks source-level
+refusals for dropped/reused/copied linear values, missing capabilities,
+undeclared names/types/maps/states/roles/assets, missing effects, statements
+after `send`, non-linear sends, malformed send syntax, duplicate handlers and
+unsupported clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and

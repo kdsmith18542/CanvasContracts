@@ -2208,12 +2208,275 @@ fn logic_nodes_refuse_non_boolean_inputs_and_dynamic_branches() {
     );
 }
 
+fn system_write_graph(node_type: &str, output_port: &str, key: &str) -> VisualGraph {
+    let mut graph = VisualGraph::new("System Access");
+    let start = Uuid::new_v4();
+    let env_node = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(flow_node(env_node, node_type).with_outputs(vec![
+        Port::new("flow_out", "Flow Out", ValueType::Flow),
+        Port::new(output_port, "Value", ValueType::String),
+    ]));
+    graph.add_node(
+        flow_node(write, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!(key)),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", env_node, "flow_in");
+    connect(&mut graph, env_node, "flow_out", write, "flow_in");
+    connect(&mut graph, env_node, output_port, write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn system_access_nodes_lower_to_environment_reads_with_notes_and_ccl() {
+    // GetContractId -> storage.put("id", contract_id)
+    let graph = system_write_graph("GetContractId", "contract_id", "id");
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::ContractId,
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: Operand::Lit(Literal::Text("id".to_string())),
+                value: Operand::Var(ValueId(0)),
+            },
+        ]
+    );
+    assert_eq!(handler.uses, vec![Effect::Write(STORAGE_MAP.to_string())]);
+    assert_eq!(
+        lowered.contract.storage[0].ty,
+        CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(CoreType::Text),
+            max_entries: None,
+        }
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("GetContractId")
+            && note.contains("missing_env")
+            && note.contains("zero address")));
+    assert_lean_accepts("get_contract_id", &lowered);
+
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success);
+    assert_eq!(
+        context.storage.get("id"),
+        Some(&serde_json::json!(
+            "0x0000000000000000000000000000000000000000"
+        ))
+    );
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_contract_id("0xcontract"),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("id".to_string()))
+            .unwrap(),
+        Value::Text("0xcontract".to_string())
+    );
+    let missing = Interpreter::new(lowered.contract.clone())
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(missing, AbortReason::MissingEnv("contract_id".to_string()));
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "storage: Map<text, text>",
+        "uses write(storage)",
+        "let v0 = contract_id",
+        "storage.put(\"id\", v0)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+
+    // GetBlockHeight -> storage.put("height", block_height)
+    let graph = system_write_graph("GetBlockHeight", "height", "height");
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(handler.uses, vec![Effect::Write(STORAGE_MAP.to_string())]);
+    assert!(matches!(
+        &handler.body[0],
+        Stmt::Bind {
+            expr: ExprKind::BlockHeight,
+            ..
+        }
+    ));
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("GetBlockHeight")
+            && note.contains("missing_env")
+            && note.contains("falls back to 0")));
+    assert_lean_accepts("get_block_height", &lowered);
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success);
+    assert_eq!(context.storage.get("height"), Some(&serde_json::json!(0)));
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_block_height(99),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("height".to_string()))
+            .unwrap(),
+        Value::UInt(99)
+    );
+    let missing = Interpreter::new(lowered.contract.clone())
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(missing, AbortReason::MissingEnv("block_height".to_string()));
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    assert!(
+        migrated.text.contains("let v0 = block_height"),
+        "{}",
+        migrated.text
+    );
+    assert!(
+        migrated.text.contains("storage.put(\"height\", v0)"),
+        "{}",
+        migrated.text
+    );
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+
+    // GetBlockTimestamp -> storage.put("time", now) with uses now
+    let graph = system_write_graph("GetBlockTimestamp", "timestamp", "time");
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.uses,
+        vec![Effect::Now, Effect::Write(STORAGE_MAP.to_string()),]
+    );
+    assert!(matches!(
+        &handler.body[0],
+        Stmt::Bind {
+            expr: ExprKind::Now,
+            ..
+        }
+    ));
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("GetBlockTimestamp")
+            && note.contains("Effect::Now")
+            && note.contains("wall clock")));
+    assert_lean_accepts("get_block_timestamp", &lowered);
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success);
+    assert!(context
+        .storage
+        .get("time")
+        .and_then(|value| value.as_u64())
+        .is_some_and(|timestamp| timestamp > 0));
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_block_timestamp(1234),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("time".to_string()))
+            .unwrap(),
+        Value::UInt(1234)
+    );
+    let missing = Interpreter::new(lowered.contract.clone())
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(missing, AbortReason::MissingEnv("now".to_string()));
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "uses now, write(storage)",
+        "let v0 = now",
+        "storage.put(\"time\", v0)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn system_access_nodes_refuse_legacy_property_overrides() {
+    let contract_graph = single_node_graph("GetContractId", |node| {
+        node.with_property("contract_id", serde_json::json!("0xoverride"))
+    });
+    let error = lowering_error(&contract_graph);
+    assert!(
+        error.contains("has a `contract_id` property")
+            && error.contains("GraphExecutor would return the property value"),
+        "{error}"
+    );
+    let height_graph = single_node_graph("GetBlockHeight", |node| {
+        node.with_property("height", serde_json::json!(77))
+    });
+    let error = lowering_error(&height_graph);
+    assert!(
+        error.contains("has a `height` property")
+            && error.contains("GraphExecutor would return the property value"),
+        "{error}"
+    );
+}
+
 #[test]
 fn unsupported_node_types_are_listed() {
-    let graph = single_node_graph("GetBlockTimestamp", |node| node);
+    let graph = single_node_graph("HashSha256", |node| node);
     let error = lowering_error(&graph);
     assert!(
-        error.contains("cannot represent yet") && error.contains("GetBlockTimestamp"),
+        error.contains("cannot represent yet") && error.contains("HashSha256"),
         "{error}"
     );
 }

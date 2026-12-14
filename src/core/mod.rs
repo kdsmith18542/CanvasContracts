@@ -644,6 +644,12 @@ pub enum ExprKind {
     },
     /// Address of the caller, as a storage key (the implicit `sender`).
     CallerAddress,
+    /// Runtime contract identifier from the call environment.
+    ContractId,
+    /// Runtime block height from the call environment.
+    BlockHeight,
+    /// Runtime block timestamp from the call environment (requires `uses now`).
+    Now,
     CheckedBinOp {
         op: BinaryOp,
         left: Operand,
@@ -701,6 +707,9 @@ impl ExprKind {
                 Cbor::Unsigned(*index as u64),
             ]),
             ExprKind::CallerAddress => Cbor::Array(vec![Cbor::Text("caller_address".to_string())]),
+            ExprKind::ContractId => Cbor::Array(vec![Cbor::Text("contract_id".to_string())]),
+            ExprKind::BlockHeight => Cbor::Array(vec![Cbor::Text("block_height".to_string())]),
+            ExprKind::Now => Cbor::Array(vec![Cbor::Text("now".to_string())]),
             ExprKind::CheckedBinOp { op, left, right } => Cbor::Array(vec![
                 Cbor::Text("checked_binop".to_string()),
                 Cbor::Text(op.as_str().to_string()),

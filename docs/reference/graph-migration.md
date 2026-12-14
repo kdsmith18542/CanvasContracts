@@ -78,6 +78,9 @@ reviewer.
 | `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
 | `GetSender` | `bind vN = CallerAddress` with type `CoreType::Address`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `unauthorized` when the caller has no address |
+| `GetContractId` | `bind vN = ContractId` with `CoreType::Text`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `missing_env` (`name: "contract_id"`) when the call environment has no contract ID. A legacy `contract_id` property override is refused |
+| `GetBlockHeight` | `bind vN = BlockHeight` with `CoreType::UInt { bits: 128 }`; a note records that `GraphExecutor` falls back to `0` while CoreIR aborts with `missing_env` (`name: "block_height"`) without an environment height. A legacy `height` property override is refused |
+| `GetBlockTimestamp` | `bind vN = Now` with `CoreType::UInt { bits: 128 }` plus `Effect::Now`; a note records that CoreIR reads the deterministic caller `block_timestamp` and aborts `missing_env` (`name: "now"`) without it while `GraphExecutor` returns the local wall clock |
 | `CallContract` | value-less `SendMessage { route: <constant method identifier>, recipient: <contract_address>, value: None }` plus `Effect::Send(route)`; `contract_address` comes from a string property or a connected text/address value. Connected/non-identifier/dynamic methods, connected `arguments`, non-empty `arguments` properties (CoreIR `SendMessage` has no payload field) and nodes inside dynamic branches are refused. The `success`/`output` ports are not produced, and legacy `GraphExecutor` refuses local call execution |
 | `TransferValue` | `SendMessage { route: "native", recipient: <recipient>, value: Some(AssetTransfer { asset: "Native", amount }) }` plus `Effect::Send("native")`; `amount` resolves from a non-negative integer property or connected `u128` arithmetic/storage value, `recipient` from a string property or connected text/address value, and asset `Native` is declared as `AssetKind::Coin`. Nodes inside dynamic branches and invalid inputs are refused; legacy `GraphExecutor` refuses local transfers |
 
@@ -94,6 +97,10 @@ reviewer.
 - Logic nodes are noted as eager boolean connectives (`And`/`Or` evaluate and
   type-check both operands; non-boolean runtime values abort with
   `type_mismatch`), matching the legacy `And`/`Or`/`Not` node behaviour.
+- System access nodes read the call environment rather than wall-clock or
+  fallback state; notes record the `GraphExecutor` fallback differences
+  (zero address, `0`, wall clock) and `Effect::Now` is added for
+  `GetBlockTimestamp` so CCL migration prints `uses now`.
 - Storage maps are typed. `u128`/asset amount maps accumulate with checked
   addition, so repeated writes to one key are refused; `text` and `bool` maps
   overwrite scalar entries (matching `GraphExecutor`) and repeated writes are
@@ -106,13 +113,18 @@ reviewer.
 `lower_graph` returns `GraphLoweringError` naming the node and limitation for:
 
 - **Unsupported node types**: `DecodeProof`, `VerifySignature`, ChronoNode,
-  Resurgence, `HashSha256`, etc. (the `dormancy_oracle` fixture is refused
-  listing `DecodeProof` and `VerifySignature`). They need CoreIR operations that
-  do not exist yet (crypto/proof/system access).
+  Resurgence, `HashSha256`, `EmitEvent`, `Revert`, etc. (the `dormancy_oracle`
+  fixture is refused listing `DecodeProof` and `VerifySignature`). They need
+  CoreIR operations that do not exist yet (crypto/proof, event/revert and
+  external data nodes).
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
   (a non-`End` node reachable by both branches), and **value-producing nodes
   inside a dynamic branch**.
+- **System access property overrides**: `GetContractId` with a `contract_id`
+  property and `GetBlockHeight` with a `height` property are refused because
+  legacy `GraphExecutor` would return the property value while CoreIR reads the
+  call environment.
 - **Logic node inputs**: `And`/`Or` inputs `a`/`b` (or `Not` input `input`)
   must be boolean properties or connected boolean values; string/number
   properties, missing inputs and connected values whose CoreIR type is not
@@ -161,8 +173,11 @@ mixed-type refusal, a read → add arithmetic flow (`42 + 8 = 50`), an empty
 `Start → End` no-op, `And`/`Or` truth-table properties and `Not` graphs (CCL
 migration and Lean checker included), connected boolean logic (`ReadStorage`
 → `Not` → `And` → `Or`) feeding a dynamic `If` for both true and false branch
-outcomes, and refusal cases for every limitation above including non-boolean
-logic inputs and logic nodes inside dynamic branches.
+outcomes, system access graphs (`GetContractId`/`GetBlockHeight`/
+`GetBlockTimestamp` writing storage with environment-driven values, `uses now`
+migration and `missing_env` aborts), and refusal cases for every limitation
+above including non-boolean logic inputs, logic nodes inside dynamic branches
+and legacy system-access property overrides.
 
 Message nodes cannot be compared against `GraphExecutor` because legacy
 `CallContract`/`TransferValue` refuse local execution and `GetSender` falls
@@ -175,6 +190,14 @@ Lean checker acceptance of the canonical CBOR, and CCL migration round-trips.
 Refusals cover dynamic/connected/non-identifier methods, connected and
 non-empty arguments, missing/non-string/wrong-typed recipients, negative
 amounts and message nodes inside dynamic branches.
+
+System access nodes are similarly verified without `GraphExecutor` equality
+because the legacy nodes return fallback values (`GetContractId` zero address,
+`GetBlockHeight` `0`, `GetBlockTimestamp` local wall clock). Tests compare the
+`GraphExecutor` fallbacks with the lowering notes, run the CoreIR interpreter
+with explicit `Caller` environments (including `missing_env` aborts for each
+field), and check Lean acceptance and CCL migration (`contract_id`,
+`block_height`, `now`, `uses now`) round-trips.
 
 ## Tests for the CCL conversion
 
@@ -195,7 +218,7 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   `manifest.validation.core_check_hash`), and records `not_lowerable` with the
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
-- Converting the remaining nodes (crypto/proof/system access, and
-  merging/value-producing dynamic branches) comes with the back-end and library
-  work; those graphs are refused by both `lower_graph` and `graph_to_ccl` with
-  reasons.
+- Converting the remaining nodes (crypto/proof, `EmitEvent`/`Revert`, external
+  Chrono/Resurgence nodes, and merging/value-producing dynamic branches) comes
+  with the back-end and library work; those graphs are refused by both
+  `lower_graph` and `graph_to_ccl` with reasons.

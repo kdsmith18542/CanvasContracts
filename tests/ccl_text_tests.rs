@@ -319,6 +319,28 @@ contract Messaging {
 }
 "#;
 
+const SYSTEM_CCL: &str = r#"
+contract System {
+  handler read_env()
+    by anyone
+    uses now, emit(Env)
+  {
+    let id = contract_id
+    let height = block_height
+    let timestamp = now
+    emit Env(id, height, timestamp)
+  }
+
+  handler after(deadline: u128)
+    by anyone
+    uses now, emit(After)
+  {
+    let flag = deadline < now
+    emit After(flag)
+  }
+}
+"#;
+
 const LOGIC_CCL: &str = r#"
 contract Logic {
   handler ops(a: bool, b: bool)
@@ -1308,6 +1330,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("StorageValues", STORAGE_VALUES_CCL),
         ("Branch", BRANCH_CCL),
         ("Messaging", MESSAGING_CCL),
+        ("System", SYSTEM_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2034,6 +2057,114 @@ fn logical_expressions_parse_print_lower_and_evaluate() {
             found: "uint",
         }
     );
+}
+
+#[test]
+fn system_environment_expressions_parse_print_lower_and_execute() {
+    let contract = parse_contract(SYSTEM_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    for expected in [
+        "    uses now, emit(Env)\n",
+        "    let id = contract_id\n",
+        "    let height = block_height\n",
+        "    let timestamp = now\n",
+        "    let flag = deadline < now\n",
+    ] {
+        assert!(
+            canonical.contains(expected),
+            "missing {expected:?}:\n{canonical}"
+        );
+    }
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    let read_env = core.handler("read_env").unwrap();
+    assert!(read_env.uses.contains(&Effect::Now));
+    assert_eq!(read_env.body.len(), 4);
+    assert!(matches!(
+        &read_env.body[0],
+        Stmt::Bind {
+            expr: ExprKind::ContractId,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &read_env.body[1],
+        Stmt::Bind {
+            expr: ExprKind::BlockHeight,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &read_env.body[2],
+        Stmt::Bind {
+            expr: ExprKind::Now,
+            ..
+        }
+    ));
+    assert_lean_accepts("System", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+    for expected in [
+        "    uses now, emit(Env)\n",
+        "    let v0 = contract_id\n",
+        "    let v1 = block_height\n",
+        "    let v2 = now\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+    }
+
+    let missing_now = SYSTEM_CCL.replace("uses now, emit(Env)", "uses emit(Env)");
+    let error = compile_text(&missing_now).unwrap_err().to_string();
+    assert!(error.contains("must declare `now` in `uses`"), "{error}");
+
+    let reserved_param =
+        SYSTEM_CCL.replace("handler after(deadline: u128)", "handler after(now: u128)");
+    let error = compile_text(&reserved_param).unwrap_err().to_string();
+    assert!(
+        error.contains("`now` is reserved and cannot be a parameter name"),
+        "{error}"
+    );
+
+    let reserved_local = SYSTEM_CCL.replace("let id = contract_id", "let now = contract_id");
+    let error = compile_text(&reserved_local).unwrap_err().to_string();
+    assert!(
+        error.contains("`now` is reserved and cannot be a local name"),
+        "{error}"
+    );
+
+    let mut interpreter = Interpreter::new(core.clone());
+    let env = Caller::anyone()
+        .with_contract_id("0xcontract")
+        .with_block_height(123)
+        .with_block_timestamp(1_700_000_000);
+    let outcome = interpreter.call("read_env", &[], &env).unwrap();
+    assert_eq!(
+        outcome.events[0].data,
+        vec![
+            Value::Text("0xcontract".to_string()),
+            Value::UInt(123),
+            Value::UInt(1_700_000_000),
+        ]
+    );
+    let missing = Interpreter::new(core.clone())
+        .call("read_env", &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(missing, AbortReason::MissingEnv("contract_id".to_string()));
+    let true_outcome = interpreter
+        .call("after", &[Value::UInt(100)], &env)
+        .unwrap();
+    assert_eq!(true_outcome.events[0].data, vec![Value::Bool(true)]);
+    let false_outcome = interpreter
+        .call("after", &[Value::UInt(2_000_000_000)], &env)
+        .unwrap();
+    assert_eq!(false_outcome.events[0].data, vec![Value::Bool(false)]);
 }
 
 #[test]

@@ -123,6 +123,9 @@ fn caller(address: Option<&str>, roles: &[&str], actors: &[(&str, &str)]) -> Cal
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+        contract_id: None,
+        block_height: None,
+        block_timestamp: None,
     }
 }
 
@@ -654,6 +657,112 @@ fn messages_scenario() -> Scenario {
                 caller(Some("0xalice"), &[], &[]),
             ),
             call("bad_pay", vec![text("oops")], caller(None, &[], &[])),
+        ],
+    }
+}
+
+/// Contract exercising runtime environment reads: `ContractId`, `BlockHeight`
+/// and `Now` (with its `Effect::Now`), environment-dependent branching and
+/// `missing_env` aborts.
+fn environment_scenario() -> Scenario {
+    let contract = CoreContract::new("Environment")
+        .with_handler(Handler {
+            name: "read_env".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Now, Effect::Emit("Env".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(0, false, ExprKind::ContractId),
+                bind(1, false, ExprKind::BlockHeight),
+                bind(2, false, ExprKind::Now),
+                Stmt::Emit {
+                    event: "Env".to_string(),
+                    data: vec![var(0), var(1), var(2)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "need_contract".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![bind(0, false, ExprKind::ContractId)],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "need_height".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![bind(0, false, ExprKind::BlockHeight)],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "need_now".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Now],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![bind(0, false, ExprKind::Now)],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "after".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Now, Effect::Emit("After".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("deadline", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::Now),
+                bind(
+                    1,
+                    false,
+                    ExprKind::Compare {
+                        op: CompareOp::Lt,
+                        left: param_op(0),
+                        right: var(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "After".to_string(),
+                    data: vec![var(1)],
+                },
+            ],
+            sends: vec![],
+        });
+    let env_caller = || {
+        caller(None, &[], &[])
+            .with_contract_id("0xcontract")
+            .with_block_height(123)
+            .with_block_timestamp(1_700_000_000)
+    };
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("read_env", vec![], env_caller()),
+            call("need_contract", vec![], caller(None, &[], &[])),
+            call("need_height", vec![], caller(None, &[], &[])),
+            call("need_now", vec![], caller(None, &[], &[])),
+            call(
+                "after",
+                vec![Value::UInt(100)],
+                caller(None, &[], &[]).with_block_timestamp(1_700_000_000),
+            ),
+            call(
+                "after",
+                vec![Value::UInt(2_000_000_000)],
+                caller(None, &[], &[]).with_block_timestamp(1_700_000_000),
+            ),
         ],
     }
 }
@@ -1571,6 +1680,38 @@ fn conditional_scenario_agrees_between_rust_and_lean() {
 #[test]
 fn messages_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("messages", &messages_scenario());
+}
+
+#[test]
+fn environment_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("environment", &environment_scenario());
+}
+
+#[test]
+fn environment_semantics_reads_env_and_aborts_missing() {
+    let outcome = run_scenario(&environment_scenario()).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(
+        outcome.results[0].events[0].data,
+        vec![
+            text("0xcontract"),
+            Value::UInt(123),
+            Value::UInt(1_700_000_000),
+        ]
+    );
+    for (index, field) in [(1, "contract_id"), (2, "block_height"), (3, "now")] {
+        assert!(!outcome.results[index].ok, "call {index} should abort");
+        let error = serde_json::to_value(outcome.results[index].error.as_ref().unwrap()).unwrap();
+        assert_eq!(error["kind"], "missing_env", "call {index}: {error}");
+        assert_eq!(error["name"], field, "call {index}: {error}");
+        assert!(outcome.results[index].events.is_empty());
+    }
+    assert!(outcome.results[4].ok);
+    assert_eq!(outcome.results[4].events[0].event, "After");
+    assert_eq!(outcome.results[4].events[0].data, vec![Value::Bool(true)]);
+    assert!(outcome.results[5].ok);
+    assert_eq!(outcome.results[5].events[0].data, vec![Value::Bool(false)]);
+    assert!(outcome.storage.is_empty());
 }
 
 #[test]

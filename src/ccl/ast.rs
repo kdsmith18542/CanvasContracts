@@ -121,6 +121,12 @@ pub enum Expr {
     Bytes(Vec<u8>),
     /// Implicit caller address (`sender`).
     Sender,
+    /// Runtime contract identifier (`contract_id`).
+    ContractId,
+    /// Runtime block height (`block_height`).
+    BlockHeight,
+    /// Runtime block timestamp (`now`, requires `uses now`).
+    Now,
     Ident(String),
     Call {
         target: String,

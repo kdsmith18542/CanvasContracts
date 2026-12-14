@@ -645,6 +645,27 @@ fn logic_contract() -> CoreContract {
     })
 }
 
+fn environment_contract() -> CoreContract {
+    CoreContract::new("Environment").with_handler(Handler {
+        name: "read_env".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Now, Effect::Emit("Env".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![
+            bind(0, false, ExprKind::ContractId),
+            bind(1, false, ExprKind::BlockHeight),
+            bind(2, false, ExprKind::Now),
+            Stmt::Emit {
+                event: "Env".to_string(),
+                data: vec![var(0), var(1), var(2)],
+            },
+        ],
+        sends: vec![],
+    })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -655,6 +676,7 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "AllTypes", &valid_types_contract());
     expect_valid(&cli, "IfContract", &if_contract());
     expect_valid(&cli, "Logic", &logic_contract());
+    expect_valid(&cli, "Environment", &environment_contract());
 }
 
 #[test]
@@ -1123,6 +1145,22 @@ fn corrupted_core_forms_are_refused_with_expected_codes() {
             code: "missing_effect",
             handler: Some("release"),
             detail_contains: "emit(Released)",
+        },
+    );
+
+    // `now` read without the `now` effect.
+    let mut no_now_effect = environment_contract();
+    no_now_effect.handlers[0]
+        .uses
+        .retain(|effect| !matches!(effect, Effect::Now));
+    expect_violation(
+        &cli,
+        "missing_now_effect",
+        &no_now_effect,
+        ExpectedViolation {
+            code: "missing_effect",
+            handler: Some("read_env"),
+            detail_contains: "now",
         },
     );
 
