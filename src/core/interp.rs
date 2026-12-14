@@ -154,6 +154,48 @@ pub enum AbortReason {
     ParamOutOfRange(u32),
 }
 
+/// Map value types stored as numeric amounts (balances): missing keys default
+/// to 0, `put` adds with overflow checks and `take` subtracts.
+fn is_amount_type(ty: &CoreType) -> bool {
+    matches!(ty, CoreType::UInt { .. } | CoreType::Asset(_))
+}
+
+fn storage_type_name(ty: &CoreType) -> &'static str {
+    match ty {
+        CoreType::Unit => "unit",
+        CoreType::Bool => "bool",
+        CoreType::UInt { .. } | CoreType::Asset(_) => "uint",
+        CoreType::Int { .. } => "int",
+        CoreType::Text | CoreType::Address { .. } => "text",
+        CoreType::Bytes => "bytes",
+        _ => "storage value",
+    }
+}
+
+fn storage_value_matches(ty: &CoreType, value: &Value) -> bool {
+    match ty {
+        CoreType::Unit => matches!(value, Value::Unit),
+        CoreType::Bool => matches!(value, Value::Bool(_)),
+        CoreType::Int { .. } => matches!(value, Value::Int(_)),
+        CoreType::Text | CoreType::Address { .. } => matches!(value, Value::Text(_)),
+        CoreType::Bytes => matches!(value, Value::Bytes(_)),
+        CoreType::UInt { .. } | CoreType::Asset(_) => matches!(value, Value::UInt(_)),
+        _ => false,
+    }
+}
+
+fn default_storage_value(ty: &CoreType) -> Option<Value> {
+    match ty {
+        CoreType::Unit => Some(Value::Unit),
+        CoreType::Bool => Some(Value::Bool(false)),
+        CoreType::UInt { .. } | CoreType::Asset(_) => Some(Value::UInt(0)),
+        CoreType::Int { .. } => Some(Value::Int(0)),
+        CoreType::Text | CoreType::Address { .. } => Some(Value::Text(String::new())),
+        CoreType::Bytes => Some(Value::Bytes(Vec::new())),
+        _ => None,
+    }
+}
+
 /// Deterministic storage key encoding for interpreter values.
 fn storage_key_bytes(value: &Value) -> Option<Vec<u8>> {
     match value {
@@ -197,7 +239,7 @@ fn literal_value(literal: &Literal) -> Value {
 #[derive(Debug, Clone)]
 pub struct Interpreter {
     contract: CoreContract,
-    storage: BTreeMap<String, BTreeMap<Vec<u8>, u128>>,
+    storage: BTreeMap<String, BTreeMap<Vec<u8>, Value>>,
     state: Option<String>,
 }
 
@@ -223,29 +265,67 @@ impl Interpreter {
     }
 
     /// Current storage entries per map (`BTreeMap` order is deterministic).
-    pub fn storage(&self) -> &BTreeMap<String, BTreeMap<Vec<u8>, u128>> {
+    pub fn storage(&self) -> &BTreeMap<String, BTreeMap<Vec<u8>, Value>> {
         &self.storage
     }
 
-    /// Seeds a storage balance directly (test and migration helper).
+    /// Seeds a numeric storage balance directly (test and migration helper).
     pub fn set_balance(&mut self, map: &str, key: &Value, amount: u128) -> Result<(), AbortReason> {
         let key_bytes = self.key_bytes(key)?;
         self.storage
             .entry(map.to_string())
             .or_default()
-            .insert(key_bytes, amount);
+            .insert(key_bytes, Value::UInt(amount));
         Ok(())
     }
 
     /// Reads an asset balance from a storage map (0 when absent).
     pub fn balance(&self, map: &str, key: &Value) -> Result<u128, AbortReason> {
         let key_bytes = self.key_bytes(key)?;
-        Ok(self
+        match self
             .storage
             .get(map)
             .and_then(|entries| entries.get(&key_bytes))
-            .copied()
-            .unwrap_or(0))
+        {
+            None => Ok(0),
+            Some(Value::UInt(amount)) => Ok(*amount),
+            Some(other) => Err(AbortReason::TypeMismatch {
+                expected: "uint",
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// Reads a storage value; missing entries return the declared map value
+    /// type's default (0, false, empty text/bytes, ...).
+    pub fn storage_value(&self, map: &str, key: &Value) -> Result<Value, AbortReason> {
+        let key_bytes = self.key_bytes(key)?;
+        let value_type = self.map_value_type(map)?;
+        if let Some(stored) = self
+            .storage
+            .get(map)
+            .and_then(|entries| entries.get(&key_bytes))
+        {
+            return Ok(stored.clone());
+        }
+        if is_amount_type(&value_type) {
+            return Ok(Value::UInt(0));
+        }
+        default_storage_value(&value_type).ok_or(AbortReason::TypeMismatch {
+            expected: "storable map value",
+            found: storage_type_name(&value_type),
+        })
+    }
+
+    fn map_value_type(&self, map: &str) -> Result<CoreType, AbortReason> {
+        self.contract
+            .storage
+            .iter()
+            .find_map(|field| match &field.ty {
+                CoreType::Map { value, .. } if field.name == map => Some((**value).clone()),
+                _ => None,
+            })
+            .ok_or_else(|| AbortReason::UnknownStorageMap(map.to_string()))
     }
 
     fn key_bytes(&self, value: &Value) -> Result<Vec<u8>, AbortReason> {
@@ -354,7 +434,7 @@ struct Frame<'a> {
     env: BTreeMap<ValueId, Value>,
     linear_live: BTreeSet<ValueId>,
     linear_consumed: BTreeSet<ValueId>,
-    storage: BTreeMap<String, BTreeMap<Vec<u8>, u128>>,
+    storage: BTreeMap<String, BTreeMap<Vec<u8>, Value>>,
     state: Option<String>,
     sends: Vec<OutgoingMessage>,
     events: Vec<EmittedEvent>,
@@ -383,17 +463,15 @@ impl Frame<'_> {
         }
     }
 
-    fn ensure_map(&self, map: &str) -> Result<(), AbortReason> {
-        let declared = self
-            .contract
+    fn map_value_type(&self, map: &str) -> Result<CoreType, AbortReason> {
+        self.contract
             .storage
             .iter()
-            .any(|field| field.name == map && matches!(field.ty, CoreType::Map { .. }));
-        if declared {
-            Ok(())
-        } else {
-            Err(AbortReason::UnknownStorageMap(map.to_string()))
-        }
+            .find_map(|field| match &field.ty {
+                CoreType::Map { value, .. } if field.name == map => Some((**value).clone()),
+                _ => None,
+            })
+            .ok_or_else(|| AbortReason::UnknownStorageMap(map.to_string()))
     }
 
     fn exec_stmt(&mut self, statement: &Stmt) -> Result<(), AbortReason> {
@@ -414,20 +492,43 @@ impl Frame<'_> {
                 Ok(())
             }
             Stmt::PutStorage { map, key, value } => {
-                self.ensure_map(map)?;
+                let value_type = self.map_value_type(map)?;
                 let key_value = self.operand(key)?;
                 let key_bytes =
                     storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
                 let value = self.operand(value)?;
-                let Value::UInt(amount) = value else {
-                    return Err(AbortReason::TypeMismatch {
-                        expected: "uint",
-                        found: value.type_name(),
-                    });
-                };
-                let entries = self.storage.entry(map.clone()).or_default();
-                let entry = entries.entry(key_bytes).or_insert(0);
-                *entry = entry.checked_add(amount).ok_or(AbortReason::Overflow)?;
+                if is_amount_type(&value_type) {
+                    let Value::UInt(amount) = value else {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: "uint",
+                            found: value.type_name(),
+                        });
+                    };
+                    let entries = self.storage.entry(map.clone()).or_default();
+                    let current = match entries.get(&key_bytes) {
+                        Some(Value::UInt(current)) => *current,
+                        Some(other) => {
+                            return Err(AbortReason::TypeMismatch {
+                                expected: "uint",
+                                found: other.type_name(),
+                            })
+                        }
+                        None => 0,
+                    };
+                    let next = current.checked_add(amount).ok_or(AbortReason::Overflow)?;
+                    entries.insert(key_bytes, Value::UInt(next));
+                } else {
+                    if !storage_value_matches(&value_type, &value) {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: storage_type_name(&value_type),
+                            found: value.type_name(),
+                        });
+                    }
+                    self.storage
+                        .entry(map.clone())
+                        .or_default()
+                        .insert(key_bytes, value);
+                }
                 Ok(())
             }
             Stmt::SetState { state } => {
@@ -483,20 +584,41 @@ impl Frame<'_> {
                 }),
             },
             ExprKind::StorageGet { map, key } => {
-                self.ensure_map(map)?;
+                let value_type = self.map_value_type(map)?;
                 let key_value = self.operand(key)?;
                 let key_bytes =
                     storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
-                let amount = self
+                if is_amount_type(&value_type) {
+                    let amount = match self
+                        .storage
+                        .get(map)
+                        .and_then(|entries| entries.get(&key_bytes))
+                    {
+                        Some(Value::UInt(amount)) => *amount,
+                        Some(other) => {
+                            return Err(AbortReason::TypeMismatch {
+                                expected: "uint",
+                                found: other.type_name(),
+                            })
+                        }
+                        None => 0,
+                    };
+                    Ok(Value::UInt(amount))
+                } else if let Some(stored) = self
                     .storage
                     .get(map)
                     .and_then(|entries| entries.get(&key_bytes))
-                    .copied()
-                    .unwrap_or(0);
-                Ok(Value::UInt(amount))
+                {
+                    Ok(stored.clone())
+                } else {
+                    default_storage_value(&value_type).ok_or(AbortReason::TypeMismatch {
+                        expected: "storable map value",
+                        found: storage_type_name(&value_type),
+                    })
+                }
             }
             ExprKind::StorageTake { map, key, amount } => {
-                self.ensure_map(map)?;
+                let value_type = self.map_value_type(map)?;
                 let key_value = self.operand(key)?;
                 let key_bytes =
                     storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
@@ -507,8 +629,23 @@ impl Frame<'_> {
                         found: amount.type_name(),
                     });
                 };
+                if !is_amount_type(&value_type) {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "uint amount map",
+                        found: storage_type_name(&value_type),
+                    });
+                }
                 let entries = self.storage.entry(map.clone()).or_default();
-                let available = entries.get(&key_bytes).copied().unwrap_or(0);
+                let available = match entries.get(&key_bytes) {
+                    Some(Value::UInt(available)) => *available,
+                    Some(other) => {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: "uint",
+                            found: other.type_name(),
+                        })
+                    }
+                    None => 0,
+                };
                 if available < requested {
                     return Err(AbortReason::InsufficientBalance {
                         map: map.clone(),
@@ -520,7 +657,7 @@ impl Frame<'_> {
                 if remaining == 0 {
                     entries.remove(&key_bytes);
                 } else {
-                    entries.insert(key_bytes, remaining);
+                    entries.insert(key_bytes, Value::UInt(remaining));
                 }
                 Ok(Value::UInt(requested))
             }

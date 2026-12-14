@@ -242,8 +242,8 @@ pub struct CallResultJson {
 pub struct EntrySnapshot {
     /// Storage keys are already-encoded tagged bytes; hex keeps them JSON-safe.
     pub key_hex: String,
-    #[serde(with = "super::serde_decimal::u128_decimal")]
-    pub amount: u128,
+    /// Stored typed value (uint amounts, text, bool, ...).
+    pub value: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,9 +297,9 @@ pub fn run_scenario(scenario: &Scenario) -> Result<ScenarioOutcome, String> {
             map: map.clone(),
             entries: entries
                 .iter()
-                .map(|(key, amount)| EntrySnapshot {
+                .map(|(key, value)| EntrySnapshot {
                     key_hex: hex::encode(key),
-                    amount: *amount,
+                    value: value.clone(),
                 })
                 .collect(),
         })
@@ -380,6 +380,6 @@ mod tests {
         assert_eq!(outcome.storage[0].map, "data");
         assert_eq!(outcome.storage[0].entries.len(), 1);
         assert_eq!(outcome.storage[0].entries[0].key_hex, "030102");
-        assert_eq!(outcome.storage[0].entries[0].amount, 3);
+        assert_eq!(outcome.storage[0].entries[0].value, Value::UInt(3));
     }
 }

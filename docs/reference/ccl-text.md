@@ -77,7 +77,10 @@ contract <Name> {
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
-  - `<map>.put(<key>, <value>)` — writes to a storage map;
+  - `<map>.put(<key>, <value>)` — writes to a storage map: `uint`/`asset`
+    amount maps add with overflow checks, while scalar maps (`text`, `bool`,
+    `bytes`, `int`, ...) overwrite the entry and `get` returns a typed default
+    (`0`, `false`, empty text/bytes) when missing;
   - `emit <Event>(<arg>, ...)`;
   - `send <route> to <recipient> <- <asset-expr>` — queues an outgoing
     message carrying a linear asset value; no statement may follow a `send`
@@ -132,7 +135,8 @@ syntax tree and prints one canonical text; it self-checks that
 `parse(text).to_core() == core`, so it refuses rather than silently changing a
 contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
-the migrated arithmetic/storage fixtures).
+`StorageValues` with `Map<text, text>` / `Map<text, bool>`, and the migrated
+arithmetic/storage/branching fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
@@ -195,21 +199,24 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` covers Token and Escrow from the design document
-(parse, canonical format round-trip, text hash stability, lowering equal to
-the hand-written CoreIR fixtures, interpreter runs, Lean checker acceptance),
-an `AllTypes` contract exercising every type, literal and expression form, and
-CoreIR → CCL text → CoreIR round-trips that preserve the exact CoreIR hash and
-pass the Lean checker (plus refusal cases for non-representable forms). It also
-checks source-level refusals for dropped/reused/copied linear values, missing
-capabilities, undeclared names/types/maps/states/roles, missing effects,
-statements after `send`, non-linear sends, duplicate handlers and unsupported
-clauses.
+`tests/ccl_text_tests.rs` (10 tests) covers Token and Escrow from the design
+document (parse, canonical format round-trip, text hash stability, lowering
+equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
+acceptance), an `AllTypes` contract exercising every type, literal and
+expression form, a `StorageValues` contract with `Map<text, text>` and
+`Map<text, bool>` maps (defaults, overwrite semantics, atomic type-mismatch
+abort), and CoreIR → CCL text → CoreIR round-trips that preserve the exact
+CoreIR hash and pass the Lean checker (plus refusal cases for non-representable
+forms). It also checks source-level refusals for dropped/reused/copied linear
+values, missing capabilities, undeclared names/types/maps/states/roles, missing
+effects, statements after `send`, non-linear sends, duplicate handlers and
+unsupported clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
-`simple_arithmetic`, `multi_arithmetic` and `storage_rw` (canonical text,
-parser fixed point, CoreIR equality with direct lowering, notes preserved,
-Lean checker acceptance), refusal of `branching_true`/`branching_false`/
-`dormancy_oracle` with their lowering reasons, contract-name sanitization, and
-the `ccl migrate` / `ccl format` CLI commands (text, `--json`, `--out`,
-errors).
+`simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
+`branching_false` (canonical text, parser fixed point, CoreIR equality with
+direct lowering, notes preserved, Lean checker acceptance; the branching
+fixtures produce `storage: Map<text, text>` with `storage.put("branch_result",
+"true_path" | "false_path")`), refusal of `dormancy_oracle` with its lowering
+reason, contract-name sanitization, and the `ccl migrate` / `ccl format` CLI
+commands (text, `--json`, `--out`, errors).

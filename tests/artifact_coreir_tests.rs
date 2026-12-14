@@ -15,6 +15,7 @@ use canvas_contracts::artifact::{ArtifactBuildOutput, SafetyReport, CORE_CHECK_S
 use canvas_contracts::config::Config;
 use canvas_contracts::core::graph_lowering::lower_graph;
 use canvas_contracts::core::lean_checker::locate_core_cli;
+use canvas_contracts::core::CoreType;
 use canvas_contracts::types::VisualGraph;
 use canvas_contracts::{
     build_artifact_bundle, inspect_artifact_manifest, verify_artifact_manifest, CoreCheckReport,
@@ -109,6 +110,47 @@ fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
         assert!(verified.core_check_hash.is_none());
         eprintln!("core_cli not available at build time; checker sidecar assertions skipped");
     }
+}
+
+#[test]
+fn branching_true_artifact_emits_text_storage_coreir() {
+    let graph = load_fixture("branching_true");
+    let lowered = lower_graph(&graph).unwrap();
+    assert_eq!(
+        lowered.contract.storage[0].ty,
+        CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(CoreType::Text),
+            max_entries: None,
+        }
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let output = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+    let core_path = output.core_path.as_ref().expect("core.cbor path");
+    let bytes = std::fs::read(core_path).unwrap();
+    assert_eq!(bytes, lowered.contract.canonical_bytes().unwrap());
+    let report: SafetyReport =
+        serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
+            .unwrap();
+    assert_eq!(report.core_ir.status, "lowered");
+    assert_eq!(
+        report.core_ir.contract.as_deref(),
+        Some(lowered.contract.name.as_str())
+    );
+    assert_eq!(
+        report.core_ir.core_ir_hash.as_deref(),
+        Some(lowered.contract.core_ir_hash().unwrap().as_str())
+    );
+    assert!(report
+        .core_ir
+        .notes
+        .iter()
+        .any(|note| note.contains("holds text values")));
+    let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(
+        verified.core_ir_hash,
+        Some(lowered.contract.core_ir_hash().unwrap())
+    );
 }
 
 #[test]

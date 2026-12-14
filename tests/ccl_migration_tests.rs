@@ -84,7 +84,13 @@ fn assert_lean_accepts(name: &str, contract: &CoreContract) {
 
 #[test]
 fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
-    for fixture in ["simple_arithmetic", "multi_arithmetic", "storage_rw"] {
+    for fixture in [
+        "simple_arithmetic",
+        "multi_arithmetic",
+        "storage_rw",
+        "branching_true",
+        "branching_false",
+    ] {
         let graph = load_fixture(fixture);
         let migrated = graph_to_ccl(&graph).unwrap_or_else(|e| panic!("{fixture}: {e}"));
 
@@ -141,6 +147,29 @@ fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
                 migrated.notes
             );
         }
+        if fixture == "branching_true" || fixture == "branching_false" {
+            let expected = if fixture == "branching_true" {
+                "true_path"
+            } else {
+                "false_path"
+            };
+            assert!(
+                migrated.text.contains("storage: Map<text, text>"),
+                "{fixture}: text storage map\n{}",
+                migrated.text
+            );
+            assert!(
+                migrated
+                    .text
+                    .contains(&format!("storage.put(\"branch_result\", \"{expected}\")")),
+                "{fixture}: put\n{}",
+                migrated.text
+            );
+            assert!(migrated
+                .notes
+                .iter()
+                .any(|note| note.contains("holds text values")));
+        }
         assert_lean_accepts(fixture, &migrated.contract);
         eprintln!(
             "migrated {fixture}: {} CCL lines, {} note(s), {}",
@@ -153,36 +182,21 @@ fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
 
 #[test]
 fn unsupported_fixtures_are_refused_with_lowering_reasons() {
-    for (fixture, needles) in [
-        (
-            "branching_true",
-            vec!["WriteStorage", "branch_result", "u128 amounts only"],
-        ),
-        (
-            "branching_false",
-            vec!["branch_result", "u128 amounts only"],
-        ),
-        (
-            "dormancy_oracle",
-            vec!["cannot represent yet", "DecodeProof", "VerifySignature"],
-        ),
-    ] {
-        let graph = load_fixture(fixture);
-        let error = graph_to_ccl(&graph)
-            .expect_err(&format!("{fixture} should be refused"))
-            .to_string();
+    let graph = load_fixture("dormancy_oracle");
+    let error = graph_to_ccl(&graph)
+        .expect_err("dormancy_oracle should be refused")
+        .to_string();
+    assert!(
+        error.contains("cannot migrate graph to CCL"),
+        "dormancy_oracle: {error}"
+    );
+    for needle in ["cannot represent yet", "DecodeProof", "VerifySignature"] {
         assert!(
-            error.contains("cannot migrate graph to CCL"),
-            "{fixture}: {error}"
+            error.contains(needle),
+            "dormancy_oracle: expected {needle:?} in {error}"
         );
-        for needle in needles {
-            assert!(
-                error.contains(needle),
-                "{fixture}: expected {needle:?} in {error}"
-            );
-        }
-        eprintln!("refused migration {fixture}: {error}");
     }
+    eprintln!("refused migration dormancy_oracle: {error}");
 }
 
 #[test]

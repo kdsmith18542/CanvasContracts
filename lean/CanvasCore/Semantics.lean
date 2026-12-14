@@ -10,7 +10,10 @@ Executable reference interpreter for `canvas.core.v1`, mirroring
 - checked 128-bit unsigned/signed arithmetic (overflow, underflow and division
   by zero abort the whole call);
 - linear values (`bind ... linear`) must be consumed exactly once;
-- storage `take`/`put` with insufficient-balance aborts;
+- storage maps are typed: `uint`/`asset` amount maps add on `put` (checked)
+  and subtract on `take` (insufficient-balance abort), while scalar `text`,
+  `bool`, `bytes`, ... maps overwrite on `put` and return typed defaults on
+  `get` (type mismatches abort);
 - `assetMint` requires the capability role granted by `by role`;
 - outgoing messages are queued and returned only after the state change is
   saved; any abort leaves storage and typestate untouched.
@@ -225,33 +228,39 @@ def keyBytesOrError (value : Value) : Run (List UInt8) :=
 
 /-! ## Storage maps -/
 
-abbrev BalanceMap := List (List UInt8 × Nat)
-abbrev Storage := List (String × BalanceMap)
+/-- Stored entries per map: storage key bytes to a typed runtime value. -/
+abbrev StorageEntries := List (List UInt8 × Value)
+abbrev Storage := List (String × StorageEntries)
 
-def getMapEntries (storage : Storage) (map : String) : BalanceMap :=
+def getMapEntries (storage : Storage) (map : String) : StorageEntries :=
   match storage.find? (fun entry => entry.1 == map) with
   | some (_, entries) => entries
   | none => []
 
-def setMapEntries (storage : Storage) (map : String) (entries : BalanceMap) : Storage :=
+def setMapEntries (storage : Storage) (map : String) (entries : StorageEntries) : Storage :=
   if storage.any (fun entry => entry.1 == map) then
     storage.map (fun entry => if entry.1 == map then (map, entries) else entry)
   else
     storage ++ [(map, entries)]
 
-def getBalance (entries : BalanceMap) (key : List UInt8) : Nat :=
+def getStored (entries : StorageEntries) (key : List UInt8) : Option Value :=
   match entries.find? (fun entry => entry.1 == key) with
-  | some (_, amount) => amount
-  | none => 0
+  | some (_, value) => some value
+  | none => none
 
-def putBalance (entries : BalanceMap) (key : List UInt8) (amount : Nat) : BalanceMap :=
+def putStored (entries : StorageEntries) (key : List UInt8) (value : Value) : StorageEntries :=
   if entries.any (fun entry => entry.1 == key) then
-    entries.map (fun entry => if entry.1 == key then (key, amount) else entry)
+    entries.map (fun entry => if entry.1 == key then (key, value) else entry)
   else
-    entries ++ [(key, amount)]
+    entries ++ [(key, value)]
 
-def removeBalance (entries : BalanceMap) (key : List UInt8) : BalanceMap :=
+def removeStored (entries : StorageEntries) (key : List UInt8) : StorageEntries :=
   entries.filter (fun entry => entry.1 != key)
+
+def storedAmount (entries : StorageEntries) (key : List UInt8) : Nat :=
+  match getStored entries key with
+  | some (.uint amount) => amount
+  | _ => 0
 
 def ensureMap (contract : CoreContract) (map : String) : Run Unit :=
   if contract.storage.any (fun field =>
@@ -259,6 +268,52 @@ def ensureMap (contract : CoreContract) (map : String) : Run Unit :=
     .ok ()
   else
     .error (.unknownStorageMap map)
+
+def mapValueType (contract : CoreContract) (map : String) : Option CoreType :=
+  match contract.storage.find? (fun field => field.name == map) with
+  | some field => match field.ty with | .map _ value _ => some value | _ => none
+  | none => none
+
+/-- `uint` and `asset` maps are amounts: missing keys read 0, `put` adds with
+overflow checks and `take` subtracts. Other scalar maps overwrite on `put` and
+return the declared value type's default when missing. -/
+def isAmountType : CoreType → Bool
+  | .uint _ => true
+  | .asset _ => true
+  | _ => false
+
+def storageTypeName : CoreType → String
+  | .unit => "unit"
+  | .bool => "bool"
+  | .uint _ => "uint"
+  | .asset _ => "uint"
+  | .int _ => "int"
+  | .text => "text"
+  | .address _ => "text"
+  | .bytes => "bytes"
+  | _ => "storage value"
+
+def storageValueMatches : CoreType → Value → Bool
+  | .unit, .unit => true
+  | .bool, .bool _ => true
+  | .int _, .int _ => true
+  | .text, .text _ => true
+  | .address _, .text _ => true
+  | .bytes, .bytes _ => true
+  | .uint _, .uint _ => true
+  | .asset _, .uint _ => true
+  | _, _ => false
+
+def defaultStorageValue : CoreType → Option Value
+  | .unit => some .unit
+  | .bool => some (.bool false)
+  | .uint _ => some (.uint 0)
+  | .asset _ => some (.uint 0)
+  | .int _ => some (.int 0)
+  | .text => some (.text "")
+  | .address _ => some (.text "")
+  | .bytes => some (.bytes [])
+  | _ => none
 
 /-! ## Handler execution -/
 
@@ -341,8 +396,17 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key
       let keyBytes ← keyBytesOrError keyValue
-      let amount := getBalance (getMapEntries frame1.storage map) keyBytes
-      pure (.uint amount, frame1)
+      let valueType := (mapValueType frame.contract map).getD (.uint 128)
+      if isAmountType valueType then
+        let amount := storedAmount (getMapEntries frame1.storage map) keyBytes
+        pure (.uint amount, frame1)
+      else
+        match getStored (getMapEntries frame1.storage map) keyBytes with
+        | some value => pure (value, frame1)
+        | none =>
+            match defaultStorageValue valueType with
+            | some value => pure (value, frame1)
+            | none => .error (.typeMismatch "storable map value" (storageTypeName valueType))
   | .storageTake map key amount => do
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key
@@ -350,16 +414,20 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       let (amountValue, frame2) ← evalOperand frame1 amount
       match amountValue with
       | .uint requested =>
-          let entries := getMapEntries frame2.storage map
-          let available := getBalance entries keyBytes
-          if available < requested then
-            .error (.insufficientBalance map available requested)
+          let valueType := (mapValueType frame2.contract map).getD (.uint 128)
+          if !isAmountType valueType then
+            .error (.typeMismatch "uint amount map" (storageTypeName valueType))
           else
-            let remaining := available - requested
-            let entries' :=
-              if remaining == 0 then removeBalance entries keyBytes
-              else putBalance entries keyBytes remaining
-            pure (.uint requested, { frame2 with storage := setMapEntries frame2.storage map entries' })
+            let entries := getMapEntries frame2.storage map
+            let available := storedAmount entries keyBytes
+            if available < requested then
+              .error (.insufficientBalance map available requested)
+            else
+              let remaining := available - requested
+              let entries' :=
+                if remaining == 0 then removeStored entries keyBytes
+                else putStored entries keyBytes (.uint remaining)
+              pure (.uint requested, { frame2 with storage := setMapEntries frame2.storage map entries' })
       | other => .error (.typeMismatch "uint" other.typeName)
   | .assetMint asset cap amount =>
       if !(frame.contract.assets.any (fun declaration => declaration.name == asset)) then
@@ -402,14 +470,23 @@ def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
       let (keyValue, frame1) ← evalOperand frame key
       let keyBytes ← keyBytesOrError keyValue
       let (valueValue, frame2) ← evalOperand frame1 value
-      match valueValue with
-      | .uint amount =>
+      let valueType := (mapValueType frame2.contract map).getD (.uint 128)
+      if isAmountType valueType then
+        match valueValue with
+        | .uint amount =>
+            let entries := getMapEntries frame2.storage map
+            let current := storedAmount entries keyBytes
+            let next ← checkedAddU current amount
+            let entries' := putStored entries keyBytes (.uint next)
+            pure { frame2 with storage := setMapEntries frame2.storage map entries' }
+        | other => .error (.typeMismatch "uint" other.typeName)
+      else
+        if storageValueMatches valueType valueValue then
           let entries := getMapEntries frame2.storage map
-          let current := getBalance entries keyBytes
-          let next ← checkedAddU current amount
-          let entries' := putBalance entries keyBytes next
+          let entries' := putStored entries keyBytes valueValue
           pure { frame2 with storage := setMapEntries frame2.storage map entries' }
-      | other => .error (.typeMismatch "uint" other.typeName)
+        else
+          .error (.typeMismatch (storageTypeName valueType) valueValue.typeName)
   | .setState state =>
       if frame.contract.states.contains state then
         .ok { frame with state := some state }
@@ -531,7 +608,16 @@ def Interpreter.initial (contract : CoreContract) : Interpreter :=
 
 def Interpreter.balance (interpreter : Interpreter) (map : String) (key : Value) : Option Nat := do
   let keyBytes ← storageKeyBytes key
-  pure (getBalance (getMapEntries interpreter.storage map) keyBytes)
+  pure (storedAmount (getMapEntries interpreter.storage map) keyBytes)
+
+def Interpreter.storageValue (interpreter : Interpreter) (map : String) (key : Value) :
+    Option Value := do
+  let keyBytes ← storageKeyBytes key
+  let valueType := (mapValueType interpreter.contract map).getD (.uint 128)
+  match getStored (getMapEntries interpreter.storage map) keyBytes with
+  | some value => pure value
+  | none =>
+      if isAmountType valueType then pure (.uint 0) else defaultStorageValue valueType
 
 def Interpreter.setState (interpreter : Interpreter) (state : Option String) : Interpreter :=
   { interpreter with state := state }
@@ -540,7 +626,8 @@ def Interpreter.setBalance (interpreter : Interpreter) (map : String) (key : Val
     (amount : Nat) : Run Interpreter := do
   let keyBytes ← keyBytesOrError key
   let entries := getMapEntries interpreter.storage map
-  pure { interpreter with storage := setMapEntries interpreter.storage map (putBalance entries keyBytes amount) }
+  pure { interpreter with
+    storage := setMapEntries interpreter.storage map (putStored entries keyBytes (.uint amount)) }
 
 /-- Runs one handler call atomically: on error the interpreter is unchanged. -/
 def Interpreter.call (interpreter : Interpreter) (handlerName : String) (args : List Value)
