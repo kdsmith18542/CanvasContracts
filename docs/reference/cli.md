@@ -91,14 +91,20 @@ canvas-contracts deploy (--manifest <FILE> | --contract <FILE>) --key <FILE> [OP
 | Option | Description |
 |--------|-------------|
 | `--manifest <FILE>` | Path to `canvas.contract.json` (preferred, verified before deploy) |
-| `-c, --contract <FILE>` | Contract WASM file (legacy path) |
-| `-k, --key <FILE>` | Private key file |
-| `-a, --args <JSON>` | Constructor arguments (JSON) |
+| `-c, --contract <FILE>` | Contract WASM file (legacy path, no hash or signature checks) |
+| `-k, --key <FILE>` | Private key file (mode 600) |
+| `-a, --args <JSON>` | Constructor arguments (JSON); when omitted the node does not call `init` |
+| `--trusted-signers <FILE>` | Require a valid Ed25519 + ML-DSA-65 signature from a listed signer (also read from `CANVAS_TRUSTED_SIGNERS`) |
+
+The deploy goes to `baals.node_url`. The in-memory mock is used only when
+`baals.node_url = "mock"` or `development.mock_baals = true`; a mock deploy
+says so and never writes a receipt into the manifest. Node errors (non-2xx
+responses, a missing contract id) fail the command.
 
 **Example:**
 ```bash
-canvas-contracts deploy --manifest dist/contracts/DormancyOracle/canvas.contract.json --key my-key
-canvas-contracts deploy --contract out.wasm --key my-key --args '{"name": "test"}'
+canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key deployer.key --trusted-signers keys/signer.json
+canvas-contracts deploy --contract out.wasm --key deployer.key --args '{"name": "test"}'
 ```
 
 ### `artifact build`
@@ -116,47 +122,85 @@ canvas-contracts artifact build --input <FILE> --out <DIR>
 
 **Example:**
 ```bash
-canvas-contracts artifact build --input tests/fixtures/dormancy_oracle.json --out dist/contracts/DormancyOracle
+canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW
 ```
+
+The WASM targets the `baals-wasm-v1` profile: imports only the BaaLS node's
+`env` host functions, exports `memory` and `main(args_ptr: i32, args_len: i32) -> i32`,
+and writes `main`'s i64 result (8 bytes, little-endian) at offset 0. Storage
+keys and values are 8-byte little-endian integers. Graphs that use nodes with
+no BaaLS host function yet (proof decoding, signature checks, ChronoNode,
+Resurgence, cross-contract calls, value transfer) are refused at build time;
+`simulate --graph` still runs them.
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
 
 ### `artifact verify`
 
-Verify manifest integrity by recomputing hashes from local artifact files.
+Verify manifest integrity by recomputing hashes from local artifact files,
+checking the WASM against the BaaLS runtime profile, and checking signatures.
 
 ```bash
-canvas-contracts artifact verify --manifest <FILE>
+canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-m, --manifest <FILE>` | Path to `canvas.contract.json` |
+| `--trusted-signers <FILE>` | Require a valid Ed25519 + ML-DSA-65 signature from a listed signer (also read from `CANVAS_TRUSTED_SIGNERS`) |
+
+Every signature present must verify. Without a trust list, an unsigned or
+signed-but-unpinned bundle passes with a warning, because an embedded public
+key alone doesn't say who signed.
 
 **Example:**
 ```bash
-canvas-contracts artifact verify --manifest dist/contracts/DormancyOracle/canvas.contract.json
+canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json --trusted-signers keys/signer.json
 ```
+
+### `artifact keygen`
+
+Generate a hybrid signing identity.
+
+```bash
+canvas-contracts artifact keygen --name <NAME> --out-dir <DIR>
+```
+
+Writes `ed25519.key` and `ml-dsa-65.key` (32-byte hex seeds, mode 600) and
+`signer.json`, a trust list holding only the public keys, to share with
+whoever verifies or deploys. Existing files are never overwritten.
 
 ### `artifact sign`
 
-Sign a manifest using an Ed25519 hex key from an environment variable or file.
+Sign a manifest with Ed25519 and ML-DSA-65 (FIPS 204) together. Both halves
+sign the same payload and both must verify, so the signature holds if either
+scheme is broken.
 
 ```bash
-canvas-contracts artifact sign --manifest <FILE> (--key-env <ENV_VAR> | --key-file <FILE>)
+canvas-contracts artifact sign --manifest <FILE> (--key-env <ENV_VAR> | --key-file <FILE>) \
+  (--pq-key-env <ENV_VAR> | --pq-key-file <FILE> | --classical-only)
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-m, --manifest <FILE>` | Path to `canvas.contract.json` |
-| `--key-env <ENV_VAR>` | Environment variable containing hex signing key |
-| `--key-file <FILE>` | File containing hex signing key |
+| `--key-env <ENV_VAR>` | Environment variable containing the hex Ed25519 key |
+| `--key-file <FILE>` | File (mode 600) containing the hex Ed25519 key |
+| `--pq-key-env <ENV_VAR>` | Environment variable containing the hex ML-DSA-65 seed |
+| `--pq-key-file <FILE>` | File (mode 600) containing the hex ML-DSA-65 seed |
+| `--classical-only` | Ed25519 only; such a signature never satisfies `--trusted-signers` |
+
+The signature covers the build: the manifest minus `signatures`, `deployment`
+and `archive`, so deploy and archive receipts don't invalidate it. Signatures
+made before this format (v1) no longer verify; re-sign those bundles.
 
 **Examples:**
 ```bash
-canvas-contracts artifact sign --manifest dist/contracts/DormancyOracle/canvas.contract.json --key-env CANVAS_SIGNING_KEY
-canvas-contracts artifact sign --manifest dist/contracts/DormancyOracle/canvas.contract.json --key-file ./signing.key
+canvas-contracts artifact sign --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+canvas-contracts artifact sign --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --key-env CANVAS_SIGNING_KEY --pq-key-env CANVAS_PQ_SIGNING_KEY
 ```
 
 ### `artifact inspect`
@@ -174,8 +218,8 @@ canvas-contracts artifact inspect --manifest <FILE> [--json]
 
 **Example:**
 ```bash
-canvas-contracts artifact inspect --manifest dist/contracts/DormancyOracle/canvas.contract.json
-canvas-contracts artifact inspect --manifest dist/contracts/DormancyOracle/canvas.contract.json --json
+canvas-contracts artifact inspect --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts artifact inspect --manifest dist/contracts/StorageRW/canvas.contract.json --json
 ```
 
 ### `wasm validate`
@@ -194,8 +238,8 @@ canvas-contracts wasm validate --wasm <FILE> [OPTIONS]
 
 **Example:**
 ```bash
-canvas-contracts wasm validate --wasm dist/contracts/DormancyOracle/contract.wasm
-canvas-contracts wasm validate --wasm dist/contracts/DormancyOracle/contract.wasm --out report.json
+canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm
+canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm --out report.json
 ```
 
 ### `wasm inspect`
@@ -214,8 +258,8 @@ canvas-contracts wasm inspect --wasm <FILE> [OPTIONS]
 
 **Example:**
 ```bash
-canvas-contracts wasm inspect --wasm dist/contracts/DormancyOracle/contract.wasm --json
-canvas-contracts wasm inspect --wasm dist/contracts/DormancyOracle/contract.wasm --wat-out contract.wat
+canvas-contracts wasm inspect --wasm dist/contracts/StorageRW/contract.wasm --json
+canvas-contracts wasm inspect --wasm dist/contracts/StorageRW/contract.wasm --wat-out contract.wat
 ```
 
 ### `wit generate`
@@ -233,8 +277,8 @@ canvas-contracts wit generate --out <DIR> [OPTIONS]
 
 **Example:**
 ```bash
-canvas-contracts wit generate --out dist/contracts/DormancyOracle/wit
-canvas-contracts wit generate --input tests/fixtures/dormancy_oracle.json --out dist/contracts/DormancyOracle/wit
+canvas-contracts wit generate --out dist/contracts/StorageRW/wit
+canvas-contracts wit generate --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW/wit
 ```
 
 ### `wit validate`
@@ -251,7 +295,7 @@ canvas-contracts wit validate --wit <DIR>
 
 **Example:**
 ```bash
-canvas-contracts wit validate --wit dist/contracts/DormancyOracle/wit
+canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
 ```
 
 ### `archive submit`
@@ -270,7 +314,7 @@ canvas-contracts archive submit --bundle <FILE> --chrononode-url <URL>
 
 **Example:**
 ```bash
-canvas-contracts archive submit --bundle DormancyOracle.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/DormancyOracle/canvas.contract.json
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/StorageRW/canvas.contract.json
 ```
 
 ### `archive verify`
@@ -325,13 +369,13 @@ canvas-contracts info
 canvas-contracts validate --input contract.json
 canvas-contracts compile --input contract.json --output out.wasm
 canvas-contracts simulate --graph tests/fixtures/simple_arithmetic.json
-canvas-contracts artifact build --input tests/fixtures/dormancy_oracle.json --out dist/contracts/DormancyOracle
-canvas-contracts artifact verify --manifest dist/contracts/DormancyOracle/canvas.contract.json
-canvas-contracts artifact inspect --manifest dist/contracts/DormancyOracle/canvas.contract.json
-canvas-contracts wasm validate --wasm dist/contracts/DormancyOracle/contract.wasm --out dist/contracts/DormancyOracle/validation.json
-canvas-contracts wit validate --wit dist/contracts/DormancyOracle/wit
-canvas-contracts deploy --manifest dist/contracts/DormancyOracle/canvas.contract.json --key my-key
-canvas-contracts archive submit --bundle DormancyOracle.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/DormancyOracle/canvas.contract.json
+canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW
+canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts artifact inspect --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm --out dist/contracts/StorageRW/validation.json
+canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
+canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key my-key
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/StorageRW/canvas.contract.json
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 canvas-contracts editor
 canvas-contracts info

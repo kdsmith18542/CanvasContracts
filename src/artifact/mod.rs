@@ -1,13 +1,17 @@
 pub mod hash;
 pub mod manifest;
+pub mod signing;
+
+pub use signing::{
+    generate_signer, manifest_signing_payload, sign_artifact_manifest, verify_manifest_signatures,
+    SignatureCheck, SignatureStatus, TrustedSigner, TrustedSigners,
+};
 
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use zeroize::Zeroize;
 
 use crate::{
     abi::validate_wit_package,
@@ -26,8 +30,8 @@ use self::{
     },
     manifest::{
         default_compiler_section, AbiSection, ArchiveSection, ArtifactSection, ContractManifest,
-        DeploymentSection, RuntimeSection, SignatureEntry, SourceSection, ValidationSection,
-        MANIFEST_SCHEMA, TARGET_PROFILE_BAALS_WASM_V1,
+        DeploymentSection, RuntimeSection, SourceSection, ValidationSection, MANIFEST_SCHEMA,
+        TARGET_PROFILE_BAALS_WASM_V1,
     },
 };
 
@@ -84,6 +88,7 @@ pub struct ArtifactVerifyOutput {
     pub wit_hash: String,
     pub json_abi_hash: String,
     pub safety_report_hash: String,
+    pub signatures: SignatureCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,7 +317,19 @@ pub fn build_artifact_bundle(
     Ok(output)
 }
 
+/// Verifies bundle hashes, runtime compatibility and signatures, without a
+/// trust policy. Any signature present must verify; the result's
+/// `signatures.status` says whether the bundle is signed at all.
 pub fn verify_artifact_manifest(manifest_path: &Path) -> CanvasResult<ArtifactVerifyOutput> {
+    verify_artifact_manifest_with_trust(manifest_path, None)
+}
+
+/// Like [`verify_artifact_manifest`], and with `trust` also requires a valid
+/// Ed25519 + ML-DSA-65 signature from one of the trusted signers.
+pub fn verify_artifact_manifest_with_trust(
+    manifest_path: &Path,
+    trust: Option<&TrustedSigners>,
+) -> CanvasResult<ArtifactVerifyOutput> {
     let manifest = ContractManifest::read_from_path(manifest_path)?;
     manifest.validate_required_fields()?;
 
@@ -413,7 +430,7 @@ pub fn verify_artifact_manifest(manifest_path: &Path) -> CanvasResult<ArtifactVe
         )));
     }
 
-    verify_manifest_signatures(&manifest)?;
+    let signatures = verify_manifest_signatures(&manifest, trust)?;
 
     Ok(ArtifactVerifyOutput {
         manifest_path: manifest_path.to_path_buf(),
@@ -424,76 +441,12 @@ pub fn verify_artifact_manifest(manifest_path: &Path) -> CanvasResult<ArtifactVe
         wit_hash,
         json_abi_hash,
         safety_report_hash,
+        signatures,
     })
-}
-
-pub fn sign_artifact_manifest(
-    manifest_path: &Path,
-    private_key_hex: &str,
-) -> CanvasResult<SignatureEntry> {
-    let mut manifest = ContractManifest::read_from_path(manifest_path)?;
-    let payload = manifest_signing_payload(&manifest)?;
-
-    let signing_key = decode_signing_key(private_key_hex)?;
-    let verifying_key = signing_key.verifying_key();
-    let signature = signing_key.sign(&payload);
-
-    let entry = SignatureEntry {
-        algorithm: "ed25519".to_string(),
-        public_key: hex::encode(verifying_key.to_bytes()),
-        signature: hex::encode(signature.to_bytes()),
-    };
-
-    manifest.signatures.push(entry.clone());
-    manifest.write_to_path(manifest_path)?;
-    Ok(entry)
 }
 
 pub fn inspect_artifact_manifest(manifest_path: &Path) -> CanvasResult<ContractManifest> {
     ContractManifest::read_from_path(manifest_path)
-}
-
-pub fn verify_manifest_signatures(manifest: &ContractManifest) -> CanvasResult<()> {
-    if manifest.signatures.is_empty() {
-        return Ok(());
-    }
-
-    let payload = manifest_signing_payload(manifest)?;
-    for (index, signature_entry) in manifest.signatures.iter().enumerate() {
-        if signature_entry.algorithm != "ed25519" {
-            return Err(CanvasError::Validation(format!(
-                "Unsupported signature algorithm '{}' at index {}",
-                signature_entry.algorithm, index
-            )));
-        }
-
-        let public_key_bytes = hex::decode(&signature_entry.public_key).map_err(|_| {
-            CanvasError::Validation(format!("Signature {} has invalid public key hex", index))
-        })?;
-        let public_key_array: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
-            CanvasError::Validation(format!("Signature {} public key must be 32 bytes", index))
-        })?;
-        let verifying_key =
-            ed25519_dalek::VerifyingKey::from_bytes(&public_key_array).map_err(|e| {
-                CanvasError::Validation(format!(
-                    "Signature {} public key parse failed: {}",
-                    index, e
-                ))
-            })?;
-
-        let signature_bytes = hex::decode(&signature_entry.signature).map_err(|_| {
-            CanvasError::Validation(format!("Signature {} has invalid signature hex", index))
-        })?;
-        let signature = ed25519_dalek::Signature::from_slice(&signature_bytes).map_err(|e| {
-            CanvasError::Validation(format!("Signature {} parse failed: {}", index, e))
-        })?;
-
-        verifying_key.verify(&payload, &signature).map_err(|e| {
-            CanvasError::Validation(format!("Signature {} verification failed: {}", index, e))
-        })?;
-    }
-
-    Ok(())
 }
 
 fn default_node_pack_lock_json() -> serde_json::Value {
@@ -538,53 +491,6 @@ fn hash_wit_directory(wit_dir: &Path) -> CanvasResult<String> {
         files.push((name, bytes));
     }
     hash_named_files(&files)
-}
-
-fn manifest_signing_payload(manifest: &ContractManifest) -> CanvasResult<Vec<u8>> {
-    let mut unsigned = manifest.clone();
-    unsigned.signatures.clear();
-    let value = serde_json::to_value(&unsigned).map_err(CanvasError::Serialization)?;
-    let canonical = canonicalize_json_value(&value);
-    serde_json::to_vec(&canonical).map_err(CanvasError::Serialization)
-}
-
-fn decode_signing_key(private_key_hex: &str) -> CanvasResult<ed25519_dalek::SigningKey> {
-    let mut key_bytes = hex::decode(private_key_hex.trim())
-        .map_err(|_| CanvasError::Validation("Invalid signing key hex".to_string()))?;
-
-    let key = match key_bytes.len() {
-        32 => {
-            let mut seed_bytes: [u8; 32] = key_bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| CanvasError::Validation("Invalid signing key length".to_string()))?;
-            let key = ed25519_dalek::SigningKey::from_bytes(&seed_bytes);
-            seed_bytes.zeroize();
-            key
-        }
-        64 => {
-            let mut keypair_bytes: [u8; 64] = key_bytes.as_slice().try_into().map_err(|_| {
-                CanvasError::Validation(
-                    "Signing key must be 32-byte seed or 64-byte keypair".to_string(),
-                )
-            })?;
-            let key =
-                ed25519_dalek::SigningKey::from_keypair_bytes(&keypair_bytes).map_err(|e| {
-                    CanvasError::Validation(format!("Invalid Ed25519 signing key: {}", e))
-                })?;
-            keypair_bytes.zeroize();
-            key
-        }
-        _ => {
-            key_bytes.zeroize();
-            return Err(CanvasError::Validation(
-                "Signing key must be 32-byte seed or 64-byte keypair".to_string(),
-            ));
-        }
-    };
-
-    key_bytes.zeroize();
-    Ok(key)
 }
 
 fn hash_named_files(files: &[(String, Vec<u8>)]) -> CanvasResult<String> {
@@ -677,7 +583,7 @@ mod tests {
 
         let mut codes = CodeSection::new();
         let mut func = Function::new(vec![]);
-        func.instruction(&Instruction::F32Const(1.0f32.into()));
+        func.instruction(&Instruction::F32Const(1.0f32));
         func.instruction(&Instruction::Drop);
         func.instruction(&Instruction::I64Const(7));
         func.instruction(&Instruction::End);
@@ -769,38 +675,161 @@ mod tests {
             .contains("WASM runtime profile validation failed"));
     }
 
-    #[test]
-    fn sign_and_verify_manifest_signature_roundtrip() {
-        let graph = load_fixture("simple_arithmetic");
-        let config = Config::default();
-        let tmp = tempfile::tempdir().unwrap();
-        let out = build_artifact_bundle(&graph, &config, tmp.path()).unwrap();
+    const ED_SEED: &str = "0303030303030303030303030303030303030303030303030303030303030303";
+    const PQ_SEED: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 
-        let key = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
-        let key_hex = hex::encode(key.to_keypair_bytes());
-        let entry = sign_artifact_manifest(&out.manifest_path, &key_hex).unwrap();
-        assert_eq!(entry.algorithm, "ed25519");
+    fn signed_bundle() -> (tempfile::TempDir, ArtifactBuildOutput) {
+        let graph = load_fixture("simple_arithmetic");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+        sign_artifact_manifest(&out.manifest_path, ED_SEED, Some(PQ_SEED)).unwrap();
+        (tmp, out)
+    }
+
+    fn trust_for(ed_seed: &str, pq_seed: &str) -> TrustedSigners {
+        let ed = signing::decode_signing_key(ed_seed).unwrap();
+        let pq = signing::PqSigningKey::from_seed_hex(pq_seed).unwrap();
+        TrustedSigners {
+            signers: vec![TrustedSigner {
+                name: "release".to_string(),
+                ed25519: hex::encode(ed.verifying_key().to_bytes()),
+                ml_dsa_65: pq.public_key_hex(),
+            }],
+        }
+    }
+
+    #[test]
+    fn hybrid_signature_roundtrip_is_trusted() {
+        let (_tmp, out) = signed_bundle();
+        let manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        assert_eq!(manifest.signatures[0].algorithm, signing::ALG_HYBRID);
+        assert!(manifest.signatures[0].pq_signature.is_some());
+
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        let verified =
+            verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust)).unwrap();
+        assert_eq!(verified.status, "pass");
+        assert_eq!(verified.signatures.status, SignatureStatus::Trusted);
+        assert_eq!(
+            verified.signatures.trusted_signers,
+            vec!["release".to_string()]
+        );
+    }
+
+    #[test]
+    fn valid_signature_without_policy_is_reported_untrusted() {
+        let (_tmp, out) = signed_bundle();
+        let verified = verify_artifact_manifest(&out.manifest_path).unwrap();
+        assert_eq!(verified.signatures.status, SignatureStatus::ValidUntrusted);
+    }
+
+    #[test]
+    fn unsigned_bundle_fails_trust_policy() {
+        let graph = load_fixture("simple_arithmetic");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
 
         let verified = verify_artifact_manifest(&out.manifest_path).unwrap();
-        assert_eq!(verified.status, "pass");
+        assert_eq!(verified.signatures.status, SignatureStatus::Unsigned);
+
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        assert!(verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust)).is_err());
+    }
+
+    #[test]
+    fn resigned_bundle_fails_trust_policy() {
+        let (_tmp, out) = signed_bundle();
+        // Change a signed field, drop the original signature and re-sign
+        // with someone else's keys.
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        manifest.name = "Renamed".to_string();
+        manifest.signatures.clear();
+        manifest.write_to_path(&out.manifest_path).unwrap();
+        let other_ed = "0505050505050505050505050505050505050505050505050505050505050505";
+        let other_pq = "0606060606060606060606060606060606060606060606060606060606060606";
+        sign_artifact_manifest(&out.manifest_path, other_ed, Some(other_pq)).unwrap();
+
+        // Valid on its own terms, but not from a trusted signer.
+        assert!(verify_artifact_manifest(&out.manifest_path).is_ok());
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        let err = verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("trusted signer"), "{}", err);
+    }
+
+    #[test]
+    fn editing_a_signed_field_breaks_the_signature() {
+        let (_tmp, out) = signed_bundle();
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        manifest.version = "9.9.9".to_string();
+        manifest.write_to_path(&out.manifest_path).unwrap();
+        let err = verify_artifact_manifest(&out.manifest_path).unwrap_err();
+        assert!(err.to_string().contains("verification failed"));
+    }
+
+    #[test]
+    fn classical_only_signature_never_satisfies_trust() {
+        let graph = load_fixture("simple_arithmetic");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+        let entry = sign_artifact_manifest(&out.manifest_path, ED_SEED, None).unwrap();
+        assert_eq!(entry.algorithm, signing::ALG_ED25519);
+
+        assert!(verify_artifact_manifest(&out.manifest_path).is_ok());
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        assert!(verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust)).is_err());
+    }
+
+    #[test]
+    fn stripping_the_ml_dsa_half_is_rejected() {
+        let (_tmp, out) = signed_bundle();
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        manifest.signatures[0].pq_signature = None;
+        manifest.write_to_path(&out.manifest_path).unwrap();
+        assert!(verify_artifact_manifest(&out.manifest_path).is_err());
+
+        // Relabelling it as classical-only with the PQ key left in is rejected too.
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        manifest.signatures[0].algorithm = signing::ALG_ED25519.to_string();
+        manifest.write_to_path(&out.manifest_path).unwrap();
+        assert!(verify_artifact_manifest(&out.manifest_path).is_err());
     }
 
     #[test]
     fn verify_rejects_invalid_signature() {
-        let graph = load_fixture("simple_arithmetic");
-        let config = Config::default();
-        let tmp = tempfile::tempdir().unwrap();
-        let out = build_artifact_bundle(&graph, &config, tmp.path()).unwrap();
-
-        let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
-        let key_hex = hex::encode(key.to_keypair_bytes());
-        sign_artifact_manifest(&out.manifest_path, &key_hex).unwrap();
-
+        let (_tmp, out) = signed_bundle();
         let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
         manifest.signatures[0].signature = "00".repeat(64);
         manifest.write_to_path(&out.manifest_path).unwrap();
-
         let err = verify_artifact_manifest(&out.manifest_path).unwrap_err();
         assert!(err.to_string().contains("verification failed"));
+    }
+
+    #[test]
+    fn verify_rejects_invalid_ml_dsa_signature() {
+        let (_tmp, out) = signed_bundle();
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        let mut pq_sig =
+            hex::decode(manifest.signatures[0].pq_signature.as_ref().unwrap()).unwrap();
+        pq_sig[10] ^= 0xff;
+        manifest.signatures[0].pq_signature = Some(hex::encode(pq_sig));
+        manifest.write_to_path(&out.manifest_path).unwrap();
+        let err = verify_artifact_manifest(&out.manifest_path).unwrap_err();
+        assert!(err.to_string().contains("ML-DSA-65"), "{}", err);
+    }
+
+    #[test]
+    fn deployment_and_archive_receipts_do_not_break_signature() {
+        let (_tmp, out) = signed_bundle();
+        let mut manifest = ContractManifest::read_from_path(&out.manifest_path).unwrap();
+        manifest.deployment.contract_id = Some("ab".repeat(32));
+        manifest.deployment.block_height = Some(42);
+        manifest.write_to_path(&out.manifest_path).unwrap();
+
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        let verified =
+            verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust)).unwrap();
+        assert_eq!(verified.signatures.status, SignatureStatus::Trusted);
     }
 }

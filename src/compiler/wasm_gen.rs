@@ -152,66 +152,253 @@ impl ImportSignature {
     }
 }
 
+/// Byte offset of the scratch area the host shims use. BaaLS writes call
+/// arguments at offset 0 and reads the result back from offset 0, so the
+/// scratch area lives in the second memory page, clear of both.
+const SCRATCH: u32 = 65_536;
+/// Pages the module asks for up front (args page + scratch page).
+const MEMORY_MIN_PAGES: u64 = 2;
+/// Upper bound on memory pages; matches the `baals-wasm-v1` runtime profile.
+const MEMORY_MAX_PAGES: u64 = 16;
+
+/// A host function the BaaLS node links in module `env`.
+///
+/// These names and signatures mirror `add_host_functions` in the BaaLS node
+/// (`src/contracts.rs`). A contract that imports anything else is refused by
+/// the node at deploy time, so the generator only ever emits these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BaalsHostFn {
+    StorageRead,
+    StorageWrite,
+    GetSender,
+    GetContractId,
+    GetBlockTimestamp,
+    GetBlockIndex,
+    EmitEvent,
+    Revert,
+    HashSha256,
+}
+
+impl BaalsHostFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::StorageRead => "baals_storage_read",
+            Self::StorageWrite => "baals_storage_write",
+            Self::GetSender => "baals_get_sender",
+            Self::GetContractId => "baals_get_contract_id",
+            Self::GetBlockTimestamp => "baals_get_block_timestamp",
+            Self::GetBlockIndex => "baals_get_block_index",
+            Self::EmitEvent => "baals_emit_event",
+            Self::Revert => "baals_revert",
+            Self::HashSha256 => "baals_hash_sha256",
+        }
+    }
+
+    fn params(self) -> Vec<ValType> {
+        use ValType::I32;
+        match self {
+            Self::StorageRead | Self::StorageWrite | Self::EmitEvent => vec![I32, I32, I32, I32],
+            Self::GetSender | Self::GetContractId => vec![I32],
+            Self::GetBlockTimestamp | Self::GetBlockIndex => vec![],
+            Self::Revert => vec![I32, I32],
+            Self::HashSha256 => vec![I32, I32, I32],
+        }
+    }
+
+    fn results(self) -> Vec<ValType> {
+        match self {
+            Self::StorageRead | Self::StorageWrite => vec![ValType::I32],
+            Self::GetBlockTimestamp | Self::GetBlockIndex => vec![ValType::I64],
+            _ => vec![],
+        }
+    }
+}
+
+/// The legacy i64 call a graph node lowers to, and the BaaLS host function(s)
+/// its in-module shim calls.
+fn shim_host_fns(module: &str, name: &str) -> Result<&'static [BaalsHostFn], String> {
+    use BaalsHostFn::*;
+    let fns: &'static [BaalsHostFn] = match (module, name) {
+        ("baals", "baals_read_storage") => &[StorageRead],
+        ("baals", "baals_write_storage") => &[StorageWrite],
+        ("baals", "baals_get_sender") => &[GetSender],
+        ("baals", "baals_get_contract_id") => &[GetContractId],
+        ("baals", "baals_get_block_timestamp") => &[GetBlockTimestamp],
+        ("baals", "baals_get_block_height") => &[GetBlockIndex],
+        ("baals", "baals_emit_event") => &[EmitEvent],
+        ("baals", "baals_revert") => &[Revert],
+        ("baals", "baals_hash_sha256") => &[HashSha256],
+        _ => {
+            return Err(format!(
+                "'{}.{}' has no BaaLS host function yet, so graphs that use it cannot be \
+                 compiled for the baals-wasm-v1 target. The BaaLS node only links module 'env' \
+                 (storage, sender, contract id, block time/index, events, revert, sha256); \
+                 signature checks, proofs, ChronoNode, Resurgence, cross-contract calls and \
+                 value transfer need byte-array support in the compiler first. The graph \
+                 can still be run with `simulate --graph`.",
+                module, name
+            ))
+        }
+    };
+    Ok(fns)
+}
+
+fn mem_arg64() -> MemArg {
+    MemArg {
+        offset: 0,
+        align: 3,
+        memory_index: 0,
+    }
+}
+
+/// Deduplicating builder for the type section.
+#[derive(Default)]
+struct TypeTable {
+    section: TypeSection,
+    indices: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
+}
+
+impl TypeTable {
+    fn index(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        if let Some(index) = self.indices.get(&(params.clone(), results.clone())) {
+            return *index;
+        }
+        let index = self.indices.len() as u32;
+        self.section.function(params.clone(), results.clone());
+        self.indices.insert((params, results), index);
+        index
+    }
+}
+
 impl WasmGenerator {
     pub fn new() -> Self {
         Self
     }
 
+    /// Generates a module for the `baals-wasm-v1` target.
+    ///
+    /// Module shape (matches what the BaaLS node expects):
+    /// - imports only from module `env`, with BaaLS's pointer/length signatures;
+    /// - exports `memory` and `main(args_ptr: i32, args_len: i32) -> i32`;
+    /// - `main` runs the graph and writes its i64 result, little-endian, at
+    ///   memory offset 0, returning the result length (8).
+    ///
+    /// Graph nodes still compute on i64 values. Each legacy i64 host call is
+    /// lowered to a small in-module shim that stores keys and values as 8-byte
+    /// little-endian buffers in a scratch area and calls the BaaLS host function.
     pub fn generate(&self, ast: &AST) -> Result<WasmGenResult, String> {
-        let mut module = Module::new();
-
         let ordered_imports = self.collect_ordered_imports(ast);
-        let (types, import_type_indices) = self.build_type_section(&ordered_imports)?;
-        module.section(&types);
 
+        // Which BaaLS host functions are needed, in a stable order.
+        let mut host_fns: Vec<BaalsHostFn> = Vec::new();
+        for (module_name, func_name) in &ordered_imports {
+            ImportSignature::for_import(module_name, func_name).ok_or_else(|| {
+                format!(
+                    "Unsupported import function '{}.{}' during WASM generation",
+                    module_name, func_name
+                )
+            })?;
+            for host_fn in shim_host_fns(module_name, func_name)? {
+                if !host_fns.contains(host_fn) {
+                    host_fns.push(*host_fn);
+                }
+            }
+        }
+        host_fns.sort();
+
+        let mut types = TypeTable::default();
+        let main_impl_type = types.index(vec![], vec![ValType::I64]);
+        let entry_type = types.index(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+
+        // Imports occupy function indices 0..host_fns.len().
+        let mut import_section = ImportSection::new();
+        let mut host_indices = HashMap::new();
         let mut import_names = Vec::new();
-        let (imports, import_func_indices) =
-            self.build_import_section(&ordered_imports, &import_type_indices, &mut import_names)?;
-        if !ordered_imports.is_empty() {
-            module.section(&imports);
+        for (index, host_fn) in host_fns.iter().enumerate() {
+            let type_index = types.index(host_fn.params(), host_fn.results());
+            import_section.import("env", host_fn.name(), EntityType::Function(type_index));
+            host_indices.insert(*host_fn, index as u32);
+            import_names.push(format!("env.{}", host_fn.name()));
         }
 
+        // Defined functions: one shim per legacy call, then main_impl, then main.
         let mut functions = FunctionSection::new();
-        // Type index 0 is always main: () -> i64.
-        functions.function(0);
-        module.section(&functions);
-
-        let mut exports = ExportSection::new();
-        let main_func_index = ordered_imports.len() as u32;
-        exports.export("main", ExportKind::Func, main_func_index);
-        module.section(&exports);
-
         let mut codes = CodeSection::new();
-        // One local that stores the latest produced i64 expression.
+        let mut shim_indices = HashMap::new();
+        let mut next_index = host_fns.len() as u32;
+        for (module_name, func_name) in &ordered_imports {
+            let key = import_key(module_name, func_name);
+            if shim_indices.contains_key(&key) {
+                continue;
+            }
+            let sig = ImportSignature::for_import(module_name, func_name)
+                .ok_or_else(|| format!("Unsupported import '{}'", key))?;
+            functions.function(types.index(sig.params.clone(), sig.results.clone()));
+            codes.function(&build_shim(module_name, func_name, &host_indices)?);
+            shim_indices.insert(key, next_index);
+            next_index += 1;
+        }
+
+        let main_impl_index = next_index;
+        functions.function(main_impl_type);
+        let entry_index = main_impl_index + 1;
+        functions.function(entry_type);
+
+        // main_impl: the graph body, returning its last i64 value.
         let mut func_body = Function::new(vec![(1, ValType::I64)]);
         let result_local = 0u32;
         let mut has_result = false;
-
         for node in &ast.body {
-            let produced_value = self.emit_node(&mut func_body, node, &import_func_indices)?;
+            let produced_value = self.emit_node(&mut func_body, node, &shim_indices)?;
             if produced_value {
                 func_body.instruction(&Instruction::LocalSet(result_local));
                 has_result = true;
             }
         }
-
         if has_result {
             func_body.instruction(&Instruction::LocalGet(result_local));
         } else {
             func_body.instruction(&Instruction::I64Const(0));
         }
         func_body.instruction(&Instruction::End);
-
         codes.function(&func_body);
+
+        // main(args_ptr, args_len) -> result_len, BaaLS calling convention.
+        let mut entry = Function::new(vec![]);
+        entry.instruction(&Instruction::I32Const(0));
+        entry.instruction(&Instruction::Call(main_impl_index));
+        entry.instruction(&Instruction::I64Store(mem_arg64()));
+        entry.instruction(&Instruction::I32Const(8));
+        entry.instruction(&Instruction::End);
+        codes.function(&entry);
+
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: MEMORY_MIN_PAGES,
+            maximum: Some(MEMORY_MAX_PAGES),
+            memory64: false,
+            shared: false,
+        });
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("main", ExportKind::Func, entry_index);
+
+        let mut module = Module::new();
+        module.section(&types.section);
+        if !host_fns.is_empty() {
+            module.section(&import_section);
+        }
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
         module.section(&codes);
 
-        let wasm_bytes = module.finish();
-
         Ok(WasmGenResult {
-            wasm_bytes,
+            wasm_bytes: module.finish(),
             functions: vec!["main".to_string()],
             imports: import_names,
-            exports: vec!["main".to_string()],
+            exports: vec!["main".to_string(), "memory".to_string()],
         })
     }
 
@@ -227,64 +414,6 @@ impl WasmGenerator {
         }
 
         ordered
-    }
-
-    fn build_type_section(
-        &self,
-        ordered_imports: &[(String, String)],
-    ) -> Result<(TypeSection, HashMap<String, u32>), String> {
-        let mut types = TypeSection::new();
-        let mut import_type_indices = HashMap::new();
-
-        // Type index 0: main () -> i64
-        types.function([], [ValType::I64]);
-
-        let mut next_type_index = 1u32;
-        for (module_name, func_name) in ordered_imports {
-            let key = import_key(module_name, func_name);
-            if import_type_indices.contains_key(&key) {
-                continue;
-            }
-
-            let sig = ImportSignature::for_import(module_name, func_name).ok_or_else(|| {
-                format!(
-                    "Unsupported import function '{}.{}' during WASM generation",
-                    module_name, func_name
-                )
-            })?;
-
-            types.function(sig.params, sig.results);
-            import_type_indices.insert(key, next_type_index);
-            next_type_index += 1;
-        }
-
-        Ok((types, import_type_indices))
-    }
-
-    fn build_import_section(
-        &self,
-        ordered_imports: &[(String, String)],
-        import_type_indices: &HashMap<String, u32>,
-        import_names: &mut Vec<String>,
-    ) -> Result<(ImportSection, HashMap<String, u32>), String> {
-        let mut import_section = ImportSection::new();
-        let mut import_func_indices = HashMap::new();
-
-        for (func_index, (module_name, func_name)) in ordered_imports.iter().enumerate() {
-            let key = import_key(module_name, func_name);
-            let type_index = import_type_indices.get(&key).ok_or_else(|| {
-                format!(
-                    "Missing type index for import '{}.{}' during WASM generation",
-                    module_name, func_name
-                )
-            })?;
-
-            import_section.import(module_name, func_name, EntityType::Function(*type_index));
-            import_func_indices.insert(key.clone(), func_index as u32);
-            import_names.push(key);
-        }
-
-        Ok((import_section, import_func_indices))
     }
 
     fn emit_node(
@@ -522,9 +651,165 @@ fn import_key(module: &str, name: &str) -> String {
     format!("{}.{}", module, name)
 }
 
+/// Builds the in-module shim for one legacy i64 host call.
+///
+/// Keys and values cross the host boundary as 8-byte little-endian buffers in
+/// the scratch area: key at `SCRATCH`, value at `SCRATCH + 8`, 32-byte host
+/// outputs (sender, contract id, sha256) at `SCRATCH + 16`, of which the first
+/// 8 bytes are read back as the i64 result.
+fn build_shim(
+    module: &str,
+    name: &str,
+    host_indices: &HashMap<BaalsHostFn, u32>,
+) -> Result<Function, String> {
+    let host = |host_fn: BaalsHostFn| -> Result<u32, String> {
+        host_indices
+            .get(&host_fn)
+            .copied()
+            .ok_or_else(|| format!("Missing host import {}", host_fn.name()))
+    };
+    let key_ptr = SCRATCH as i32;
+    let value_ptr = (SCRATCH + 8) as i32;
+    let out_ptr = (SCRATCH + 16) as i32;
+
+    let store_param = |f: &mut Function, ptr: i32, local: u32| {
+        f.instruction(&Instruction::I32Const(ptr));
+        f.instruction(&Instruction::LocalGet(local));
+        f.instruction(&Instruction::I64Store(mem_arg64()));
+    };
+    let clear_out = |f: &mut Function| {
+        f.instruction(&Instruction::I32Const(out_ptr));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I64Store(mem_arg64()));
+    };
+    let load_out = |f: &mut Function, ptr: i32| {
+        f.instruction(&Instruction::I32Const(ptr));
+        f.instruction(&Instruction::I64Load(mem_arg64()));
+    };
+
+    let mut f;
+    match (module, name) {
+        ("baals", "baals_read_storage") => {
+            // local 0: key (param), local 1: bytes read (i32)
+            f = Function::new(vec![(1, ValType::I32)]);
+            store_param(&mut f, key_ptr, 0);
+            f.instruction(&Instruction::I32Const(key_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Const(value_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::Call(host(BaalsHostFn::StorageRead)?));
+            f.instruction(&Instruction::LocalTee(1));
+            // Missing key reads as 0, as in simulation.
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::Else);
+            // Anything but a full 8-byte value (host error -1, or a value this
+            // contract did not write) traps instead of being misread.
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Ne);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::Unreachable);
+            f.instruction(&Instruction::End);
+            load_out(&mut f, value_ptr);
+            f.instruction(&Instruction::End);
+        }
+        ("baals", "baals_write_storage") => {
+            f = Function::new(vec![]);
+            store_param(&mut f, key_ptr, 0);
+            store_param(&mut f, value_ptr, 1);
+            f.instruction(&Instruction::I32Const(key_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Const(value_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::Call(host(BaalsHostFn::StorageWrite)?));
+            // Non-zero = refused (read-only call, no permission, out of gas).
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::Unreachable);
+            f.instruction(&Instruction::End);
+        }
+        ("baals", "baals_get_sender") | ("baals", "baals_get_contract_id") => {
+            let host_fn = if name == "baals_get_sender" {
+                BaalsHostFn::GetSender
+            } else {
+                BaalsHostFn::GetContractId
+            };
+            f = Function::new(vec![]);
+            clear_out(&mut f);
+            f.instruction(&Instruction::I32Const(out_ptr));
+            f.instruction(&Instruction::Call(host(host_fn)?));
+            load_out(&mut f, out_ptr);
+        }
+        ("baals", "baals_get_block_timestamp") => {
+            f = Function::new(vec![]);
+            f.instruction(&Instruction::Call(host(BaalsHostFn::GetBlockTimestamp)?));
+        }
+        ("baals", "baals_get_block_height") => {
+            f = Function::new(vec![]);
+            f.instruction(&Instruction::Call(host(BaalsHostFn::GetBlockIndex)?));
+        }
+        ("baals", "baals_emit_event") => {
+            f = Function::new(vec![]);
+            store_param(&mut f, key_ptr, 0);
+            store_param(&mut f, value_ptr, 1);
+            f.instruction(&Instruction::I32Const(key_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Const(value_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::Call(host(BaalsHostFn::EmitEvent)?));
+        }
+        ("baals", "baals_revert") => {
+            f = Function::new(vec![]);
+            store_param(&mut f, key_ptr, 0);
+            f.instruction(&Instruction::I32Const(key_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::Call(host(BaalsHostFn::Revert)?));
+            // BaaLS only flags the revert; stop execution here as well.
+            f.instruction(&Instruction::Unreachable);
+        }
+        ("baals", "baals_hash_sha256") => {
+            f = Function::new(vec![]);
+            store_param(&mut f, key_ptr, 0);
+            clear_out(&mut f);
+            f.instruction(&Instruction::I32Const(key_ptr));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Const(out_ptr));
+            f.instruction(&Instruction::Call(host(BaalsHostFn::HashSha256)?));
+            load_out(&mut f, out_ptr);
+        }
+        _ => {
+            shim_host_fns(module, name)?;
+            return Err(format!("No shim for '{}.{}'", module, name));
+        }
+    }
+    f.instruction(&Instruction::End);
+    Ok(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::wasm::WasmRuntime;
+
+    /// Runs a generated module through the local runtime, which links the same
+    /// `env` host functions as a BaaLS node, and returns `main`'s i64 result.
+    fn run_main(wasm: &[u8]) -> Result<i64, String> {
+        let runtime = WasmRuntime::new(&Config::default()).unwrap();
+        let result = runtime
+            .simulate(wasm, serde_json::json!({}), 1_000_000)
+            .map_err(|e| e.to_string())?;
+        Ok(result.output["result"].as_i64().unwrap())
+    }
+
+    fn call(module: &str, name: &str, args: Vec<ASTNode>) -> ASTNode {
+        ASTNode::Call {
+            import_module: module.to_string(),
+            import_name: name.to_string(),
+            args,
+        }
+    }
 
     fn build_simple_ast() -> AST {
         AST {
@@ -615,16 +900,12 @@ mod tests {
             imports: vec![],
         };
         let result = gen.generate(&ast).unwrap();
-
-        let engine = wasmtime::Engine::default();
-        let module = wasmtime::Module::new(&engine, &result.wasm_bytes).unwrap();
-        let mut store = wasmtime::Store::new(&engine, ());
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
-        let main = instance
-            .get_typed_func::<(), i64>(&mut store, "main")
-            .unwrap();
-        let val = main.call(&mut store, ()).unwrap();
-        assert_eq!(val, 40, "15 + 25 should equal 40");
+        assert!(result.imports.is_empty());
+        assert_eq!(
+            run_main(&result.wasm_bytes).unwrap(),
+            40,
+            "15 + 25 should equal 40"
+        );
     }
 
     #[test]
@@ -658,16 +939,11 @@ mod tests {
             imports: vec![],
         };
         let result = gen.generate(&ast).unwrap();
-
-        let engine = wasmtime::Engine::default();
-        let module = wasmtime::Module::new(&engine, &result.wasm_bytes).unwrap();
-        let mut store = wasmtime::Store::new(&engine, ());
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
-        let main = instance
-            .get_typed_func::<(), i64>(&mut store, "main")
-            .unwrap();
-        let val = main.call(&mut store, ()).unwrap();
-        assert_eq!(val, 60, "(10 + 20) * 2 should equal 60");
+        assert_eq!(
+            run_main(&result.wasm_bytes).unwrap(),
+            60,
+            "(10 + 20) * 2 should equal 60"
+        );
     }
 
     #[test]
@@ -700,12 +976,15 @@ mod tests {
             "WASM validation failed: {:?}",
             validation.err()
         );
-        assert!(result
-            .imports
-            .contains(&"baals.baals_read_storage".to_string()));
-        assert!(result
-            .imports
-            .contains(&"baals.baals_write_storage".to_string()));
+        assert_eq!(
+            result.imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string()
+            ]
+        );
+        // Write 99 under key 7, then read it back through the host.
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 99);
     }
 
     #[test]
@@ -755,261 +1034,181 @@ mod tests {
     #[test]
     fn test_baals_runtime_import_wasm_validates() {
         let gen = WasmGenerator::new();
-        let ast = AST {
-            body: vec![
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_get_sender".to_string(),
-                    args: vec![],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_get_contract_id".to_string(),
-                    args: vec![],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_get_block_timestamp".to_string(),
-                    args: vec![],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_get_block_height".to_string(),
-                    args: vec![],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_emit_event".to_string(),
-                    args: vec![ASTNode::I64Const(1), ASTNode::I64Const(2)],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_hash_sha256".to_string(),
-                    args: vec![ASTNode::I64Const(3)],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_call_contract".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(4),
-                        ASTNode::I64Const(5),
-                        ASTNode::I64Const(6),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_read_call_result".to_string(),
-                    args: vec![ASTNode::I64Const(0), ASTNode::I64Const(7)],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_transfer_value".to_string(),
-                    args: vec![ASTNode::I64Const(8), ASTNode::I64Const(9)],
-                },
-                ASTNode::Call {
-                    import_module: "baals".to_string(),
-                    import_name: "baals_revert".to_string(),
-                    args: vec![ASTNode::I64Const(10)],
-                },
-                ASTNode::Call {
-                    import_module: "crypto".to_string(),
-                    import_name: "crypto_verify_signature".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(11),
-                        ASTNode::I64Const(12),
-                        ASTNode::I64Const(13),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "crypto".to_string(),
-                    import_name: "crypto_decode_proof".to_string(),
-                    args: vec![ASTNode::I64Const(14)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_fetch_block".to_string(),
-                    args: vec![ASTNode::I64Const(15), ASTNode::I64Const(16)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_fetch_checkpoint".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(17),
-                        ASTNode::I64Const(18),
-                        ASTNode::I64Const(19),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_verify_proof".to_string(),
-                    args: vec![ASTNode::I64Const(20), ASTNode::I64Const(21)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_extract_event".to_string(),
-                    args: vec![ASTNode::I64Const(22), ASTNode::I64Const(23)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_extract_tx_by_sender".to_string(),
-                    args: vec![ASTNode::I64Const(24), ASTNode::I64Const(25)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_extract_tx_by_recipient".to_string(),
-                    args: vec![ASTNode::I64Const(26), ASTNode::I64Const(27)],
-                },
-                ASTNode::Call {
-                    import_module: "chrononode".to_string(),
-                    import_name: "chrononode_verify_archive_range".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(28),
-                        ASTNode::I64Const(29),
-                        ASTNode::I64Const(30),
-                        ASTNode::I64Const(31),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_check_token_age".to_string(),
-                    args: vec![ASTNode::I64Const(32), ASTNode::I64Const(33)],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_check_token_activity_window".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(34),
-                        ASTNode::I64Const(35),
-                        ASTNode::I64Const(36),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_check_liquidity_dormancy".to_string(),
-                    args: vec![ASTNode::I64Const(37), ASTNode::I64Const(38)],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_check_governance_dormancy".to_string(),
-                    args: vec![ASTNode::I64Const(39), ASTNode::I64Const(40)],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_calculate_dormancy_score".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(41),
-                        ASTNode::I64Const(42),
-                        ASTNode::I64Const(43),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_normalize_dead_coin_risk".to_string(),
-                    args: vec![ASTNode::I64Const(44)],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_generate_dormancy_proof".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(45),
-                        ASTNode::I64Const(46),
-                        ASTNode::I64Const(47),
-                    ],
-                },
-                ASTNode::Call {
-                    import_module: "resurgence".to_string(),
-                    import_name: "resurgence_emit_dormancy_oracle_result".to_string(),
-                    args: vec![
-                        ASTNode::I64Const(48),
-                        ASTNode::I64Const(49),
-                        ASTNode::I64Const(50),
-                        ASTNode::I64Const(51),
-                    ],
-                },
-            ],
-            imports: vec![
-                ("baals".to_string(), "baals_get_sender".to_string()),
-                ("baals".to_string(), "baals_get_contract_id".to_string()),
-                ("baals".to_string(), "baals_get_block_timestamp".to_string()),
-                ("baals".to_string(), "baals_get_block_height".to_string()),
-                ("baals".to_string(), "baals_emit_event".to_string()),
-                ("baals".to_string(), "baals_hash_sha256".to_string()),
-                ("baals".to_string(), "baals_call_contract".to_string()),
-                ("baals".to_string(), "baals_read_call_result".to_string()),
-                ("baals".to_string(), "baals_transfer_value".to_string()),
-                ("baals".to_string(), "baals_revert".to_string()),
-                ("crypto".to_string(), "crypto_verify_signature".to_string()),
-                ("crypto".to_string(), "crypto_decode_proof".to_string()),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_fetch_block".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_fetch_checkpoint".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_verify_proof".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_extract_event".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_extract_tx_by_sender".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_extract_tx_by_recipient".to_string(),
-                ),
-                (
-                    "chrononode".to_string(),
-                    "chrononode_verify_archive_range".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_check_token_age".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_check_token_activity_window".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_check_liquidity_dormancy".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_check_governance_dormancy".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_calculate_dormancy_score".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_normalize_dead_coin_risk".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_generate_dormancy_proof".to_string(),
-                ),
-                (
-                    "resurgence".to_string(),
-                    "resurgence_emit_dormancy_oracle_result".to_string(),
-                ),
-            ],
-        };
+        let supported = [
+            ("baals_get_sender", 0usize),
+            ("baals_get_contract_id", 0),
+            ("baals_get_block_timestamp", 0),
+            ("baals_get_block_height", 0),
+            ("baals_hash_sha256", 1),
+            ("baals_emit_event", 2),
+        ];
+        let mut body = Vec::new();
+        let mut imports = Vec::new();
+        for (name, arity) in supported {
+            body.push(call(
+                "baals",
+                name,
+                (0..arity)
+                    .map(|i| ASTNode::I64Const(i as i64 + 1))
+                    .collect(),
+            ));
+            imports.push(("baals".to_string(), name.to_string()));
+        }
+        let ast = AST { body, imports };
 
         let result = gen.generate(&ast).unwrap();
         let engine = wasmtime::Engine::default();
-        let validation = wasmtime::Module::validate(&engine, &result.wasm_bytes);
-        assert!(
-            validation.is_ok(),
-            "WASM validation failed: {:?}",
-            validation.err()
+        let module = wasmtime::Module::new(&engine, &result.wasm_bytes).unwrap();
+        for import in module.imports() {
+            assert_eq!(import.module(), "env", "BaaLS only links module env");
+        }
+        run_main(&result.wasm_bytes).unwrap();
+    }
+
+    /// The import names and signatures must match the BaaLS node's host
+    /// functions exactly, or the node refuses to instantiate the contract.
+    #[test]
+    fn test_host_imports_match_baals_node_signatures() {
+        use wasmtime::ValType as V;
+        let expected: &[(&str, &[V], &[V])] = &[
+            (
+                "baals_storage_read",
+                &[V::I32, V::I32, V::I32, V::I32],
+                &[V::I32],
+            ),
+            (
+                "baals_storage_write",
+                &[V::I32, V::I32, V::I32, V::I32],
+                &[V::I32],
+            ),
+            ("baals_get_sender", &[V::I32], &[]),
+            ("baals_get_contract_id", &[V::I32], &[]),
+            ("baals_get_block_timestamp", &[], &[V::I64]),
+            ("baals_get_block_index", &[], &[V::I64]),
+            ("baals_emit_event", &[V::I32, V::I32, V::I32, V::I32], &[]),
+            ("baals_revert", &[V::I32, V::I32], &[]),
+            ("baals_hash_sha256", &[V::I32, V::I32, V::I32], &[]),
+        ];
+        let names = [
+            ("baals_read_storage", 1usize),
+            ("baals_write_storage", 2),
+            ("baals_get_sender", 0),
+            ("baals_get_contract_id", 0),
+            ("baals_get_block_timestamp", 0),
+            ("baals_get_block_height", 0),
+            ("baals_emit_event", 2),
+            ("baals_hash_sha256", 1),
+            ("baals_revert", 1),
+        ];
+        let ast = AST {
+            body: names
+                .iter()
+                .map(|(n, a)| call("baals", n, (0..*a).map(|_| ASTNode::I64Const(1)).collect()))
+                .collect(),
+            imports: names
+                .iter()
+                .map(|(n, _)| ("baals".to_string(), n.to_string()))
+                .collect(),
+        };
+        let result = WasmGenerator::new().generate(&ast).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &result.wasm_bytes).unwrap();
+        let mut seen = 0;
+        for import in module.imports() {
+            let func = import.ty().unwrap_func().clone();
+            let (_, params, results) = expected
+                .iter()
+                .find(|(n, _, _)| *n == import.name())
+                .unwrap_or_else(|| panic!("unexpected import {}", import.name()));
+            let got_params: Vec<_> = func.params().collect();
+            let got_results: Vec<_> = func.results().collect();
+            assert_eq!(got_params.len(), params.len(), "{}", import.name());
+            assert_eq!(got_results.len(), results.len(), "{}", import.name());
+            for (g, e) in got_params.iter().zip(params.iter()) {
+                assert!(V::eq(g, e), "{} param", import.name());
+            }
+            for (g, e) in got_results.iter().zip(results.iter()) {
+                assert!(V::eq(g, e), "{} result", import.name());
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, expected.len());
+
+        // Entry point and memory exports the node looks up.
+        let main = module.get_export("main").unwrap().unwrap_func().clone();
+        assert_eq!(main.params().count(), 2);
+        assert_eq!(main.results().count(), 1);
+        let memory = module.get_export("memory").unwrap().unwrap_memory().clone();
+        assert!(memory.maximum().unwrap() <= 4096);
+    }
+
+    #[test]
+    fn test_missing_storage_key_reads_zero() {
+        let ast = AST {
+            body: vec![call(
+                "baals",
+                "baals_read_storage",
+                vec![ASTNode::I64Const(5)],
+            )],
+            imports: vec![("baals".to_string(), "baals_read_storage".to_string())],
+        };
+        let result = WasmGenerator::new().generate(&ast).unwrap();
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_revert_stops_execution() {
+        let ast = AST {
+            body: vec![call("baals", "baals_revert", vec![ASTNode::I64Const(3)])],
+            imports: vec![("baals".to_string(), "baals_revert".to_string())],
+        };
+        let result = WasmGenerator::new().generate(&ast).unwrap();
+        assert!(run_main(&result.wasm_bytes).is_err());
+    }
+
+    #[test]
+    fn test_hash_import_runs_sha256() {
+        let ast = AST {
+            body: vec![call(
+                "baals",
+                "baals_hash_sha256",
+                vec![ASTNode::I64Const(42)],
+            )],
+            imports: vec![("baals".to_string(), "baals_hash_sha256".to_string())],
+        };
+        let result = WasmGenerator::new().generate(&ast).unwrap();
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(42i64.to_le_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        assert_eq!(
+            run_main(&result.wasm_bytes).unwrap(),
+            i64::from_le_bytes(first)
         );
+    }
+
+    #[test]
+    fn test_imports_without_baals_host_function_are_refused() {
+        for (module, name) in [
+            ("crypto", "crypto_verify_signature"),
+            ("crypto", "crypto_decode_proof"),
+            ("baals", "baals_call_contract"),
+            ("baals", "baals_transfer_value"),
+            ("chrononode", "chrononode_verify_archive_range"),
+            ("resurgence", "resurgence_check_token_age"),
+        ] {
+            let ast = AST {
+                body: vec![],
+                imports: vec![(module.to_string(), name.to_string())],
+            };
+            let err = WasmGenerator::new().generate(&ast).unwrap_err();
+            assert!(
+                err.contains("no BaaLS host function"),
+                "{}.{}: {}",
+                module,
+                name,
+                err
+            );
+        }
     }
 }

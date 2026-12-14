@@ -20,12 +20,233 @@ pub struct SimulationResult {
 
 struct HostState {
     events: Vec<Event>,
+    /// Byte-keyed contract storage used by the BaaLS `env` host functions.
+    env_storage: HashMap<Vec<u8>, Vec<u8>>,
+    /// Set when the contract calls `env.baals_revert`, as the BaaLS node does.
+    reverted: Option<Vec<u8>>,
 }
 
 impl HostState {
     fn new() -> Self {
-        Self { events: Vec::new() }
+        Self {
+            events: Vec::new(),
+            env_storage: HashMap::new(),
+            reverted: None,
+        }
     }
+}
+
+/// Simulated sender / contract id handed to contracts by the `env` host
+/// functions (32 bytes each, as on a BaaLS node).
+const SIM_SENDER: [u8; 32] = [0x11; 32];
+const SIM_CONTRACT_ID: [u8; 32] = [0x22; 32];
+
+fn caller_memory(
+    caller: &mut wasmtime::Caller<'_, HostState>,
+) -> wasmtime::Result<wasmtime::Memory> {
+    caller
+        .get_export("memory")
+        .and_then(|export| export.into_memory())
+        .ok_or_else(|| wasmtime::Error::msg("contract does not export memory"))
+}
+
+fn read_guest_bytes(
+    caller: &mut wasmtime::Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+) -> wasmtime::Result<Vec<u8>> {
+    if ptr < 0 || len < 0 {
+        return Err(wasmtime::Error::msg("negative pointer or length"));
+    }
+    let memory = caller_memory(caller)?;
+    let mut buf = vec![0u8; len as usize];
+    memory
+        .read(&*caller, ptr as usize, &mut buf)
+        .map_err(|e| wasmtime::Error::msg(format!("memory read out of bounds: {}", e)))?;
+    Ok(buf)
+}
+
+fn write_guest_bytes(
+    caller: &mut wasmtime::Caller<'_, HostState>,
+    ptr: i32,
+    data: &[u8],
+) -> wasmtime::Result<()> {
+    if ptr < 0 {
+        return Err(wasmtime::Error::msg("negative pointer"));
+    }
+    let memory = caller_memory(caller)?;
+    memory
+        .write(&mut *caller, ptr as usize, data)
+        .map_err(|e| wasmtime::Error::msg(format!("memory write out of bounds: {}", e)))
+}
+
+/// Links the BaaLS node's `env` host functions with the same names,
+/// signatures and return conventions as the node (`src/contracts.rs`), so
+/// contracts compiled for `baals-wasm-v1` can be simulated locally.
+fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> {
+    let link_err =
+        |e: wasmtime::Error| CanvasError::Wasm(format!("Failed to link host function: {}", e));
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_storage_read",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             key_ptr: i32,
+             key_len: i32,
+             value_ptr: i32,
+             value_cap: i32|
+             -> wasmtime::Result<i32> {
+                let key = read_guest_bytes(&mut caller, key_ptr, key_len)?;
+                let value = match caller.data().env_storage.get(&key) {
+                    Some(value) => value.clone(),
+                    None => return Ok(0),
+                };
+                if value_cap < 0 || value.len() > value_cap as usize {
+                    return Ok(-1);
+                }
+                write_guest_bytes(&mut caller, value_ptr, &value)?;
+                Ok(value.len() as i32)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_storage_write",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             key_ptr: i32,
+             key_len: i32,
+             value_ptr: i32,
+             value_len: i32|
+             -> wasmtime::Result<i32> {
+                let key = read_guest_bytes(&mut caller, key_ptr, key_len)?;
+                let value = read_guest_bytes(&mut caller, value_ptr, value_len)?;
+                caller.data_mut().env_storage.insert(key, value);
+                Ok(0)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_storage_remove",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             key_ptr: i32,
+             key_len: i32|
+             -> wasmtime::Result<i32> {
+                let key = read_guest_bytes(&mut caller, key_ptr, key_len)?;
+                caller.data_mut().env_storage.remove(&key);
+                Ok(0)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_get_sender",
+            |mut caller: wasmtime::Caller<'_, HostState>, ptr: i32| -> wasmtime::Result<()> {
+                write_guest_bytes(&mut caller, ptr, &SIM_SENDER)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_get_contract_id",
+            |mut caller: wasmtime::Caller<'_, HostState>, ptr: i32| -> wasmtime::Result<()> {
+                write_guest_bytes(&mut caller, ptr, &SIM_CONTRACT_ID)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap("env", "baals_get_block_timestamp", || -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        })
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap("env", "baals_get_block_index", || -> i64 { 1 })
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_hash_sha256",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             data_ptr: i32,
+             data_len: i32,
+             out_ptr: i32|
+             -> wasmtime::Result<()> {
+                let data = read_guest_bytes(&mut caller, data_ptr, data_len)?;
+                let digest = Sha256::digest(&data);
+                write_guest_bytes(&mut caller, out_ptr, &digest)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_emit_event",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             topic_ptr: i32,
+             topic_len: i32,
+             data_ptr: i32,
+             data_len: i32|
+             -> wasmtime::Result<()> {
+                let topic = read_guest_bytes(&mut caller, topic_ptr, topic_len)?;
+                let data = read_guest_bytes(&mut caller, data_ptr, data_len)?;
+                let mut fields = HashMap::new();
+                fields.insert(
+                    "data".to_string(),
+                    serde_json::json!(format!("0x{}", hex::encode(&data))),
+                );
+                caller.data_mut().events.push(Event {
+                    name: format!("0x{}", hex::encode(&topic)),
+                    data: fields,
+                    indexed_data: Vec::new(),
+                });
+                Ok(())
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_revert",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             msg_ptr: i32,
+             msg_len: i32|
+             -> wasmtime::Result<()> {
+                let msg = read_guest_bytes(&mut caller, msg_ptr, msg_len)?;
+                caller.data_mut().reverted = Some(msg);
+                Ok(())
+            },
+        )
+        .map_err(link_err)?;
+
+    Ok(())
+}
+
+/// True when `main` uses the BaaLS calling convention
+/// `(args_ptr: i32, args_len: i32) -> result_len: i32`.
+fn is_baals_entry(ty: &wasmtime::FuncType) -> bool {
+    let params: Vec<_> = ty.params().collect();
+    let results: Vec<_> = ty.results().collect();
+    params.len() == 2
+        && params.iter().all(|p| matches!(p, wasmtime::ValType::I32))
+        && results.len() == 1
+        && matches!(results[0], wasmtime::ValType::I32)
 }
 
 fn hash_bytes_to_i64(bytes: &[u8]) -> i64 {
@@ -159,11 +380,51 @@ impl WasmRuntime {
             .map_err(|e| CanvasError::Wasm(format!("Failed to get fuel: {}", e)))?;
 
         let main = instance
-            .get_typed_func::<(), i64>(&mut store, "main")
-            .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
-        let result = main
-            .call(&mut store, ())
-            .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?;
+            .get_func(&mut store, "main")
+            .ok_or_else(|| CanvasError::Wasm("Failed to get main function: not exported".into()))?;
+        let main_ty = main.ty(&store);
+        let result = if is_baals_entry(&main_ty) {
+            // BaaLS convention: bincode-encoded Vec<Vec<u8>> args at offset 0,
+            // result bytes read back from offset 0. No args = u64 length 0.
+            let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
+                CanvasError::Wasm(
+                    "Contract uses the BaaLS entry point but exports no memory".into(),
+                )
+            })?;
+            let args = 0u64.to_le_bytes();
+            memory
+                .write(&mut store, 0, &args)
+                .map_err(|e| CanvasError::Wasm(format!("Failed to write call args: {}", e)))?;
+            let entry = main
+                .typed::<(i32, i32), i32>(&store)
+                .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
+            let result_len = entry
+                .call(&mut store, (0, args.len() as i32))
+                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?;
+            if let Some(reason) = store.data().reverted.clone() {
+                return Err(CanvasError::ExecutionError(format!(
+                    "Execution reverted: 0x{}",
+                    hex::encode(reason)
+                )));
+            }
+            if result_len != 8 {
+                return Err(CanvasError::Wasm(format!(
+                    "Expected an 8-byte i64 result, contract returned {} bytes",
+                    result_len
+                )));
+            }
+            let mut out = [0u8; 8];
+            memory
+                .read(&store, 0, &mut out)
+                .map_err(|e| CanvasError::Wasm(format!("Failed to read result: {}", e)))?;
+            i64::from_le_bytes(out)
+        } else {
+            let main = main
+                .typed::<(), i64>(&store)
+                .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
+            main.call(&mut store, ())
+                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?
+        };
 
         let fuel_after = store.get_fuel().unwrap_or(0);
         let gas_used = fuel_before.saturating_sub(fuel_after);
@@ -288,6 +549,7 @@ impl WasmRuntime {
 
     fn build_default_linker(&self) -> CanvasResult<wasmtime::Linker<HostState>> {
         let mut linker = wasmtime::Linker::new(&self.engine);
+        link_baals_env(&mut linker)?;
 
         let storage = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<i64, i64>::new()));
         let storage_clone = storage.clone();

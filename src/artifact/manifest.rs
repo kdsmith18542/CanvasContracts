@@ -88,11 +88,21 @@ pub struct ArchiveSection {
     pub checkpoint_root: Option<String>,
 }
 
+/// One signature over the manifest.
+///
+/// `algorithm` is `"ed25519+ml-dsa-65"` for a hybrid signature (Ed25519 and
+/// ML-DSA-65 over the same payload, both required to verify) or `"ed25519"`
+/// for a classical-only signature. `public_key` / `signature` hold the Ed25519
+/// half; `pq_public_key` / `pq_signature` hold the ML-DSA-65 half.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignatureEntry {
     pub algorithm: String,
     pub public_key: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 impl ContractManifest {

@@ -1,7 +1,7 @@
 //! Canvas Contracts - Main Application Entry Point
 
 use clap::{Parser, Subcommand};
-use log::{error, info};
+use log::{error, info, warn};
 
 use canvas_contracts::{
     abi::{
@@ -9,11 +9,12 @@ use canvas_contracts::{
         validate_wit_package,
     },
     artifact::{
-        build_artifact_bundle,
+        build_artifact_bundle, generate_signer,
         hash::{canonical_graph_hash, hash_bytes_prefixed, GRAPH_CANONICALIZATION},
         inspect_artifact_manifest,
         manifest::ContractManifest,
-        sign_artifact_manifest, verify_artifact_manifest,
+        sign_artifact_manifest, verify_artifact_manifest_with_trust, SignatureCheck,
+        SignatureStatus, TrustedSigners,
     },
     chrononode::{submit_artifact_bundle, validate_content_hash_format},
     compiler::{Compiler, GraphExecutor},
@@ -99,6 +100,12 @@ enum Commands {
         /// Private key file
         #[arg(short, long)]
         key: String,
+
+        /// Trusted signers file; when given (or CANVAS_TRUSTED_SIGNERS is set),
+        /// the bundle must carry a valid Ed25519 + ML-DSA-65 signature from one
+        /// of them
+        #[arg(long)]
+        trusted_signers: Option<String>,
     },
 
     /// Start the visual editor
@@ -159,23 +166,45 @@ enum ArtifactCommands {
         #[arg(short, long)]
         out: String,
     },
-    /// Verify artifact manifest hashes against local files
+    /// Verify artifact manifest hashes and signatures against local files
     Verify {
         /// Path to canvas.contract.json
         #[arg(short, long)]
         manifest: String,
+        /// Trusted signers file; when given (or CANVAS_TRUSTED_SIGNERS is set),
+        /// a valid Ed25519 + ML-DSA-65 signature from one of them is required
+        #[arg(long)]
+        trusted_signers: Option<String>,
     },
-    /// Sign artifact manifest with an Ed25519 key
+    /// Sign artifact manifest with Ed25519 + ML-DSA-65 (hybrid)
     Sign {
         /// Path to canvas.contract.json
         #[arg(short, long)]
         manifest: String,
-        /// Environment variable name containing a hex signing key
+        /// Environment variable name containing a hex Ed25519 signing key
         #[arg(long)]
         key_env: Option<String>,
-        /// File containing a hex signing key
+        /// File (mode 600) containing a hex Ed25519 signing key
         #[arg(long)]
         key_file: Option<String>,
+        /// Environment variable name containing a hex ML-DSA-65 seed (32 bytes)
+        #[arg(long)]
+        pq_key_env: Option<String>,
+        /// File (mode 600) containing a hex ML-DSA-65 seed (32 bytes)
+        #[arg(long)]
+        pq_key_file: Option<String>,
+        /// Sign with Ed25519 only. Such signatures never satisfy a trust policy.
+        #[arg(long, default_value_t = false)]
+        classical_only: bool,
+    },
+    /// Generate an Ed25519 + ML-DSA-65 signing key pair and its trust entry
+    Keygen {
+        /// Signer name recorded in the trust entry
+        #[arg(long)]
+        name: String,
+        /// Directory for ed25519.key, ml-dsa-65.key (mode 600) and signer.json
+        #[arg(long)]
+        out_dir: String,
     },
     /// Print artifact manifest details
     Inspect {
@@ -302,11 +331,13 @@ fn main() -> CanvasResult<()> {
             manifest,
             args,
             key,
+            trusted_signers,
         }) => deploy_contract(
             contract.as_deref(),
             manifest.as_deref(),
             args.as_deref(),
             key,
+            trusted_signers.as_deref(),
             &config_manager,
         )?,
 
@@ -320,15 +351,35 @@ fn main() -> CanvasResult<()> {
             ArtifactCommands::Build { input, out } => {
                 build_artifact(input, out, &config_manager)?;
             }
-            ArtifactCommands::Verify { manifest } => {
-                verify_artifact(manifest, &config_manager)?;
+            ArtifactCommands::Verify {
+                manifest,
+                trusted_signers,
+            } => {
+                verify_artifact(manifest, trusted_signers.as_deref())?;
             }
             ArtifactCommands::Sign {
                 manifest,
                 key_env,
                 key_file,
+                pq_key_env,
+                pq_key_file,
+                classical_only,
             } => {
-                sign_artifact(manifest, key_env.as_deref(), key_file.as_deref())?;
+                sign_artifact(
+                    manifest,
+                    SigningKeySource {
+                        env: key_env.as_deref(),
+                        file: key_file.as_deref(),
+                    },
+                    SigningKeySource {
+                        env: pq_key_env.as_deref(),
+                        file: pq_key_file.as_deref(),
+                    },
+                    *classical_only,
+                )?;
+            }
+            ArtifactCommands::Keygen { name, out_dir } => {
+                keygen_artifact(name, out_dir)?;
             }
             ArtifactCommands::Inspect { manifest, json } => {
                 inspect_artifact(manifest, *json)?;
@@ -409,9 +460,39 @@ fn build_artifact(input: &str, out: &str, config_manager: &ConfigManager) -> Can
     Ok(())
 }
 
-fn verify_artifact(manifest: &str, _config_manager: &ConfigManager) -> CanvasResult<()> {
+/// Loads the trust policy from `--trusted-signers`, or from the file named by
+/// `CANVAS_TRUSTED_SIGNERS` when the flag is absent.
+fn load_trusted_signers(path: Option<&str>) -> CanvasResult<Option<TrustedSigners>> {
+    let path = match path {
+        Some(path) => Some(path.to_string()),
+        None => std::env::var("CANVAS_TRUSTED_SIGNERS")
+            .ok()
+            .filter(|p| !p.trim().is_empty()),
+    };
+    path.map(|p| TrustedSigners::load(std::path::Path::new(&p)))
+        .transpose()
+}
+
+fn report_signature_check(check: &SignatureCheck) {
+    match check.status {
+        SignatureStatus::Trusted => info!(
+            "Signatures: trusted (Ed25519 + ML-DSA-65) from {}",
+            check.trusted_signers.join(", ")
+        ),
+        SignatureStatus::ValidUntrusted => warn!(
+            "Signatures: {} valid ({} hybrid), but no --trusted-signers policy was given, \
+             so nothing confirms who signed this bundle",
+            check.signature_count, check.hybrid_count
+        ),
+        SignatureStatus::Unsigned => warn!("Signatures: none. This bundle is unsigned."),
+    }
+}
+
+fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResult<()> {
     info!("Verifying artifact manifest {}", manifest);
-    let result = verify_artifact_manifest(std::path::Path::new(manifest))?;
+    let trust = load_trusted_signers(trusted_signers)?;
+    let result =
+        verify_artifact_manifest_with_trust(std::path::Path::new(manifest), trust.as_ref())?;
     info!("Artifact verification status: {}", result.status);
     info!("Graph hash: {}", result.graph_hash);
     info!("Node-pack lock hash: {}", result.node_pack_lock_hash);
@@ -419,19 +500,110 @@ fn verify_artifact(manifest: &str, _config_manager: &ConfigManager) -> CanvasRes
     info!("WIT hash: {}", result.wit_hash);
     info!("ABI hash: {}", result.json_abi_hash);
     info!("Safety report hash: {}", result.safety_report_hash);
+    report_signature_check(&result.signatures);
     Ok(())
+}
+
+struct SigningKeySource<'a> {
+    env: Option<&'a str>,
+    file: Option<&'a str>,
 }
 
 fn sign_artifact(
     manifest: &str,
-    key_env: Option<&str>,
-    key_file: Option<&str>,
+    ed25519: SigningKeySource<'_>,
+    ml_dsa_65: SigningKeySource<'_>,
+    classical_only: bool,
 ) -> CanvasResult<()> {
-    let key_hex = resolve_signing_key_hex(key_env, key_file)?;
-    let sig = sign_artifact_manifest(std::path::Path::new(manifest), &key_hex)?;
+    let ed25519_hex =
+        resolve_signing_key_hex(&ed25519, "--key-env or --key-file")?.ok_or_else(|| {
+            CanvasError::Config("Provide --key-env or --key-file to sign manifest".to_string())
+        })?;
+    let pq_hex = resolve_signing_key_hex(&ml_dsa_65, "--pq-key-env or --pq-key-file")?;
+    let pq_hex =
+        match (pq_hex, classical_only) {
+            (Some(_), true) => {
+                return Err(CanvasError::Config(
+                    "--classical-only cannot be combined with an ML-DSA-65 key".to_string(),
+                ))
+            }
+            (Some(pq_hex), false) => Some(pq_hex),
+            (None, true) => {
+                warn!("Signing with Ed25519 only; this signature will not satisfy a trust policy");
+                None
+            }
+            (None, false) => return Err(CanvasError::Config(
+                "Provide --pq-key-env or --pq-key-file for the ML-DSA-65 half of the signature \
+                 (or --classical-only to sign with Ed25519 alone). \
+                 `artifact keygen` creates both keys."
+                    .to_string(),
+            )),
+        };
+    let sig = sign_artifact_manifest(
+        std::path::Path::new(manifest),
+        &ed25519_hex,
+        pq_hex.as_deref(),
+    )?;
     info!("Artifact manifest signed successfully");
     info!("Algorithm: {}", sig.algorithm);
-    info!("Public key: {}", sig.public_key);
+    info!("Ed25519 public key: {}", sig.public_key);
+    if let Some(pq_public_key) = &sig.pq_public_key {
+        info!(
+            "ML-DSA-65 public key: {}...",
+            &pq_public_key[..32.min(pq_public_key.len())]
+        );
+    }
+    Ok(())
+}
+
+fn keygen_artifact(name: &str, out_dir: &str) -> CanvasResult<()> {
+    let dir = std::path::Path::new(out_dir);
+    std::fs::create_dir_all(dir).map_err(CanvasError::Io)?;
+    let ed_path = dir.join("ed25519.key");
+    let pq_path = dir.join("ml-dsa-65.key");
+    let signer_path = dir.join("signer.json");
+    for path in [&ed_path, &pq_path, &signer_path] {
+        if path.exists() {
+            return Err(CanvasError::Config(format!(
+                "{} already exists; refusing to overwrite a key",
+                path.display()
+            )));
+        }
+    }
+
+    let signer = generate_signer(name);
+    write_secret_file(&ed_path, &signer.ed25519_seed_hex)?;
+    write_secret_file(&pq_path, &signer.ml_dsa_65_seed_hex)?;
+    let trust = TrustedSigners {
+        signers: vec![signer.trusted.clone()],
+    };
+    let mut json = serde_json::to_string_pretty(&trust)?;
+    json.push('\n');
+    std::fs::write(&signer_path, json).map_err(CanvasError::Io)?;
+
+    info!("Wrote Ed25519 key to {}", ed_path.display());
+    info!("Wrote ML-DSA-65 seed to {}", pq_path.display());
+    info!(
+        "Wrote trust entry to {} (public keys only; share it with verifiers)",
+        signer_path.display()
+    );
+    Ok(())
+}
+
+/// Creates a new file readable only by its owner and writes `contents`.
+fn write_secret_file(path: &std::path::Path, contents: &str) -> CanvasResult<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(CanvasError::Io)?;
+    file.write_all(contents.as_bytes())
+        .map_err(CanvasError::Io)?;
+    file.write_all(b"\n").map_err(CanvasError::Io)?;
     Ok(())
 }
 
@@ -455,22 +627,23 @@ fn inspect_artifact(manifest: &str, as_json: bool) -> CanvasResult<()> {
     Ok(())
 }
 
-fn resolve_signing_key_hex(key_env: Option<&str>, key_file: Option<&str>) -> CanvasResult<String> {
-    if let Some(env_name) = key_env {
-        let value = std::env::var(env_name).map_err(|_| {
-            CanvasError::Config(format!("Signing key env var '{}' is not set", env_name))
-        })?;
-        return Ok(value.trim().to_string());
+fn resolve_signing_key_hex(
+    source: &SigningKeySource<'_>,
+    flags: &str,
+) -> CanvasResult<Option<String>> {
+    match (source.env, source.file) {
+        (Some(_), Some(_)) => Err(CanvasError::Config(format!("Use only one of {}", flags))),
+        (Some(env_name), None) => {
+            let value = std::env::var(env_name).map_err(|_| {
+                CanvasError::Config(format!("Signing key env var '{}' is not set", env_name))
+            })?;
+            Ok(Some(value.trim().to_string()))
+        }
+        // Same permission check as deploy keys: the file must not be group-
+        // or world-readable.
+        (None, Some(path)) => read_private_key_file(path).map(Some),
+        (None, None) => Ok(None),
     }
-
-    if let Some(path) = key_file {
-        let value = std::fs::read_to_string(path).map_err(CanvasError::Io)?;
-        return Ok(value.trim().to_string());
-    }
-
-    Err(CanvasError::Config(
-        "Provide --key-env or --key-file to sign manifest".to_string(),
-    ))
 }
 
 fn wasm_validate(wasm: &str, profile: &str, out: Option<&str>) -> CanvasResult<()> {
@@ -841,9 +1014,11 @@ fn deploy_contract(
     manifest: Option<&str>,
     args: Option<&str>,
     key: &str,
+    trusted_signers: Option<&str>,
     config_manager: &ConfigManager,
 ) -> CanvasResult<()> {
-    let (wasm_bytes, manifest_path) = resolve_deploy_wasm(contract, manifest)?;
+    let trust = load_trusted_signers(trusted_signers)?;
+    let (wasm_bytes, manifest_path) = resolve_deploy_wasm(contract, manifest, trust.as_ref())?;
     info!("Deploying contract artifact ({} bytes)", wasm_bytes.len());
 
     // Load private key with basic filesystem permission hardening.
@@ -863,17 +1038,28 @@ fn deploy_contract(
     let deployment_result =
         baals_client.deploy_contract(&wasm_bytes, constructor_args, &private_key)?;
 
+    if baals_client.is_mock() {
+        warn!("MOCK deployment: nothing was sent to a BaaLS node.");
+        warn!("Mock contract id: {}", deployment_result.contract_address);
+        if manifest_path.is_some() {
+            warn!("The manifest was left unchanged; mock results are never recorded as receipts.");
+        }
+        return Ok(());
+    }
+
     info!("Deployment successful!");
-    info!("Contract address: {}", deployment_result.contract_address);
-    info!("Transaction hash: {}", deployment_result.transaction_hash);
-    info!("Gas used: {}", deployment_result.gas_used);
+    info!("Contract id: {}", deployment_result.contract_address);
+    if !deployment_result.transaction_hash.is_empty() {
+        info!("Transaction hash: {}", deployment_result.transaction_hash);
+    }
 
     if let Some(manifest_path) = manifest_path {
         let mut contract_manifest = ContractManifest::read_from_path(&manifest_path)?;
         contract_manifest.deployment.contract_id = Some(deployment_result.contract_address.clone());
         contract_manifest.deployment.transaction_hash =
-            Some(deployment_result.transaction_hash.clone());
-        contract_manifest.deployment.block_height = Some(deployment_result.block_number);
+            Some(deployment_result.transaction_hash.clone()).filter(|h| !h.is_empty());
+        contract_manifest.deployment.block_height =
+            Some(deployment_result.block_number).filter(|h| *h > 0);
         contract_manifest.write_to_path(&manifest_path)?;
         info!("Updated deployment receipt in {}", manifest_path.display());
     }
@@ -884,6 +1070,7 @@ fn deploy_contract(
 fn resolve_deploy_wasm(
     contract: Option<&str>,
     manifest: Option<&str>,
+    trust: Option<&TrustedSigners>,
 ) -> CanvasResult<(Vec<u8>, Option<std::path::PathBuf>)> {
     match (contract, manifest) {
         (Some(_), Some(_)) => Err(CanvasError::Config(
@@ -894,12 +1081,20 @@ fn resolve_deploy_wasm(
                 .to_string(),
         )),
         (Some(contract_path), None) => {
+            if trust.is_some() {
+                return Err(CanvasError::Config(
+                    "A trusted signers policy needs a signed bundle: use --manifest, not --contract"
+                        .to_string(),
+                ));
+            }
+            warn!("Deploying a bare WASM file: no hashes or signatures are checked");
             let wasm_bytes = std::fs::read(contract_path).map_err(CanvasError::Io)?;
             Ok((wasm_bytes, None))
         }
         (None, Some(manifest_path)) => {
             let manifest_path = std::path::PathBuf::from(manifest_path);
-            verify_artifact_manifest(&manifest_path)?;
+            let verified = verify_artifact_manifest_with_trust(&manifest_path, trust)?;
+            report_signature_check(&verified.signatures);
             let bundle_dir = manifest_path.parent().ok_or_else(|| {
                 CanvasError::Validation("Manifest path must have a parent directory".to_string())
             })?;

@@ -40,38 +40,133 @@ pub struct WasmValidationReport {
     pub errors: Vec<String>,
 }
 
-const BAALS_ALLOWED_IMPORTS: &[&str] = &[
-    "baals.baals_read_storage",
-    "baals.baals_write_storage",
-    "baals.baals_get_sender",
-    "baals.baals_get_contract_id",
-    "baals.baals_get_block_timestamp",
-    "baals.baals_get_block_height",
-    "baals.baals_emit_event",
-    "baals.baals_revert",
-    "baals.baals_revert_with_reason",
-    "baals.baals_hash_sha256",
-    "baals.baals_call_contract",
-    "baals.baals_read_call_result",
-    "baals.baals_transfer_value",
-    "crypto.crypto_verify_signature",
-    "crypto.crypto_decode_proof",
-    "chrononode.chrononode_fetch_block",
-    "chrononode.chrononode_fetch_checkpoint",
-    "chrononode.chrononode_verify_proof",
-    "chrononode.chrononode_extract_event",
-    "chrononode.chrononode_extract_tx_by_sender",
-    "chrononode.chrononode_extract_tx_by_recipient",
-    "chrononode.chrononode_verify_archive_range",
-    "resurgence.resurgence_check_token_age",
-    "resurgence.resurgence_check_token_activity_window",
-    "resurgence.resurgence_check_liquidity_dormancy",
-    "resurgence.resurgence_check_governance_dormancy",
-    "resurgence.resurgence_calculate_dormancy_score",
-    "resurgence.resurgence_normalize_dead_coin_risk",
-    "resurgence.resurgence_generate_dormancy_proof",
-    "resurgence.resurgence_emit_dormancy_oracle_result",
-];
+/// Host functions a BaaLS node links into every contract, all in module
+/// `env`, with their exact signatures (see `add_host_functions` in the BaaLS
+/// node's `src/contracts.rs`). A contract importing anything else, or the
+/// right name with the wrong signature, fails to instantiate on the node.
+const BAALS_HOST_FUNCTIONS: &[(&str, &[HostVal], &[HostVal])] = {
+    use HostVal::{I32, I64};
+    &[
+        ("baals_storage_read", &[I32, I32, I32, I32], &[I32]),
+        ("baals_storage_write", &[I32, I32, I32, I32], &[I32]),
+        ("baals_storage_remove", &[I32, I32], &[I32]),
+        ("baals_get_sender", &[I32], &[]),
+        ("baals_get_contract_id", &[I32], &[]),
+        ("baals_get_block_timestamp", &[], &[I64]),
+        ("baals_get_block_index", &[], &[I64]),
+        ("baals_get_input_data", &[I32, I32], &[I32]),
+        ("baals_hash_sha256", &[I32, I32, I32], &[]),
+        (
+            "baals_verify_signature",
+            &[I32, I32, I32, I32, I32, I32],
+            &[I32],
+        ),
+        ("baals_emit_event", &[I32, I32, I32, I32], &[]),
+        ("baals_revert", &[I32, I32], &[]),
+        ("baals_memory_grow", &[], &[I32]),
+        (
+            "baals_call_contract",
+            &[I32, I32, I32, I32, I32, I32, I64],
+            &[I32],
+        ),
+        ("baals_read_call_result", &[I32, I32, I32], &[I32]),
+    ]
+};
+
+/// Largest memory maximum (in 64 KiB pages) a BaaLS node accepts.
+const BAALS_NODE_MAX_MEMORY_PAGES: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostVal {
+    I32,
+    I64,
+}
+
+impl HostVal {
+    fn matches(self, ty: &wasmtime::ValType) -> bool {
+        matches!(
+            (self, ty),
+            (HostVal::I32, wasmtime::ValType::I32) | (HostVal::I64, wasmtime::ValType::I64)
+        )
+    }
+}
+
+fn signature_matches(ty: &wasmtime::FuncType, params: &[HostVal], results: &[HostVal]) -> bool {
+    let got_params: Vec<_> = ty.params().collect();
+    let got_results: Vec<_> = ty.results().collect();
+    got_params.len() == params.len()
+        && got_results.len() == results.len()
+        && params.iter().zip(&got_params).all(|(e, g)| e.matches(g))
+        && results.iter().zip(&got_results).all(|(e, g)| e.matches(g))
+}
+
+/// Checks the module's imports, entry point and memory against what a BaaLS
+/// node actually links and calls. Returns human-readable errors.
+fn check_baals_abi(wasm_bytes: &[u8]) -> CanvasResult<Vec<String>> {
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, wasm_bytes)
+        .map_err(|e| CanvasError::Wasm(format!("Failed to parse WASM module: {}", e)))?;
+    let mut errors = Vec::new();
+
+    for import in module.imports() {
+        let label = format!("{}.{}", import.module(), import.name());
+        let func = match import.ty() {
+            wasmtime::ExternType::Func(func) => func,
+            _ => {
+                errors.push(format!(
+                    "Import {} is not a function; BaaLS only links host functions",
+                    label
+                ));
+                continue;
+            }
+        };
+        match BAALS_HOST_FUNCTIONS
+            .iter()
+            .find(|(name, _, _)| import.module() == "env" && *name == import.name())
+        {
+            Some((_, params, results)) => {
+                if !signature_matches(&func, params, results) {
+                    errors.push(format!(
+                        "Import {} has a signature the BaaLS node does not provide",
+                        label
+                    ));
+                }
+            }
+            None => errors.push(format!("Non-whitelisted import detected: {}", label)),
+        }
+    }
+
+    match module.get_export("main") {
+        Some(wasmtime::ExternType::Func(func)) => {
+            use HostVal::I32;
+            if !signature_matches(&func, &[I32, I32], &[I32]) {
+                errors.push(
+                    "Export 'main' must be (args_ptr: i32, args_len: i32) -> result_len: i32 \
+                     to be callable by the BaaLS node"
+                        .to_string(),
+                );
+            }
+        }
+        Some(_) => errors.push("Export 'main' is not a function".to_string()),
+        None => {}
+    }
+
+    match module.get_export("memory") {
+        Some(wasmtime::ExternType::Memory(memory)) => match memory.maximum() {
+            None => errors
+                .push("Exported memory has no maximum; the BaaLS node requires one".to_string()),
+            Some(max) if max > BAALS_NODE_MAX_MEMORY_PAGES => errors.push(format!(
+                "Exported memory maximum {} pages exceeds the BaaLS node limit of {}",
+                max, BAALS_NODE_MAX_MEMORY_PAGES
+            )),
+            Some(_) => {}
+        },
+        Some(_) => errors.push("Export 'memory' is not a memory".to_string()),
+        None => {}
+    }
+
+    Ok(errors)
+}
 
 pub fn baals_wasm_v1_profile() -> RuntimeProfile {
     RuntimeProfile {
@@ -82,10 +177,10 @@ pub fn baals_wasm_v1_profile() -> RuntimeProfile {
         allow_wasi: false,
         allow_threads: false,
         allow_multi_memory: false,
-        required_exports: vec!["main".to_string()],
-        allowed_imports: BAALS_ALLOWED_IMPORTS
+        required_exports: vec!["main".to_string(), "memory".to_string()],
+        allowed_imports: BAALS_HOST_FUNCTIONS
             .iter()
-            .map(|s| s.to_string())
+            .map(|(name, _, _)| format!("env.{}", name))
             .collect(),
     }
 }
@@ -152,11 +247,16 @@ pub fn validate_wasm_against_profile(
         }
     }
 
-    if !inspect.exports.iter().any(|e| e == "call") {
-        warnings.push("Export 'call' not found; ABI remains legacy-main oriented".to_string());
+    if profile.name == "baals-wasm-v1" {
+        for error in check_baals_abi(wasm_bytes)? {
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
     }
-    if !inspect.exports.iter().any(|e| e == "query") {
-        warnings.push("Export 'query' not found; read-only ABI route unavailable".to_string());
+
+    if inspect.has_start {
+        warnings.push("Module has a start function; it runs on every instantiation".to_string());
     }
 
     Ok(WasmValidationReport {
@@ -261,33 +361,140 @@ pub fn print_wat(wasm_bytes: &[u8]) -> CanvasResult<String> {
 mod tests {
     use super::*;
 
+    /// Smallest module in the shape a BaaLS node calls: exported memory with
+    /// a maximum, and `main(args_ptr, args_len) -> result_len`.
     fn minimal_wasm() -> Vec<u8> {
         use wasm_encoder::{
-            CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, Module,
-            TypeSection, ValType,
+            CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction,
+            MemorySection, MemoryType, Module, TypeSection, ValType,
         };
 
         let mut module = Module::new();
         let mut types = TypeSection::new();
-        types.function([], [ValType::I64]);
+        types.function([ValType::I32, ValType::I32], [ValType::I32]);
         module.section(&types);
 
         let mut funcs = FunctionSection::new();
         funcs.function(0);
         module.section(&funcs);
 
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(16),
+            memory64: false,
+            shared: false,
+        });
+        module.section(&memories);
+
         let mut exports = ExportSection::new();
         exports.export("main", ExportKind::Func, 0);
+        exports.export("memory", ExportKind::Memory, 0);
         module.section(&exports);
 
         let mut codes = CodeSection::new();
         let mut func = Function::new(vec![]);
-        func.instruction(&Instruction::I64Const(1));
+        func.instruction(&Instruction::I32Const(0));
         func.instruction(&Instruction::End);
         codes.function(&func);
         module.section(&codes);
 
         module.finish()
+    }
+
+    /// The old CanvasContracts module shape: `main: () -> i64`, no memory,
+    /// imports from module `baals` with i64 arguments.
+    fn legacy_wasm() -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+            ImportSection, Instruction, Module, TypeSection, ValType,
+        };
+
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.function([], [ValType::I64]);
+        types.function([ValType::I64], [ValType::I64]);
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("baals", "baals_read_storage", EntityType::Function(1));
+        module.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+
+        let mut exports = ExportSection::new();
+        exports.export("main", ExportKind::Func, 1);
+        module.section(&exports);
+
+        let mut codes = CodeSection::new();
+        let mut func = Function::new(vec![]);
+        func.instruction(&Instruction::I64Const(1));
+        func.instruction(&Instruction::Call(0));
+        func.instruction(&Instruction::End);
+        codes.function(&func);
+        module.section(&codes);
+
+        module.finish()
+    }
+
+    #[test]
+    fn legacy_module_shape_is_rejected() {
+        let report =
+            validate_wasm_against_profile(&legacy_wasm(), &baals_wasm_v1_profile()).unwrap();
+        assert_eq!(report.status, "fail");
+        let joined = report.errors.join("\n");
+        assert!(
+            joined.contains("Missing required export 'memory'"),
+            "{}",
+            joined
+        );
+        assert!(joined.contains("baals.baals_read_storage"), "{}", joined);
+        assert!(joined.contains("Export 'main' must be"), "{}", joined);
+    }
+
+    #[test]
+    fn wrong_host_signature_is_rejected() {
+        use wasm_encoder::{
+            CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+            ImportSection, Instruction, MemorySection, MemoryType, Module, TypeSection, ValType,
+        };
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.function([ValType::I32, ValType::I32], [ValType::I32]);
+        types.function([ValType::I64], [ValType::I64]);
+        module.section(&types);
+        let mut imports = ImportSection::new();
+        // Right name, wrong (legacy i64) signature.
+        imports.import("env", "baals_storage_read", EntityType::Function(1));
+        module.section(&imports);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(16),
+            memory64: false,
+            shared: false,
+        });
+        module.section(&memories);
+        let mut exports = ExportSection::new();
+        exports.export("main", ExportKind::Func, 1);
+        exports.export("memory", ExportKind::Memory, 0);
+        module.section(&exports);
+        let mut codes = CodeSection::new();
+        let mut func = Function::new(vec![]);
+        func.instruction(&Instruction::I32Const(0));
+        func.instruction(&Instruction::End);
+        codes.function(&func);
+        module.section(&codes);
+
+        let report =
+            validate_wasm_against_profile(&module.finish(), &baals_wasm_v1_profile()).unwrap();
+        assert_eq!(report.status, "fail");
+        assert!(report.errors.iter().any(|e| e.contains("signature")));
     }
 
     #[test]

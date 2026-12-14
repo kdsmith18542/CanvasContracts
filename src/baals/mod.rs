@@ -69,17 +69,65 @@ pub trait BaalsClient: Send + Sync {
     fn read_storage(&self, contract_address: &str, key: &str) -> CanvasResult<serde_json::Value>;
     fn get_transaction_status(&self, transaction_hash: &str) -> CanvasResult<TransactionStatus>;
     fn get_block_info(&self, block_number: u64) -> CanvasResult<BlockInfo>;
+    /// True for the in-memory mock, which talks to no node. Callers must not
+    /// treat its results as real deployments.
+    fn is_mock(&self) -> bool {
+        false
+    }
 }
 
+/// Returns the client for the configured BaaLS node.
+///
+/// The in-memory mock is used only when asked for explicitly, with
+/// `baals.node_url = "mock"` or `development.mock_baals = true`. Running a
+/// local node (`enable_local_node`) still talks to that node over HTTP, and an
+/// empty node URL is a configuration error rather than a silent mock.
 pub fn create_client(config: &Config) -> CanvasResult<Box<dyn BaalsClient>> {
-    if config.baals.enable_local_node
-        || config.baals.node_url.is_empty()
-        || config.baals.node_url == "mock"
-    {
-        Ok(Box::new(MockBaalsClient::new(config)?))
-    } else {
-        Ok(Box::new(HttpBaalsClient::new(config)?))
+    if config.baals.node_url == "mock" || config.development.mock_baals {
+        log::warn!("Using the in-memory mock BaaLS client; nothing is sent to a node");
+        return Ok(Box::new(MockBaalsClient::new(config)?));
     }
+    if config.baals.node_url.trim().is_empty() {
+        return Err(CanvasError::Config(
+            "baals.node_url is empty; set it to your BaaLS node, or to \"mock\" for the \
+             in-memory mock"
+                .to_string(),
+        ));
+    }
+    Ok(Box::new(HttpBaalsClient::new(config)?))
+}
+
+/// Reads a BaaLS HTTP response, turning non-2xx statuses (the node answers
+/// errors with 400 and `{"error": ...}`) into errors.
+fn read_json_response(
+    resp: reqwest::blocking::Response,
+    what: &str,
+) -> CanvasResult<serde_json::Value> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .map_err(|e| CanvasError::Baals(format!("{} response read failed: {}", what, e)))?;
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        let reason = body
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| text.chars().take(200).collect());
+        return Err(CanvasError::Baals(format!(
+            "{} failed with HTTP {}: {}",
+            what,
+            status.as_u16(),
+            reason
+        )));
+    }
+    if body.is_null() {
+        return Err(CanvasError::Baals(format!(
+            "{} response was not JSON",
+            what
+        )));
+    }
+    Ok(body)
 }
 
 #[derive(Debug, Clone)]
@@ -156,27 +204,22 @@ impl MockBaalsClient {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(wasm))
     }
-
-    fn sign_tx(&self, _payload: &[u8], private_key: &str) -> Vec<u8> {
-        let sig: Vec<u8> = private_key.bytes().chain(std::iter::once(0xFA)).collect();
-        if sig.is_empty() {
-            vec![0xFA; 64]
-        } else {
-            sig
-        }
-    }
 }
 
 impl BaalsClient for MockBaalsClient {
+    fn is_mock(&self) -> bool {
+        true
+    }
+
     fn deploy_contract(
         &self,
         wasm_bytes: &[u8],
         _constructor_args: serde_json::Value,
-        private_key: &str,
+        _private_key: &str,
     ) -> CanvasResult<DeploymentResult> {
-        self.sign_tx(wasm_bytes, private_key);
         let contract_id = Self::contract_id(wasm_bytes);
-        let tx_hash = format!("0x{:064x}", rand::random::<u128>());
+        // Clearly labelled so it can't be mistaken for a real transaction.
+        let tx_hash = format!("mock-{:032x}", rand::random::<u128>());
 
         log::info!(
             "[MockBaaLS] Deploy contract {} ({} bytes)",
@@ -197,10 +240,9 @@ impl BaalsClient for MockBaalsClient {
         contract_address: &str,
         function_name: &str,
         arguments: Vec<serde_json::Value>,
-        private_key: &str,
+        _private_key: &str,
     ) -> CanvasResult<TransactionResult> {
-        self.sign_tx(function_name.as_bytes(), private_key);
-        let tx_hash = format!("0x{:064x}", rand::random::<u128>());
+        let tx_hash = format!("mock-{:032x}", rand::random::<u128>());
 
         log::info!(
             "[MockBaaLS] Call {} on {} ({} args)",
@@ -343,21 +385,21 @@ impl HttpBaalsClient {
         let challenge = format!("baals-auth-token:{}:{}", timestamp, nonce);
         let signature = signing_key.sign(challenge.as_bytes());
 
+        // The node's AuthTokenRequest takes the nonce as a string.
         let body = serde_json::json!({
             "timestamp": timestamp,
-            "nonce": nonce,
+            "nonce": nonce.to_string(),
             "public_key": hex::encode(verifying_key.to_bytes()),
             "signature": hex::encode(signature.to_bytes()),
         });
 
-        let resp: serde_json::Value = self
+        let resp = self
             .client
             .post(self.url("/api/v1/auth/token"))
             .json(&body)
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Auth request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Auth response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Auth request failed: {}", e)))?;
+        let resp = read_json_response(resp, "Auth")?;
 
         resp.get("token")
             .and_then(|t| t.as_str())
@@ -386,31 +428,31 @@ impl BaalsClient for HttpBaalsClient {
     ) -> CanvasResult<DeploymentResult> {
         let headers = self.headers_with_auth(private_key)?;
         let deployer_pub = public_key_hex(private_key)?;
-        let init_payload = serde_json::to_vec(&constructor_args).map_err(|e| {
-            CanvasError::Baals(format!("Failed to serialize constructor args: {}", e))
-        })?;
-
         let body = serde_json::json!({
             "deployer_hex": deployer_pub,
             "wasm_hex": hex::encode(wasm_bytes),
-            "init_hex": hex::encode(init_payload),
+            "init_hex": encode_init_payload(&constructor_args)?,
             "gas_limit": 1_000_000,
         });
 
-        let resp: serde_json::Value = self
+        let resp = self
             .client
             .post(self.url("/api/v1/contracts/deploy"))
             .headers(headers)
             .json(&body)
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Deploy request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Deploy response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Deploy request failed: {}", e)))?;
+        let resp = read_json_response(resp, "Deploy")?;
 
         let contract_id = resp
             .get("contract_id")
             .and_then(|c| c.as_str())
-            .unwrap_or("");
+            .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                CanvasError::Baals(
+                    "Deploy response did not include a valid contract_id".to_string(),
+                )
+            })?;
 
         log::info!(
             "[BaaLS] Deployed contract {} ({} bytes)",
@@ -418,9 +460,11 @@ impl BaalsClient for HttpBaalsClient {
             wasm_bytes.len()
         );
 
+        // The node's deploy endpoint returns only the contract id; there is no
+        // transaction hash or block height to report.
         Ok(DeploymentResult {
             contract_address: contract_id.to_string(),
-            transaction_hash: format!("deploy-{}", contract_id),
+            transaction_hash: String::new(),
             gas_used: (wasm_bytes.len() as u64 * 100).max(1000),
             block_number: 0,
         })
@@ -455,21 +499,21 @@ impl BaalsClient for HttpBaalsClient {
             "gas_limit": 1_000_000,
         });
 
-        let resp: serde_json::Value = self
+        let resp = self
             .client
             .post(self.url("/api/v1/contracts/invoke"))
             .headers(headers)
             .json(&body)
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Call request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Call response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Call request failed: {}", e)))?;
+        let resp = read_json_response(resp, "Call")?;
 
         let result_hex = resp
             .get("result_hex")
             .and_then(|r| r.as_str())
-            .unwrap_or("");
-        let result_bytes = hex::decode(result_hex).unwrap_or_default();
+            .ok_or_else(|| CanvasError::Baals("Call response had no result_hex".to_string()))?;
+        let result_bytes = hex::decode(result_hex)
+            .map_err(|_| CanvasError::Baals("Call response result_hex is not hex".to_string()))?;
         let result_str = String::from_utf8(result_bytes).unwrap_or_default();
 
         log::info!(
@@ -728,6 +772,17 @@ impl BaalsNodeManager {
     }
 }
 
+/// Init payload for deploy. No constructor arguments means no init call: the
+/// node only runs `init` when the payload is non-empty.
+fn encode_init_payload(constructor_args: &serde_json::Value) -> CanvasResult<String> {
+    if constructor_args.is_null() {
+        return Ok(String::new());
+    }
+    let payload = serde_json::to_vec(constructor_args)
+        .map_err(|e| CanvasError::Baals(format!("Failed to serialize constructor args: {}", e)))?;
+    Ok(hex::encode(payload))
+}
+
 pub fn sign_payload(payload: &[u8], private_key_hex: &str) -> CanvasResult<Vec<u8>> {
     let key = decode_signing_key(private_key_hex)?;
     Ok(key.sign(payload).to_bytes().to_vec())
@@ -761,12 +816,89 @@ mod tests {
     }
 
     #[test]
-    fn test_factory_creates_mock() {
+    fn test_factory_uses_mock_only_when_asked() {
+        // Defaults point at a node, even with enable_local_node on.
         let config = Config::default();
+        assert!(config.baals.enable_local_node);
+        assert!(!create_client(&config).unwrap().is_mock());
+
+        let mut config = Config::default();
+        config.baals.node_url = "mock".to_string();
         let client = create_client(&config).unwrap();
-        assert!(client
+        assert!(client.is_mock());
+        let deploy = client
             .deploy_contract(b"t", serde_json::json!({}), "key")
-            .is_ok());
+            .unwrap();
+        assert!(deploy.transaction_hash.starts_with("mock-"));
+
+        let mut config = Config::default();
+        config.development.mock_baals = true;
+        assert!(create_client(&config).unwrap().is_mock());
+    }
+
+    #[test]
+    fn test_factory_rejects_empty_node_url() {
+        let mut config = Config::default();
+        config.baals.node_url = String::new();
+        assert!(create_client(&config).is_err());
+    }
+
+    #[test]
+    fn test_init_payload_empty_without_constructor_args() {
+        assert_eq!(encode_init_payload(&serde_json::Value::Null).unwrap(), "");
+        assert_eq!(
+            encode_init_payload(&serde_json::json!({"a": 1})).unwrap(),
+            hex::encode(br#"{"a":1}"#)
+        );
+    }
+
+    /// Serves one HTTP response on a local port and returns the base URL.
+    fn one_shot_server(status_line: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            // Auth token request, then the real request.
+            let replies = [("200 OK", r#"{"token":"test-token"}"#), (status_line, body)];
+            for (status_line, body) in replies {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 65536];
+                    let _ = stream.read(&mut buf);
+                    let response = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status_line,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[test]
+    fn test_http_deploy_reports_node_errors() {
+        let mut config = Config::default();
+        config.baals.node_url = one_shot_server("400 Bad Request", r#"{"error":"bad wasm"}"#);
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let key = hex::encode([7u8; 32]);
+        let err = client
+            .deploy_contract(b"test", serde_json::Value::Null, &key)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad wasm"), "{}", err);
+    }
+
+    #[test]
+    fn test_http_deploy_requires_contract_id() {
+        let mut config = Config::default();
+        config.baals.node_url = one_shot_server("200 OK", r#"{"ok":true}"#);
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let key = hex::encode([7u8; 32]);
+        assert!(client
+            .deploy_contract(b"test", serde_json::Value::Null, &key)
+            .is_err());
     }
 
     #[test]
