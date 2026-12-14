@@ -17,8 +17,8 @@ Tauri desktop editor.
 | Area | Status |
 |------|--------|
 | Graph model, validation, simulation | ✅ 39 built-in node types, cycle/type/reachability checks, toposort executor |
-| WASM compilation | ✅ `wasm-encoder` output targeting `baals-wasm-v1` (`env` host imports, `main(args_ptr, args_len) -> i32`), wasmtime-validated |
-| BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256 |
+| WASM compilation | ✅ `wasm-encoder` output targeting `baals-wasm-v1` (`env` host imports, `main(args_ptr, args_len) -> i32`), wasmtime-validated; byte values travel as `(ptr << 32) | len` descriptors backed by data segments |
+| BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
@@ -30,17 +30,22 @@ Tauri desktop editor.
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ⚠️ Library module (`src/ai/`) exists with tests; frontend panel is still a placeholder |
 | Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
-| DormancyOracle | ⚠️ Validates and simulates (`simulate --graph`), but cannot compile for BaaLS yet (proof/signature/ChronoNode/Resurgence nodes have no BaaLS host functions) |
+| DormancyOracle | ✅ Validates, simulates, builds a verified artifact (`tests/golden/dormancy_oracle/`) and deployed to a local BaaLS node: `VerifySignature` calls `env.baals_verify_signature` via byte descriptors, `DecodeProof` folds its constant `proof_json` property, `If` guards `WriteStorage`. ChronoNode, Resurgence and dynamic proof JSON still need BaaLS host functions |
 
 ## Verified Commands (2026-12-14, Windows + Linux CI)
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 219 tests passing
+cargo test --jobs 2                 # 227 tests passing
 cd frontend && npm run build        # tsc + vite build
 cd frontend && npm run tauri dev    # desktop app
+cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
 ```
+
+Desktop build verified via CDP (`--remote-debugging-port=9222`): editor renders,
+Registry → Node Packs loads through `get_node_packs`, production CSP blocks an
+injected inline script, no console errors.
 
 ## Milestones
 
@@ -63,18 +68,25 @@ cd frontend && npm run tauri dev    # desktop app
 | 0 | Freeze adapter, ChronoNode, manifest and DormancyOracle schemas | ✅ Interfaces in `src/adapter`, `src/artifact/manifest.rs`, `wit/` |
 | 1 | BaaLS reference integration (deploy, query state, events, monitor, gas visualizer) | ⚠️ Partial: deploy/call/state/finality HTTP methods + ContractMonitor/GasVisualizer UI exist; WebSocket events not implemented |
 | 2 | ChronoNode proof/history integration | ⚠️ Partial: archive submit (with `X-API-Key` from `CHRONONODE_API_KEY`) + history panel + proof verify; live deployment archive not yet recorded |
-| 3 | Resurgence DormancyOracle pack | ⚠️ Partial: graph template validates/simulates; BaaLS codegen for proof/crypto/Resurgence nodes is blocked on byte-array host support |
+| 3 | Resurgence DormancyOracle pack | ⚠️ Partial: DormancyOracle template builds, verifies and deploys to a local BaaLS node (byte lowering for `VerifySignature`, constant-folded `DecodeProof`); runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions |
 | 4 | Hardening and release (malicious WASM tests, fuzzing, versioned schemas, signed releases) | ⚠️ Partial: malformed-WASM, signature-tamper and CSP/allowlist hardening done; fuzz targets and signed release artifacts not started |
 
 ## Near-Term Next Steps
 
-These follow Phase 1 ("Finish the base", gate: DormancyOracle deploys to a
-local BaaLS node) of the [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md):
+Phase 1 ("Finish the base", gate: DormancyOracle deploys to a local BaaLS node)
+of the [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) is complete:
+items 1–5 below are done. Next work is item 6 (live deploy receipt) and Phase 2
+(language core).
 
-1. **DormancyOracle on BaaLS** — add byte-array host import lowering for
-   `VerifySignature`, DecodeProof, ChronoNode and Resurgence nodes, then allow
-   `artifact build` for the DormancyOracle fixture and deploy it to a local
-   BaaLS node (gate for Phase 1).
+1. ✅ **DormancyOracle on BaaLS** — `VerifySignature` lowers to
+   `env.baals_verify_signature` through an in-module helper that unpacks byte
+   descriptors `(ptr << 32) | len`; static operands live in data segments.
+   `DecodeProof` folds its constant `proof_json` property at compile time into
+   `chain_id`/`address`/`dormant_since_block`. The fixture validates, simulates
+   and builds (`tests/golden/dormancy_oracle/expected_hashes.json`), and
+   deployed to a local `baalsd` (BaaLS `master`, port 18080); invoking `main`
+   returned `1` through the node's signature host function. Runtime proof JSON,
+   ChronoNode and Resurgence nodes still need BaaLS host functions.
 2. ✅ **Post-quantum connections** — reqwest/rustls uses the `aws-lc-rs`
    provider, so HTTPS to BaaLS/ChronoNode prefers hybrid X25519MLKEM768
    (`src/tls.rs`, test confirms the hybrid group is offered).

@@ -148,6 +148,9 @@ impl ValueType {
             (ValueType::Integer, ValueType::Integer) => true,
             (ValueType::Float, ValueType::Float) => true,
             (ValueType::String, ValueType::String) => true,
+            // Strings are UTF-8 bytes, so a text value can feed a byte input
+            // (e.g. DecodeProof.address into VerifySignature.message).
+            (ValueType::String, ValueType::Bytes) => true,
             (ValueType::Bytes, ValueType::Bytes) => true,
             (ValueType::Array(inner1), ValueType::Array(inner2)) => {
                 inner1.is_compatible_with(inner2)
@@ -543,6 +546,8 @@ mod tests {
         assert!(ValueType::Any.is_compatible_with(&ValueType::Boolean));
         assert!(ValueType::Boolean.is_compatible_with(&ValueType::Any));
         assert!(!ValueType::Boolean.is_compatible_with(&ValueType::Integer));
+        assert!(ValueType::String.is_compatible_with(&ValueType::Bytes));
+        assert!(!ValueType::Bytes.is_compatible_with(&ValueType::String));
     }
 
     #[test]

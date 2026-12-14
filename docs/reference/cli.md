@@ -129,10 +129,19 @@ canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dis
 The WASM targets the `baals-wasm-v1` profile: imports only the BaaLS node's
 `env` host functions, exports `memory` and `main(args_ptr: i32, args_len: i32) -> i32`,
 and writes `main`'s i64 result (8 bytes, little-endian) at offset 0. Storage
-keys and values are 8-byte little-endian integers. Graphs that use nodes with
-no BaaLS host function yet (proof decoding, signature checks, ChronoNode,
-Resurgence, cross-contract calls, value transfer) are refused at build time;
-`simulate --graph` still runs them.
+keys and values are 8-byte little-endian integers.
+
+`VerifySignature` lowers to `env.baals_verify_signature`: byte operands travel
+as `(ptr << 32) | len` descriptors (static `message`/`signature`/`public_key`
+properties become data segments; `message` is UTF-8, `signature` and
+`public_key` are hex) and wired byte outputs (such as `DecodeProof.address`)
+pass their descriptor straight through. `DecodeProof` folds its constant
+`proof_json` property at compile time into `chain_id`, `address` and
+`dormant_since_block`; a connected/dynamic `proof_json` is refused. Graphs
+that use nodes with no BaaLS host function yet (ChronoNode, Resurgence,
+cross-contract calls, value transfer, dynamic proof JSON) are refused at build
+time; `simulate --graph` still runs them. A bundled DormancyOracle example is
+covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.

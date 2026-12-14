@@ -85,16 +85,53 @@ fn storage_rw_golden_artifact_hashes_match() {
     check_golden("storage_rw");
 }
 
-/// DormancyOracle uses proof decoding and signature checks, which have no
-/// BaaLS host function the compiler can target yet. Building it must fail
-/// loudly instead of producing a module the node would refuse to load.
 #[test]
-fn dormancy_oracle_is_refused_for_baals_target() {
+fn dormancy_oracle_golden_artifact_hashes_match() {
+    check_golden("dormancy_oracle");
+}
+
+/// DormancyOracle lowers `DecodeProof` from its constant `proof_json` property
+/// and `VerifySignature` to `env.baals_verify_signature` with byte-array
+/// descriptors. The compiled module must satisfy the baals-wasm-v1 profile and
+/// run against the same `env` host functions the node links.
+#[test]
+fn dormancy_oracle_builds_and_runs_for_baals_target() {
     let graph = load_fixture("dormancy_oracle");
+    let config = Config::default();
     let tmp = tempfile::tempdir().unwrap();
-    let err = match build_artifact_bundle(&graph, &Config::default(), tmp.path()) {
-        Ok(_) => panic!("dormancy oracle should not build for baals-wasm-v1 yet"),
-        Err(err) => err.to_string(),
-    };
-    assert!(err.contains("no BaaLS host function"), "{}", err);
+    let output = build_artifact_bundle(&graph, &config, tmp.path()).unwrap();
+    let verify = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(verify.status, "pass");
+    let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(
+        manifest.artifact.imports,
+        vec![
+            "env.baals_storage_write".to_string(),
+            "env.baals_verify_signature".to_string()
+        ]
+    );
+
+    let bundle_dir = output.manifest_path.parent().unwrap();
+    let wasm_bytes = std::fs::read(bundle_dir.join("contract.wasm")).unwrap();
+    let runtime = canvas_contracts::wasm::WasmRuntime::new(&config).unwrap();
+    let result = runtime
+        .simulate(&wasm_bytes, serde_json::json!({}), 1_000_000)
+        .unwrap();
+    assert_eq!(result.output["result"].as_i64(), Some(1));
+    // Storage keys are hashed to an i64 on the graph path and stored as 8
+    // little-endian bytes, as for every Canvas Contracts storage node.
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(b"attestations");
+    let mut key = [0u8; 8];
+    key.copy_from_slice(&digest[..8]);
+    key.reverse();
+    let stored = result
+        .env_storage
+        .get(key.as_slice())
+        .expect("verified oracle writes the attestation slot");
+    assert_eq!(
+        stored,
+        &800_000i64.to_le_bytes(),
+        "the decoded dormant_since_block is what gets stored"
+    );
 }

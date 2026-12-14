@@ -25,7 +25,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 - **Archive integration**: ChronoNode archive submit (sends `X-API-Key` from `CHRONONODE_API_KEY` when set) + content-hash verification + manifest archive writeback
 - **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor
 - **Debugger**: Breakpoints, step-through, wired to GraphExecutor
-- **DormancyOracle**: Resurgence Protocol oracle graph validates and simulates with `simulate --graph`. It can't be compiled for BaaLS yet: proof decoding, signature checks, ChronoNode and Resurgence calls have no BaaLS host function the compiler can target
+- **DormancyOracle**: Resurgence Protocol oracle graph validates, simulates and builds a verified `baals-wasm-v1` artifact, and deploys to a local BaaLS node. `VerifySignature` calls `env.baals_verify_signature` with byte descriptors, `DecodeProof` folds its constant `proof_json` property, and `If` guards `WriteStorage`. Runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions and stay simulation-only
 
 ## Quick Start
 

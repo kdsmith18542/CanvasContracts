@@ -81,9 +81,15 @@ signatures never satisfy `--trusted-signers`.
 ## Invariants & Conventions
 
 - **WASM ABI** is fixed by `baals-wasm-v1`: only `env.baals_*` host imports,
-  exports `memory` and `main(i32, i32) -> i32`. Nodes without a host function
-  (VerifySignature, DecodeProof, ChronoNode, Resurgence, CallContract,
-  TransferValue) validate/simulate but are refused by compiler/artifact build.
+  exports `memory` and `main(i32, i32) -> i32`. `VerifySignature` lowers to
+  `env.baals_verify_signature` via an in-module helper that unpacks i64 byte
+  descriptors `(ptr << 32) | len`; static bytes live in data segments after the
+  scratch page. `DecodeProof` folds its constant `proof_json` property at
+  compile time (dynamic proof JSON is refused). Nodes without a host function
+  (ChronoNode, Resurgence, CallContract, TransferValue, dynamic proof decoding)
+  validate/simulate but are refused by compiler/artifact build.
+- **Byte descriptors**: an AST expression is either an integer or, for
+  byte-typed ports, a packed `(ptr << 32) | len` span. Empty bytes are `0`.
 - **Hashing**: canonical JSON sorts object keys recursively (`artifact::hash`);
   WIT source files/hashes are LF-normalized; do not add path- or
   platform-dependent data to hashed artifacts.
@@ -122,7 +128,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 
 ## Known Gaps (see plan.md)
 
-- DormancyOracle cannot build for BaaLS yet (byte-array host lowering pending).
+- ChronoNode, Resurgence and dynamic `DecodeProof` inputs still lack BaaLS
+  host functions, so graphs using them beyond the DormancyOracle template are
+  simulation-only.
 - AI assistant panel uses placeholder data; `analyze_patterns` isn't registered
   in `src-tauri/src/main.rs`.
 - `canvas-contracts editor` only logs a placeholder message; use

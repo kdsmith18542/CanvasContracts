@@ -63,15 +63,22 @@ All fallible APIs return `CanvasResult<T>` = `Result<T, CanvasError>`.
   `GraphExecutor::execute(&VisualGraph, ExecutionContext) -> CanvasResult<(ExecutionTrace, ExecutionContext)>`
   — toposort data-flow simulation used by `simulate --graph`.
 
-Graphs using nodes without a BaaLS host function fail `compile` with a message
-naming the unsupported import; they still execute through `GraphExecutor`.
+`VerifySignature` is lowered to `env.baals_verify_signature`: byte operands are
+i64 descriptors `(ptr << 32) | len` pointing at data segments (static
+properties) or other byte outputs. `DecodeProof` folds its constant
+`proof_json` property into `chain_id`, `address` and `dormant_since_block`
+output expressions. Graphs using nodes without a BaaLS host function
+(ChronoNode, Resurgence, CallContract, TransferValue, dynamic `proof_json`)
+fail `compile` with a message naming the unsupported import; they still
+execute through `GraphExecutor`.
 
 ## WASM Runtime (`canvas_contracts::wasm`)
 
 - `WasmRuntime::new(&Config) -> CanvasResult<WasmRuntime>`
 - `simulate(&self, wasm_bytes, input: serde_json::Value, gas_limit: u64) -> CanvasResult<SimulationResult>`
-  (`output`, `gas_used`, `events`, `execution_time`) — runs the contract with
-  fuel metering and an in-memory BaaLS `env` host implementation.
+  (`output`, `gas_used`, `events`, `execution_time`, `env_storage`) – runs the
+  contract with fuel metering and an in-memory BaaLS `env` host implementation
+  (including `env.baals_verify_signature`).
 - `validate_module(&self, wasm_bytes)` — structural + wasmtime validation.
 - `execute_function(&self, wasm_bytes, name, args)` — call an exported function
   directly in tests/tools.
