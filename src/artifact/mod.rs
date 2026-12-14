@@ -12,6 +12,7 @@ pub use signing::{
 use std::path::{Path, PathBuf};
 
 use crate::timestamp::UtcTimestamp;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
@@ -19,6 +20,10 @@ use crate::{
     abi::validate_wit_package,
     compiler::Compiler,
     config::Config,
+    core::{
+        graph_lowering::lower_graph,
+        lean_checker::{locate_core_cli, run_lean_checker, CheckerViolation},
+    },
     error::{CanvasError, CanvasResult},
     node_packs::{resolve_lock_for_graph, NodePackLock, NodePackRegistry},
     types::VisualGraph,
@@ -42,6 +47,11 @@ const DEFAULT_WIT_PACKAGE: &str = "baals:contract@1.0.0";
 const MAX_MEMORY_PAGES: u32 = 16;
 const DEFAULT_FUEL: u64 = 1_000_000;
 const REPO_WIT_DIR: &str = "wit/baals-contract-v1";
+/// Canonical CoreIR CBOR emitted for graphs that lower to CoreIR v1.
+const CORE_CBOR_FILE: &str = "core.cbor";
+/// Sidecar report written when the Lean per-build checker runs.
+const CORE_CHECK_FILE: &str = "core-check.json";
+pub const CORE_CHECK_SCHEMA: &str = "canvas.core-check.v1";
 
 const DEFAULT_WIT_FILES: &[(&str, &str)] = &[
     ("package.wit", "package baals:contract@1.0.0;\n"),
@@ -77,6 +87,10 @@ pub struct ArtifactBuildOutput {
     pub abi_path: PathBuf,
     pub wit_dir: PathBuf,
     pub safety_report_path: PathBuf,
+    /// Canonical CoreIR CBOR written when the graph lowers to CoreIR v1.
+    pub core_path: Option<PathBuf>,
+    /// Lean checker report written when `core_cli` was available at build time.
+    pub core_check_path: Option<PathBuf>,
     pub manifest_path: PathBuf,
 }
 
@@ -90,6 +104,10 @@ pub struct ArtifactVerifyOutput {
     pub wit_hash: String,
     pub json_abi_hash: String,
     pub safety_report_hash: String,
+    /// CoreIR hash from the safety report when the graph lowered to CoreIR.
+    pub core_ir_hash: Option<String>,
+    /// Canonical hash of `core-check.json` when the Lean checker report is bound.
+    pub core_check_hash: Option<String>,
     pub signatures: SignatureCheck,
     pub safety_report_signatures: SignatureCheck,
 }
@@ -103,6 +121,62 @@ pub struct SafetyReport {
     pub gas: GasReport,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub core_ir: CoreIrReport,
+}
+
+/// Deterministic CoreIR section of the safety report.
+///
+/// `status` is `"lowered"` when `core.cbor` carries the canonical CoreIR for
+/// this graph, with contract/handler/hash/size/notes; `"not_lowerable"` when
+/// graph → CoreIR lowering still refuses the graph, with the refusal `reason`.
+/// The environment-dependent Lean checker outcome is kept in the separate
+/// `core-check.json` sidecar (bound by `manifest.validation.core_check_hash`)
+/// so `safety-report.json` stays byte-for-byte reproducible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreIrReport {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_ir_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cbor_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Default for CoreIrReport {
+    fn default() -> Self {
+        Self {
+            status: "not_lowerable".to_string(),
+            contract: None,
+            handler: None,
+            core_ir_hash: None,
+            cbor_size_bytes: None,
+            notes: Vec::new(),
+            reason: None,
+        }
+    }
+}
+
+/// Report from the Lean per-build CoreIR checker (`core_cli check`), written
+/// as `core-check.json` when the checker was available during the build.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreCheckReport {
+    pub schema: String,
+    pub core_ir_hash: String,
+    pub checker: String,
+    pub accepted: bool,
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub violations: Vec<CheckerViolation>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +251,44 @@ pub fn build_artifact_bundle(
         forbidden_features.push("floating-point".to_string());
     }
 
+    let (core_ir_report, core_bytes, core_check) = match lower_graph(graph) {
+        Ok(lowered) => {
+            let bytes = lowered.contract.canonical_bytes().map_err(|error| {
+                CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
+            })?;
+            let core_ir_hash = lowered.contract.core_ir_hash().map_err(|error| {
+                CanvasError::Validation(format!("CoreIR hashing failed: {error}"))
+            })?;
+            let check = run_build_core_check(&bytes, &core_ir_hash)?;
+            (
+                CoreIrReport {
+                    status: "lowered".to_string(),
+                    contract: Some(lowered.contract.name.clone()),
+                    handler: Some(lowered.handler_name.clone()),
+                    core_ir_hash: Some(core_ir_hash),
+                    cbor_size_bytes: Some(bytes.len()),
+                    notes: lowered.notes.clone(),
+                    reason: None,
+                },
+                Some(bytes),
+                check,
+            )
+        }
+        Err(error) => (
+            CoreIrReport {
+                status: "not_lowerable".to_string(),
+                contract: None,
+                handler: None,
+                core_ir_hash: None,
+                cbor_size_bytes: None,
+                notes: Vec::new(),
+                reason: Some(error.message.clone()),
+            },
+            None,
+            None,
+        ),
+    };
+
     let graph_json = serde_json::to_string_pretty(graph).map_err(CanvasError::Serialization)?;
     let canonical_graph = canonical_graph_json(graph)?;
     let node_pack_lock = resolve_lock_for_graph(graph)?;
@@ -219,6 +331,7 @@ pub fn build_artifact_bundle(
         },
         warnings,
         errors,
+        core_ir: core_ir_report,
     };
 
     let safety_report_value =
@@ -234,6 +347,10 @@ pub fn build_artifact_bundle(
         abi_path: output_dir.join("abi.json"),
         wit_dir: output_dir.join("wit"),
         safety_report_path: output_dir.join("safety-report.json"),
+        core_path: core_bytes.as_ref().map(|_| output_dir.join(CORE_CBOR_FILE)),
+        core_check_path: core_check
+            .as_ref()
+            .map(|_| output_dir.join(CORE_CHECK_FILE)),
         manifest_path: output_dir.join("canvas.contract.json"),
     };
 
@@ -256,6 +373,23 @@ pub fn build_artifact_bundle(
     )
     .map_err(CanvasError::Io)?;
     write_default_wit_files(&output.wit_dir)?;
+
+    if let (Some(path), Some(bytes)) = (&output.core_path, &core_bytes) {
+        std::fs::write(path, bytes).map_err(CanvasError::Io)?;
+    }
+    let core_check_hash = if let (Some(path), Some(check)) = (&output.core_check_path, &core_check)
+    {
+        let check_value = serde_json::to_value(check).map_err(CanvasError::Serialization)?;
+        let check_hash = hash_value_prefixed(&canonicalize_json_value(&check_value))?;
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(check).map_err(CanvasError::Serialization)?,
+        )
+        .map_err(CanvasError::Io)?;
+        Some(check_hash)
+    } else {
+        None
+    };
 
     let manifest = ContractManifest {
         schema: MANIFEST_SCHEMA.to_string(),
@@ -291,6 +425,7 @@ pub fn build_artifact_bundle(
             status: safety_report.status.clone(),
             warnings: safety_report.warnings.clone(),
             errors: safety_report.errors.clone(),
+            core_check_hash,
         },
         deployment: DeploymentSection {
             network: graph
@@ -319,6 +454,45 @@ pub fn build_artifact_bundle(
     }
 
     Ok(output)
+}
+
+fn run_build_core_check(cbor: &[u8], core_ir_hash: &str) -> CanvasResult<Option<CoreCheckReport>> {
+    let Some(cli) = locate_core_cli() else {
+        if std::env::var("CANVAS_REQUIRE_LEAN").as_deref() == Ok("1") {
+            return Err(CanvasError::Validation(
+                "CANVAS_REQUIRE_LEAN=1 but the Lean CoreIR checker (core_cli) was not found; \
+                 run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI"
+                    .to_string(),
+            ));
+        }
+        warn!(
+            "Lean CoreIR checker (core_cli) not found; core.cbor was emitted but not checked. \
+             Run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI."
+        );
+        return Ok(None);
+    };
+    let run = run_lean_checker(&cli, cbor).map_err(|error| {
+        CanvasError::Validation(format!("Lean CoreIR checker failed to run: {error}"))
+    })?;
+    if !run.report.accepted() {
+        let detail = match (&run.report.error, run.report.violations.is_empty()) {
+            (Some(error), _) => error.clone(),
+            (None, false) => format!("{:?}", run.report.violations),
+            (None, true) => "checker did not accept the core form".to_string(),
+        };
+        return Err(CanvasError::Validation(format!(
+            "Lean CoreIR checker refused the lowered contract: {detail}"
+        )));
+    }
+    Ok(Some(CoreCheckReport {
+        schema: CORE_CHECK_SCHEMA.to_string(),
+        core_ir_hash: core_ir_hash.to_string(),
+        checker: "lean-core-cli".to_string(),
+        accepted: true,
+        exit_code: run.exit_code,
+        violations: run.report.violations,
+        error: run.report.error,
+    }))
 }
 
 /// Verifies bundle hashes, runtime compatibility and signatures, without a
@@ -422,6 +596,124 @@ pub fn verify_artifact_manifest_with_trust(
         )));
     }
 
+    let safety_report: SafetyReport =
+        serde_json::from_value(safety_value.clone()).map_err(CanvasError::Serialization)?;
+
+    let core_ir_hash = if safety_report.core_ir.status == "lowered" {
+        let expected_hash = safety_report
+            .core_ir
+            .core_ir_hash
+            .clone()
+            .filter(|hash| !hash.is_empty())
+            .ok_or_else(|| {
+                CanvasError::Validation(
+                    "Safety report marks CoreIR as lowered but has no core_ir_hash".to_string(),
+                )
+            })?;
+        let core_path = base_dir.join(CORE_CBOR_FILE);
+        let core_bytes = std::fs::read(&core_path).map_err(|error| {
+            CanvasError::Validation(format!(
+                "CoreIR file `{}` is missing or unreadable: {error}",
+                core_path.display()
+            ))
+        })?;
+        let actual_hash = hash_bytes_prefixed(&core_bytes);
+        if actual_hash != expected_hash {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR hash mismatch: report={}, actual={}",
+                expected_hash, actual_hash
+            )));
+        }
+        let graph: VisualGraph =
+            serde_json::from_value(graph_value.clone()).map_err(CanvasError::Serialization)?;
+        let lowered = lower_graph(&graph).map_err(|error| {
+            CanvasError::Validation(format!(
+                "Safety report marks CoreIR as lowered but graph lowering failed: {error}"
+            ))
+        })?;
+        let expected_bytes = lowered.contract.canonical_bytes().map_err(|error| {
+            CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
+        })?;
+        if core_bytes != expected_bytes {
+            return Err(CanvasError::Validation(
+                "CoreIR file does not match the graph's canonical CoreIR".to_string(),
+            ));
+        }
+        if let Some(contract) = &safety_report.core_ir.contract {
+            if contract != &lowered.contract.name {
+                return Err(CanvasError::Validation(format!(
+                    "CoreIR contract name mismatch: report={}, actual={}",
+                    contract, lowered.contract.name
+                )));
+            }
+        }
+        if let Some(handler) = &safety_report.core_ir.handler {
+            if handler != &lowered.handler_name {
+                return Err(CanvasError::Validation(format!(
+                    "CoreIR handler name mismatch: report={}, actual={}",
+                    handler, lowered.handler_name
+                )));
+            }
+        }
+        Some(expected_hash)
+    } else if safety_report.core_ir.status == "not_lowerable" {
+        if let Some(check_hash) = &manifest.validation.core_check_hash {
+            return Err(CanvasError::Validation(format!(
+                "Manifest binds CoreIR check {} but the safety report has no lowered CoreIR",
+                check_hash
+            )));
+        }
+        None
+    } else {
+        return Err(CanvasError::Validation(format!(
+            "Unknown CoreIR report status '{}'",
+            safety_report.core_ir.status
+        )));
+    };
+
+    let core_check_hash = if let (Some(expected_check_hash), Some(core_hash)) =
+        (&manifest.validation.core_check_hash, &core_ir_hash)
+    {
+        let check_path = base_dir.join(CORE_CHECK_FILE);
+        let check_text = std::fs::read_to_string(&check_path).map_err(|error| {
+            CanvasError::Validation(format!(
+                "CoreIR checker report `{}` is missing or unreadable: {error}",
+                check_path.display()
+            ))
+        })?;
+        let check_value: serde_json::Value =
+            serde_json::from_str(&check_text).map_err(CanvasError::Serialization)?;
+        let actual_check_hash = hash_value_prefixed(&canonicalize_json_value(&check_value))?;
+        if actual_check_hash != *expected_check_hash {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR checker report hash mismatch: manifest={}, actual={}",
+                expected_check_hash, actual_check_hash
+            )));
+        }
+        let check: CoreCheckReport =
+            serde_json::from_value(check_value).map_err(CanvasError::Serialization)?;
+        if check.schema != CORE_CHECK_SCHEMA {
+            return Err(CanvasError::Validation(format!(
+                "Unsupported core-check schema '{}', expected '{}'",
+                check.schema, CORE_CHECK_SCHEMA
+            )));
+        }
+        if check.core_ir_hash != *core_hash {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR checker report is for a different CoreIR hash: check={}, bundle={}",
+                check.core_ir_hash, core_hash
+            )));
+        }
+        if !check.accepted || !check.violations.is_empty() || check.error.is_some() {
+            return Err(CanvasError::Validation(
+                "CoreIR checker report is not an accepted check".to_string(),
+            ));
+        }
+        Some(actual_check_hash)
+    } else {
+        None
+    };
+
     let wit_validation = validate_wit_package(&wit_dir)?;
     if !wit_validation.valid {
         return Err(CanvasError::Validation(format!(
@@ -451,6 +743,8 @@ pub fn verify_artifact_manifest_with_trust(
         wit_hash,
         json_abi_hash,
         safety_report_hash,
+        core_ir_hash,
+        core_check_hash,
         signatures,
         safety_report_signatures,
     })

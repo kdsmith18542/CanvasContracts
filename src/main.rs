@@ -658,6 +658,12 @@ fn build_artifact(input: &str, out: &str, config_manager: &ConfigManager) -> Can
     info!("WASM file: {}", output.wasm_path.display());
     info!("ABI file: {}", output.abi_path.display());
     info!("WIT directory: {}", output.wit_dir.display());
+    if let Some(core_path) = &output.core_path {
+        info!("CoreIR file: {}", core_path.display());
+    }
+    if let Some(core_check_path) = &output.core_check_path {
+        info!("CoreIR check file: {}", core_check_path.display());
+    }
     info!(
         "Safety report file: {}",
         output.safety_report_path.display()
@@ -723,6 +729,12 @@ fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResul
     info!("WIT hash: {}", result.wit_hash);
     info!("ABI hash: {}", result.json_abi_hash);
     info!("Safety report hash: {}", result.safety_report_hash);
+    if let Some(core_ir_hash) = &result.core_ir_hash {
+        info!("CoreIR hash: {}", core_ir_hash);
+    }
+    if let Some(core_check_hash) = &result.core_check_hash {
+        info!("CoreIR check hash: {}", core_check_hash);
+    }
     report_signature_check(&result.signatures);
     report_safety_report_signature_check(&result.safety_report_signatures);
     Ok(())

@@ -23,7 +23,9 @@ src/
                         text_hash, lowering to CoreIR, CoreIR->text printer
                         (from_core.rs), graph->CCL migration (migrate.rs)
                         (docs/reference/ccl-text.md)
-  artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing
+  artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing,
+                        CoreIR emission (core.cbor) + Lean checker sidecar
+                        (core-check.json bound by validation.core_check_hash)
   abi/                  WIT package generation/validation/hashing
   wasm/                 wasmtime runtime, fuel metering, BaaLS env host functions
   baals/                BaalsClient trait, MockBaalsClient, HttpBaalsClient
@@ -78,6 +80,9 @@ cargo test --test malicious_wasm_tests -- --nocapture
 cargo test --test ccl_text_tests -- --nocapture
 cargo test --test ccl_migration_tests -- --nocapture
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
+
+# Artifact CoreIR emission + Lean per-build checker sidecar/verification
+cargo test --test artifact_coreir_tests -- --nocapture
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
@@ -146,6 +151,16 @@ signatures never satisfy `--trusted-signers`.
   results into manifests as receipts.
 - **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test
   artifact_golden_tests` regenerates hashes; review the diff.
+- **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
+  deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
+  unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
+  checker runs when found (`CANVAS_LEAN_CORE_CLI` or
+  `lean/.lake/build/bin/core_cli`), writes `core-check.json`, and its canonical
+  hash is bound in `manifest.validation.core_check_hash`; it stays outside the
+  reproducible safety report. Missing checker skips with a warning unless
+  `CANVAS_REQUIRE_LEAN=1`. Never make the safety report depend on checker
+  availability; `artifact verify` re-derives `core.cbor` and validates the
+  sidecar when bound.
 - **Frontend hooks**: keep route-level components separate when they use
   different hook sets (React hook-order rule). `EditorApp` and `RegistryLayout`
   in `App.tsx` are separate for this reason.
@@ -177,6 +192,11 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   not started; parser/WASM hardening lives in `tests/hardening_property_tests.rs`
   (proptest + deterministic mutation fuzz) and `tests/malicious_wasm_tests.rs`
   (hostile WASM corpus against `baals-wasm-v1`).
+- `artifact build` still uses the legacy graph → AST → WASM path for the WASM
+  artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
+  (arithmetic, constant `If`, `Map<text, u128>` storage), records
+  `not_lowerable` otherwise, and a release binary does not yet bundle
+  `core_cli` (set `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce).
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

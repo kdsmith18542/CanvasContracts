@@ -77,6 +77,37 @@ impl From<std::io::Error> for LeanCheckerError {
     }
 }
 
+/// Finds the Lean CoreIR checker executable without running it.
+///
+/// Search order: `CANVAS_LEAN_CORE_CLI` when it points to a file, then
+/// `lean/.lake/build/bin/core_cli(.exe)` under the crate manifest directory
+/// (development builds after `cd lean && lake build`), then the same path
+/// relative to the current working directory.
+pub fn locate_core_cli() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "core_cli.exe"
+    } else {
+        "core_cli"
+    };
+    if let Some(root) = option_env!("CARGO_MANIFEST_DIR") {
+        let built = Path::new(root).join("lean/.lake/build/bin").join(exe_name);
+        if built.is_file() {
+            return Some(built);
+        }
+    }
+    let built = PathBuf::from("lean/.lake/build/bin").join(exe_name);
+    if built.is_file() {
+        return Some(built);
+    }
+    None
+}
+
 fn temp_cbor_path() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
