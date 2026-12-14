@@ -270,6 +270,15 @@ canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm
 canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm --out report.json
 ```
 
+The `baals-wasm-v1` profile requires exports `main(args_ptr: i32, args_len: i32) -> i32`
+and `memory` with a maximum of at most 4096 pages (16 initial pages), and
+whitelists only the BaaLS `env` host functions with their exact signatures.
+It rejects WASI imports (`wasi_snapshot_preview1`, `wasi_unstable`), threads and
+shared memory, multiple memories, `memory64`, start sections (they run on
+instantiation before `main`), modules over 1 MiB, and floating-point usage
+anywhere — operators in function bodies or global initializers, float locals,
+and float parameter/result/global types.
+
 ### `wasm inspect`
 
 Inspect a WASM module and optionally emit JSON and WAT.

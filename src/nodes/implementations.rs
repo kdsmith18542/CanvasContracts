@@ -593,42 +593,20 @@ impl Node for DecodeProofNode {
 
         context.use_gas(50)?;
 
-        let decoded: serde_json::Value = serde_json::from_str(&proof_json)
-            .map_err(|e| CanvasError::Node(format!("Invalid proof JSON: {}", e)))?;
-
-        let chain_id = decoded
-            .get("chain_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                CanvasError::Node("Proof is missing string field 'chain_id'".to_string())
-            })?;
-        let address = decoded
-            .get("address")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                CanvasError::Node("Proof is missing string field 'address'".to_string())
-            })?;
-        let dormant_since_block = decoded
-            .get("dormant_since_block")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| {
-                CanvasError::Node(
-                    "Proof is missing integer field 'dormant_since_block'".to_string(),
-                )
-            })?;
+        let proof = crate::proof::parse_dormancy_proof_node(&proof_json)?;
 
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "chain_id".to_string(),
-            serde_json::Value::String(chain_id.to_string()),
+            serde_json::Value::String(proof.chain_id),
         );
         outputs.insert(
             "address".to_string(),
-            serde_json::Value::String(address.to_string()),
+            serde_json::Value::String(proof.address),
         );
         outputs.insert(
             "dormant_since_block".to_string(),
-            serde_json::json!(dormant_since_block),
+            serde_json::json!(proof.dormant_since_block),
         );
 
         Ok(NodeResult::success(outputs, 50))

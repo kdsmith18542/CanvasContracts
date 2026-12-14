@@ -1064,29 +1064,27 @@ fn resolve_constant_proof(
                 .to_string()
         })?;
 
-    let decoded: serde_json::Value = serde_json::from_str(proof_json)
-        .map_err(|e| format!("DecodeProof proof_json is not valid JSON: {}", e))?;
-    let chain_id = decoded
-        .get("chain_id")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| "DecodeProof proof_json is missing string field 'chain_id'".to_string())?;
-    let address = decoded
-        .get("address")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| "DecodeProof proof_json is missing string field 'address'".to_string())?;
-    let dormant_since_block = decoded
-        .get("dormant_since_block")
-        .and_then(|value| value.as_u64())
-        .ok_or_else(|| {
-            "DecodeProof proof_json is missing integer field 'dormant_since_block'".to_string()
-        })?;
-    let dormant_since_block = i64::try_from(dormant_since_block).map_err(|_| {
+    let proof = crate::proof::parse_dormancy_proof(proof_json).map_err(|error| match error {
+        crate::proof::ProofJsonError::InvalidJson(message) => {
+            format!("DecodeProof proof_json is not valid JSON: {message}")
+        }
+        crate::proof::ProofJsonError::NotAnObject => {
+            "DecodeProof proof_json must be a JSON object".to_string()
+        }
+        crate::proof::ProofJsonError::MissingStringField(field) => {
+            format!("DecodeProof proof_json is missing string field '{field}'")
+        }
+        crate::proof::ProofJsonError::MissingIntegerField(field) => {
+            format!("DecodeProof proof_json is missing integer field '{field}'")
+        }
+    })?;
+    let dormant_since_block = i64::try_from(proof.dormant_since_block).map_err(|_| {
         "DecodeProof 'dormant_since_block' does not fit in a 64-bit signed integer".to_string()
     })?;
 
     Ok(DecodedProof {
-        chain_id: chain_id.to_string(),
-        address: address.to_string(),
+        chain_id: proof.chain_id,
+        address: proof.address,
         dormant_since_block,
     })
 }

@@ -27,6 +27,9 @@ pub struct WasmInspection {
     pub has_threads: bool,
     pub has_multi_memory: bool,
     pub has_memory64: bool,
+    /// Floating-point usage anywhere in the module: operators in function
+    /// bodies and global initializers, float locals, and float parameter,
+    /// result or global types.
     pub float_operator_count: usize,
     pub custom_sections: Vec<String>,
 }
@@ -234,7 +237,7 @@ pub fn validate_wasm_against_profile(
 
     if !profile.allow_float && inspect.float_operator_count > 0 {
         errors.push(format!(
-            "Found {} floating-point operators but profile disallows float",
+            "Found {} floating-point operators/types/constants but profile disallows float",
             inspect.float_operator_count
         ));
     }
@@ -264,7 +267,16 @@ pub fn validate_wasm_against_profile(
     }
 
     if inspect.has_start {
-        warnings.push("Module has a start function; it runs on every instantiation".to_string());
+        if profile.name == "baals-wasm-v1" {
+            errors.push(
+                "Start function is not allowed in the baals-wasm-v1 profile: it runs on \
+                 instantiation before main"
+                    .to_string(),
+            );
+        } else {
+            warnings
+                .push("Module has a start function; it runs on every instantiation".to_string());
+        }
     }
 
     Ok(WasmValidationReport {
@@ -305,6 +317,21 @@ pub fn inspect_wasm(wasm_bytes: &[u8]) -> CanvasResult<WasmInspection> {
         let payload =
             payload.map_err(|e| CanvasError::Wasm(format!("WASM parse failed: {}", e)))?;
         match payload {
+            wasmparser::Payload::TypeSection(reader) => {
+                for func_type in reader.into_iter_err_on_gc_types() {
+                    let func_type = func_type.map_err(|e| {
+                        CanvasError::Wasm(format!("Type section parse failed: {}", e))
+                    })?;
+                    float_operator_count += func_type
+                        .params()
+                        .iter()
+                        .chain(func_type.results())
+                        .filter(|ty| {
+                            matches!(ty, wasmparser::ValType::F32 | wasmparser::ValType::F64)
+                        })
+                        .count();
+                }
+            }
             wasmparser::Payload::MemorySection(reader) => {
                 memory_count += reader.count();
                 for mem in reader {
@@ -319,6 +346,28 @@ pub fn inspect_wasm(wasm_bytes: &[u8]) -> CanvasResult<WasmInspection> {
                     }
                 }
             }
+            wasmparser::Payload::GlobalSection(reader) => {
+                for global in reader {
+                    let global = global
+                        .map_err(|e| CanvasError::Wasm(format!("Global parse failed: {}", e)))?;
+                    if matches!(
+                        global.ty.content_type,
+                        wasmparser::ValType::F32 | wasmparser::ValType::F64
+                    ) {
+                        float_operator_count += 1;
+                    }
+                    let mut reader = global.init_expr.get_operators_reader();
+                    while !reader.eof() {
+                        let op = reader.read().map_err(|e| {
+                            CanvasError::Wasm(format!("Global initializer parse failed: {}", e))
+                        })?;
+                        let repr = format!("{:?}", op);
+                        if repr.starts_with("F32") || repr.starts_with("F64") {
+                            float_operator_count += 1;
+                        }
+                    }
+                }
+            }
             wasmparser::Payload::CustomSection(section) => {
                 custom_sections.push(section.name().to_string());
             }
@@ -326,6 +375,16 @@ pub fn inspect_wasm(wasm_bytes: &[u8]) -> CanvasResult<WasmInspection> {
                 has_start = true;
             }
             wasmparser::Payload::CodeSectionEntry(body) => {
+                for local in body
+                    .get_locals_reader()
+                    .map_err(|e| CanvasError::Wasm(format!("Locals parse failed: {}", e)))?
+                {
+                    let (_, ty) = local
+                        .map_err(|e| CanvasError::Wasm(format!("Locals parse failed: {}", e)))?;
+                    if matches!(ty, wasmparser::ValType::F32 | wasmparser::ValType::F64) {
+                        float_operator_count += 1;
+                    }
+                }
                 let mut reader = body.get_operators_reader().map_err(|e| {
                     CanvasError::Wasm(format!("Operator section parse failed: {}", e))
                 })?;
@@ -343,7 +402,11 @@ pub fn inspect_wasm(wasm_bytes: &[u8]) -> CanvasResult<WasmInspection> {
         }
     }
 
-    let has_wasi = imports.iter().any(|i| i.starts_with("wasi."));
+    let has_wasi = imports.iter().any(|import| {
+        import.starts_with("wasi.")
+            || import.starts_with("wasi_snapshot_preview1.")
+            || import.starts_with("wasi_unstable.")
+    });
 
     Ok(WasmInspection {
         size_bytes: wasm_bytes.len(),
