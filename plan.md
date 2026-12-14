@@ -21,8 +21,9 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock`; CoreIR-lowerable graphs emit `core.cbor` and a deterministic `core_ir` safety-report section, the Lean `core_cli` check runs when available (`core-check.json` bound by `manifest.validation.core_check_hash`), `artifact verify` re-derives CoreIR and validates both files; unsupported graphs record `not_lowerable` + reason |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw` and synthetic constant-`If`/read-add graphs with GraphExecutor fidelity and Lean checker acceptance, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; checker not yet wired into `artifact build`; specs/limits/`when` guards, remaining graph nodes and the Lean rule proofs not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw` and synthetic constant-`If`/read-add graphs with GraphExecutor fidelity and Lean checker acceptance, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; `artifact build` emits `core.cbor` and runs the Lean checker for lowerable graphs (item 11); specs/limits/`when` guards, remaining graph nodes and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
+| Signed releases | ✅ `canvas.release.v1` manifests (`src/release.rs`, `docs/reference/releases.md`): files under the release directory hashed (size + `sha256:`), sorted, POSIX-relative path confinement, hybrid Ed25519 + ML-DSA-65 signatures with release domain/context separation (`canvas.release.sig.v1`), trusted-signer verification, CLI `release manifest/sign/verify/inspect`; `tests/release_tests.rs` (4 tests incl. CLI round trip and tamper/trust refusal) |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
 | Node-pack registry | ✅ 8 official `canvas.nodepack.v1` packs covering all 39 nodes; per-graph lock file verified against the registry |
@@ -32,17 +33,20 @@ Tauri desktop editor.
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
 | Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
 | DormancyOracle | ✅ Validates, simulates, builds a verified artifact (`tests/golden/dormancy_oracle/`) and deployed to a local BaaLS node: `VerifySignature` calls `env.baals_verify_signature` via byte descriptors, `DecodeProof` folds its constant `proof_json` property, `If` guards `WriteStorage`. ChronoNode, Resurgence and dynamic proof JSON still need BaaLS host functions |
-| Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Signed release artifacts and coverage-guided fuzz targets (e.g. cargo-fuzz) still pending |
+| Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
 ## Verified Commands (2026-12-14, Windows + Linux CI)
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 312 tests passing
+cargo test --jobs 2                 # 317 tests passing
 cargo test --test hardening_property_tests   # proptest + deterministic mutation fuzz
 cargo test --test malicious_wasm_tests       # malicious WASM corpus
 cargo test --test artifact_coreir_tests      # artifact CoreIR emission + Lean checker/verify
+cargo test --test release_tests              # signed release manifests + CLI
+cargo check --manifest-path fuzz/Cargo.toml  # cargo-fuzz crate (targets in src/fuzz.rs)
+# cargo +nightly fuzz run graph_json         # coverage-guided targets (see fuzz/README.md)
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
@@ -84,7 +88,7 @@ inline `role="alert"` message.
 | 1 | BaaLS reference integration (deploy, query state, events, monitor, gas visualizer) | ⚠️ Partial: deploy/call/state/finality HTTP methods + ContractMonitor/GasVisualizer UI exist; WebSocket events not implemented |
 | 2 | ChronoNode proof/history integration | ⚠️ Partial: archive submit (with `X-API-Key` from `CHRONONODE_API_KEY`) + history panel + proof verify; live deployment archive not yet recorded |
 | 3 | Resurgence DormancyOracle pack | ⚠️ Partial: DormancyOracle template builds, verifies and deploys to a local BaaLS node (byte lowering for `VerifySignature`, constant-folded `DecodeProof`); runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions |
-| 4 | Hardening and release (malicious WASM tests, fuzzing, versioned schemas, signed releases) | ⚠️ Partial: malformed-WASM, signature-tamper and CSP/allowlist hardening done; fuzz targets and signed release artifacts not started |
+| 4 | Hardening and release (malicious WASM tests, fuzzing, versioned schemas, signed releases) | ✅ Done: malicious-WASM corpus, deterministic property/mutation fuzz, cargo-fuzz targets (`fuzz/`), versioned schemas, signed release manifests (`canvas.release.v1`), signature-tamper and CSP/allowlist hardening |
 
 ## Near-Term Next Steps
 
@@ -237,8 +241,7 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
      covers `wasi_snapshot_preview1.` and `wasi_unstable.`; start sections are
      an error in the `baals-wasm-v1` profile (they run on instantiation before
      `main`).
-   Still pending: signed release artifacts and coverage-guided fuzz targets
-   (e.g. cargo-fuzz); every change through a reviewed PR.
+   Signed release manifests and the cargo-fuzz targets are covered in item 12.
 10. **Canvas ↔ text round-trip and graph migration** — done for CoreIR v1
     contracts the text front end can express: `ccl::core_to_text`
     (CoreIR → canonical CCL with self-checked round-trip/refusals),
@@ -269,7 +272,31 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
     binding, CLI build/verify). Remaining: require the checker for every build
     once all graph nodes lower, emit WASM from CoreIR, and bundle `core_cli`
     for release binaries.
-12. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
+12. **Signed release manifests and cargo-fuzz targets** — done:
+    - `src/release.rs`: `ReleaseManifest` (`canvas.release.v1`) lists files
+      under the manifest directory with byte sizes and `sha256:` hashes, sorted
+      and duplicate-free; paths must be relative POSIX paths inside the release
+      directory (no absolute paths, `..`, `.`, empty components, `\` or drive
+      separators). `build_release_manifest` canonicalizes/enforces confinement;
+      `validate_release_manifest` checks schema/name/version/target/files.
+    - Signing payload is the canonical manifest without `signatures` prefixed
+      with `canvas.release.sig.v1\n`, with ML-DSA-65 context
+      `canvas-release-v1`, signed by the same hybrid Ed25519 + ML-DSA-65
+      helpers as artifacts (separate domain/context). `sign_release_manifest` /
+      `sign_release_manifest_file`; `verify_release_manifest_with_trust`
+      re-hashes every file, verifies every signature, and with trusted signers
+      requires a valid hybrid signature from a listed signer (`--classical-only`
+      and unsigned releases never satisfy trust).
+    - CLI `release manifest --version <V> --out <FILE> --file <PATH>...`,
+      `release sign --manifest <FILE> ...` (same key sources as `artifact sign`),
+      `release verify --manifest <FILE> [--trusted-signers <FILE>]`, and
+      `release inspect --manifest <FILE> [--json]`.
+    - `fuzz/` cargo-fuzz crate with targets `graph_json`, `proof_json`,
+      `wasm_validate`, `ccl_parse`, `core_json`; target bodies live in
+      `src/fuzz.rs` and are smoke-tested by `cargo test`.
+    - Tests: `tests/release_tests.rs` (4 tests) and a `fuzz::tests` unit smoke
+      test. Docs: `docs/reference/releases.md`, `fuzz/README.md`, CLI/API docs.
+13. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
 

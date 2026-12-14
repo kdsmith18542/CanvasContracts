@@ -24,6 +24,10 @@ use canvas_contracts::{
     info as lib_info, init,
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
     nodes::{builtin_node_definitions, NodeRegistry},
+    release::{
+        build_release_manifest, sign_release_manifest_file, verify_release_manifest_with_trust,
+        ReleaseManifest,
+    },
     types::{ExecutionContext, VisualGraph},
     validation::{baals_wasm_v1_profile, inspect_wasm, print_wat, validate_wasm_against_profile},
 };
@@ -165,6 +169,74 @@ enum Commands {
     Ccl {
         #[command(subcommand)]
         action: CclCommands,
+    },
+
+    /// Create, sign, verify and inspect signed release manifests
+    Release {
+        #[command(subcommand)]
+        action: ReleaseCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommands {
+    /// Hash release files and write a `canvas.release.v1` manifest
+    Manifest {
+        /// Release version (for example 0.1.0)
+        #[arg(long)]
+        version: String,
+        /// Release name
+        #[arg(long, default_value = "canvas-contracts")]
+        name: String,
+        /// Optional target label (for example x86_64-unknown-linux-gnu)
+        #[arg(long)]
+        target: Option<String>,
+        /// Output manifest file path; release files must be inside its directory
+        #[arg(short, long)]
+        out: String,
+        /// Release file to include (repeatable, must be inside the manifest directory)
+        #[arg(long = "file", required = true)]
+        files: Vec<String>,
+    },
+    /// Sign a release manifest with Ed25519 + ML-DSA-65 (hybrid)
+    Sign {
+        /// Path to the release manifest JSON
+        #[arg(short, long)]
+        manifest: String,
+        /// Environment variable name containing a hex Ed25519 signing key
+        #[arg(long)]
+        key_env: Option<String>,
+        /// File (mode 600) containing a hex Ed25519 signing key
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Environment variable name containing a hex ML-DSA-65 seed (32 bytes)
+        #[arg(long)]
+        pq_key_env: Option<String>,
+        /// File (mode 600) containing a hex ML-DSA-65 seed (32 bytes)
+        #[arg(long)]
+        pq_key_file: Option<String>,
+        /// Sign with Ed25519 only. Such signatures never satisfy a trust policy.
+        #[arg(long, default_value_t = false)]
+        classical_only: bool,
+    },
+    /// Verify release file hashes and manifest signatures
+    Verify {
+        /// Path to the release manifest JSON
+        #[arg(short, long)]
+        manifest: String,
+        /// Trusted signers file; when given (or CANVAS_TRUSTED_SIGNERS is set),
+        /// a valid Ed25519 + ML-DSA-65 signature from one of them is required
+        #[arg(long)]
+        trusted_signers: Option<String>,
+    },
+    /// Print release manifest details
+    Inspect {
+        /// Path to the release manifest JSON
+        #[arg(short, long)]
+        manifest: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -497,6 +569,40 @@ fn main() -> CanvasResult<()> {
             }
         },
 
+        Some(Commands::Release { action }) => match action {
+            ReleaseCommands::Manifest {
+                version,
+                name,
+                target,
+                out,
+                files,
+            } => release_manifest(version, name, target.as_deref(), out, files)?,
+            ReleaseCommands::Sign {
+                manifest,
+                key_env,
+                key_file,
+                pq_key_env,
+                pq_key_file,
+                classical_only,
+            } => release_sign(
+                manifest,
+                SigningKeySource {
+                    env: key_env.as_deref(),
+                    file: key_file.as_deref(),
+                },
+                SigningKeySource {
+                    env: pq_key_env.as_deref(),
+                    file: pq_key_file.as_deref(),
+                },
+                *classical_only,
+            )?,
+            ReleaseCommands::Verify {
+                manifest,
+                trusted_signers,
+            } => release_verify(manifest, trusted_signers.as_deref())?,
+            ReleaseCommands::Inspect { manifest, json } => release_inspect(manifest, *json)?,
+        },
+
         None => {
             // Default: start the visual editor
             start_editor(3000, "localhost", &config_manager)?
@@ -751,9 +857,37 @@ fn sign_artifact(
     ml_dsa_65: SigningKeySource<'_>,
     classical_only: bool,
 ) -> CanvasResult<()> {
+    let (ed25519_hex, pq_hex) = resolve_signing_keys(ed25519, ml_dsa_65, classical_only)?;
+    let (sig, report_sig) = sign_artifact_bundle(
+        std::path::Path::new(manifest),
+        &ed25519_hex,
+        pq_hex.as_deref(),
+    )?;
+    info!("Artifact manifest signed successfully");
+    info!("Algorithm: {}", sig.algorithm);
+    info!("Ed25519 public key: {}", sig.public_key);
+    if let Some(pq_public_key) = &sig.pq_public_key {
+        info!(
+            "ML-DSA-65 public key: {}...",
+            &pq_public_key[..32.min(pq_public_key.len())]
+        );
+    }
+    info!(
+        "Signed safety-report.json -> {} ({})",
+        canvas_contracts::artifact::SAFETY_REPORT_SIG_FILE,
+        report_sig.algorithm
+    );
+    Ok(())
+}
+
+fn resolve_signing_keys(
+    ed25519: SigningKeySource<'_>,
+    ml_dsa_65: SigningKeySource<'_>,
+    classical_only: bool,
+) -> CanvasResult<(String, Option<String>)> {
     let ed25519_hex =
         resolve_signing_key_hex(&ed25519, "--key-env or --key-file")?.ok_or_else(|| {
-            CanvasError::Config("Provide --key-env or --key-file to sign manifest".to_string())
+            CanvasError::Config("Provide --key-env or --key-file to sign".to_string())
         })?;
     let pq_hex = resolve_signing_key_hex(&ml_dsa_65, "--pq-key-env or --pq-key-file")?;
     let pq_hex =
@@ -775,12 +909,50 @@ fn sign_artifact(
                     .to_string(),
             )),
         };
-    let (sig, report_sig) = sign_artifact_bundle(
+    Ok((ed25519_hex, pq_hex))
+}
+
+fn release_manifest(
+    version: &str,
+    name: &str,
+    target: Option<&str>,
+    out: &str,
+    files: &[String],
+) -> CanvasResult<()> {
+    let out_path = std::path::PathBuf::from(out);
+    let file_paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
+    let manifest = build_release_manifest(
+        &out_path,
+        name,
+        version,
+        target.map(str::to_string),
+        &file_paths,
+    )?;
+    manifest.write_to_path(&out_path)?;
+    info!("Release manifest written to {}", out_path.display());
+    info!("Release: {} {}", manifest.name, manifest.version);
+    for file in &manifest.files {
+        info!(
+            "  {} ({} bytes, {})",
+            file.path, file.size_bytes, file.sha256
+        );
+    }
+    Ok(())
+}
+
+fn release_sign(
+    manifest: &str,
+    ed25519: SigningKeySource<'_>,
+    ml_dsa_65: SigningKeySource<'_>,
+    classical_only: bool,
+) -> CanvasResult<()> {
+    let (ed25519_hex, pq_hex) = resolve_signing_keys(ed25519, ml_dsa_65, classical_only)?;
+    let sig = sign_release_manifest_file(
         std::path::Path::new(manifest),
         &ed25519_hex,
         pq_hex.as_deref(),
     )?;
-    info!("Artifact manifest signed successfully");
+    info!("Release manifest signed successfully: {}", manifest);
     info!("Algorithm: {}", sig.algorithm);
     info!("Ed25519 public key: {}", sig.public_key);
     if let Some(pq_public_key) = &sig.pq_public_key {
@@ -789,11 +961,38 @@ fn sign_artifact(
             &pq_public_key[..32.min(pq_public_key.len())]
         );
     }
-    info!(
-        "Signed safety-report.json -> {} ({})",
-        canvas_contracts::artifact::SAFETY_REPORT_SIG_FILE,
-        report_sig.algorithm
-    );
+    Ok(())
+}
+
+fn release_verify(manifest: &str, trusted_signers: Option<&str>) -> CanvasResult<()> {
+    info!("Verifying release manifest {}", manifest);
+    let trust = load_trusted_signers(trusted_signers)?;
+    let result =
+        verify_release_manifest_with_trust(std::path::Path::new(manifest), trust.as_ref())?;
+    info!("Release: {} {}", result.name, result.version);
+    info!("Files checked: {}", result.files_checked);
+    report_signature_check(&result.signatures);
+    Ok(())
+}
+
+fn release_inspect(manifest: &str, as_json: bool) -> CanvasResult<()> {
+    let parsed = ReleaseManifest::read_from_path(std::path::Path::new(manifest))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&parsed)?);
+        return Ok(());
+    }
+    info!("Release manifest schema: {}", parsed.schema);
+    info!("Release: {} {}", parsed.name, parsed.version);
+    if let Some(target) = &parsed.target {
+        info!("Target: {}", target);
+    }
+    for file in &parsed.files {
+        info!(
+            "  {} ({} bytes, {})",
+            file.path, file.size_bytes, file.sha256
+        );
+    }
+    info!("Signatures: {}", parsed.signatures.len());
     Ok(())
 }
 

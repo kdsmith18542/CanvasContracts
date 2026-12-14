@@ -228,7 +228,7 @@ fn verify_ml_dsa_65(
     }
 }
 
-fn make_signature_entry(
+pub(crate) fn make_signature_entry(
     payload: &[u8],
     ed25519_key: &ed25519_dalek::SigningKey,
     pq_key: Option<&PqSigningKey>,
@@ -439,7 +439,7 @@ pub struct SignatureCheck {
     pub trusted_signers: Vec<String>,
 }
 
-fn verify_signature_entries(
+pub(crate) fn verify_signature_entries(
     payload: &[u8],
     entries: &[SignatureEntry],
     trust: Option<&TrustedSigners>,
