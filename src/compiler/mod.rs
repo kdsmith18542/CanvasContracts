@@ -2,7 +2,7 @@
 
 mod ast;
 mod executor;
-mod graph_ir;
+pub mod graph_ir;
 mod validator;
 mod wasm_gen;
 
