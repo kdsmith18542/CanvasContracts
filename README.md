@@ -18,12 +18,13 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 - **Graph simulation**: Execute graphs via toposort data-flow engine before deployment
 - **Real WASM compilation**: `wasm-encoder` produces valid, input-dependent WASM bytecode; wasmtime-validated
 - **Wasmtime runtime**: Sandboxed execution with fuel-based gas metering; host functions for BaaLS storage
-- **BaaLS integration**: `BaalsClient` trait with Mock + HTTP client (real BaaLS REST API); Ed25519 signing
+- **BaaLS integration**: compiled contracts use the BaaLS node's `env` host functions and entry point; HTTP client for the BaaLS REST API (the in-memory mock is used only when `baals.node_url = "mock"` or `development.mock_baals = true`)
+- **Post-quantum signing**: artifact manifests are signed with Ed25519 + ML-DSA-65 (FIPS 204) together; `--trusted-signers` pins who may sign
 - **Artifact pipeline**: `artifact build/verify/sign/inspect`, runtime profile checks, WIT hashing, safety reports
 - **Archive integration**: ChronoNode archive submit + content-hash verification + manifest archive writeback
 - **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor
 - **Debugger**: Breakpoints, step-through, wired to GraphExecutor
-- **DormancyOracle**: Resurgence Protocol oracle graph validates and simulates end-to-end
+- **DormancyOracle**: Resurgence Protocol oracle graph validates and simulates with `simulate --graph`. It can't be compiled for BaaLS yet: proof decoding, signature checks, ChronoNode and Resurgence calls have no BaaLS host function the compiler can target
 
 ## Quick Start
 
@@ -51,10 +52,13 @@ cargo test
 canvas-contracts validate --input graph.json
 canvas-contracts simulate --graph tests/fixtures/simple_arithmetic.json
 canvas-contracts compile --input graph.json --output out.wasm
-canvas-contracts artifact build --input tests/fixtures/dormancy_oracle.json --out dist/contracts/DormancyOracle
-canvas-contracts artifact verify --manifest dist/contracts/DormancyOracle/canvas.contract.json
-canvas-contracts deploy --manifest dist/contracts/DormancyOracle/canvas.contract.json --key my-key --args '{}'
-canvas-contracts archive submit --bundle DormancyOracle.canvasbundle.tar.zst --chrononode-url https://chrono.local --manifest dist/contracts/DormancyOracle/canvas.contract.json
+canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW
+canvas-contracts artifact keygen --name release --out-dir keys      # ed25519.key, ml-dsa-65.key (600), signer.json
+canvas-contracts artifact sign --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json --trusted-signers keys/signer.json
+canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key deployer.key --trusted-signers keys/signer.json
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.local --manifest dist/contracts/StorageRW/canvas.contract.json
 
 # Frontend
 cd frontend
