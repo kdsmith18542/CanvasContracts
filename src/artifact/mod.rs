@@ -18,6 +18,7 @@ use crate::{
     compiler::Compiler,
     config::Config,
     error::{CanvasError, CanvasResult},
+    node_packs::{resolve_lock_for_graph, NodePackLock, NodePackRegistry},
     types::VisualGraph,
     validation::{baals_wasm_v1_profile, validate_wasm_against_profile},
     wasm::WasmRuntime,
@@ -38,7 +39,6 @@ use self::{
 const DEFAULT_WIT_PACKAGE: &str = "baals:contract@1.0.0";
 const MAX_MEMORY_PAGES: u32 = 16;
 const DEFAULT_FUEL: u64 = 1_000_000;
-const DEFAULT_NODE_PACK_LOCK_SCHEMA: &str = "canvas.nodepack.lock.v1";
 const REPO_WIT_DIR: &str = "wit/baals-contract-v1";
 
 const DEFAULT_WIT_FILES: &[(&str, &str)] = &[
@@ -176,7 +176,8 @@ pub fn build_artifact_bundle(
 
     let graph_json = serde_json::to_string_pretty(graph).map_err(CanvasError::Serialization)?;
     let canonical_graph = canonical_graph_json(graph)?;
-    let node_pack_lock_json = default_node_pack_lock_json();
+    let node_pack_lock = resolve_lock_for_graph(graph)?;
+    let node_pack_lock_json = node_pack_lock.canonical_value()?;
     let abi_value = serde_json::to_value(&compilation.abi).map_err(CanvasError::Serialization)?;
     let canonical_abi_value = canonicalize_json_value(&abi_value);
 
@@ -357,6 +358,8 @@ pub fn verify_artifact_manifest_with_trust(
         &std::fs::read_to_string(&node_pack_lock_path).map_err(CanvasError::Io)?,
     )
     .map_err(CanvasError::Serialization)?;
+    let node_pack_lock: NodePackLock =
+        serde_json::from_value(node_pack_value.clone()).map_err(CanvasError::Serialization)?;
     let node_pack_lock_hash = hash_value_prefixed(&canonicalize_json_value(&node_pack_value))?;
 
     let wit_hash = hash_wit_directory(&wit_dir)?;
@@ -392,6 +395,8 @@ pub fn verify_artifact_manifest_with_trust(
             manifest.source.node_pack_lock_hash, node_pack_lock_hash
         )));
     }
+
+    NodePackRegistry::official()?.validate_lock(&node_pack_lock)?;
 
     if wit_hash != manifest.abi.wit_hash {
         return Err(CanvasError::Validation(format!(
@@ -449,13 +454,6 @@ pub fn inspect_artifact_manifest(manifest_path: &Path) -> CanvasResult<ContractM
     ContractManifest::read_from_path(manifest_path)
 }
 
-fn default_node_pack_lock_json() -> serde_json::Value {
-    serde_json::json!({
-        "schema": DEFAULT_NODE_PACK_LOCK_SCHEMA,
-        "packs": []
-    })
-}
-
 fn write_default_wit_files(wit_dir: &Path) -> CanvasResult<()> {
     std::fs::create_dir_all(wit_dir).map_err(CanvasError::Io)?;
     for (name, bytes) in load_wit_files()? {
@@ -491,6 +489,24 @@ fn hash_wit_directory(wit_dir: &Path) -> CanvasResult<String> {
         files.push((name, bytes));
     }
     hash_named_files(&files)
+}
+
+/// Canonicalizes WIT file bytes to LF line endings. Git's `core.autocrlf` and
+/// other tooling can leave CRLF in checked-out sources; artifact hashes must
+/// not depend on the platform's line-ending convention.
+fn normalize_wit_line_endings(bytes: Vec<u8>) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            i += 2;
+            continue;
+        }
+        normalized.push(bytes[i]);
+        i += 1;
+    }
+    normalized
 }
 
 fn hash_named_files(files: &[(String, Vec<u8>)]) -> CanvasResult<String> {
@@ -530,7 +546,9 @@ fn load_wit_files() -> CanvasResult<Vec<(String, Vec<u8>)>> {
                     )
                 })?
                 .to_string();
-            files.push((name, std::fs::read(entry.path()).map_err(CanvasError::Io)?));
+            let bytes =
+                normalize_wit_line_endings(std::fs::read(entry.path()).map_err(CanvasError::Io)?);
+            files.push((name, bytes));
         }
         if !files.is_empty() {
             return Ok(files);
@@ -539,7 +557,10 @@ fn load_wit_files() -> CanvasResult<Vec<(String, Vec<u8>)>> {
 
     let mut fallback = Vec::with_capacity(DEFAULT_WIT_FILES.len());
     for (name, content) in DEFAULT_WIT_FILES {
-        fallback.push((name.to_string(), content.as_bytes().to_vec()));
+        fallback.push((
+            name.to_string(),
+            normalize_wit_line_endings(content.as_bytes().to_vec()),
+        ));
     }
     Ok(fallback)
 }
@@ -591,6 +612,25 @@ mod tests {
         module.section(&codes);
 
         module.finish()
+    }
+
+    #[test]
+    fn wit_files_are_loaded_with_lf_line_endings() {
+        for (name, bytes) in load_wit_files().unwrap() {
+            assert!(
+                !bytes.windows(2).any(|window| window == b"\r\n"),
+                "{} still contains CRLF after loading",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_wit_line_endings_converts_crlf_only() {
+        assert_eq!(
+            normalize_wit_line_endings(b"a\r\nb\nc\r\n".to_vec()),
+            b"a\nb\nc\n".to_vec()
+        );
     }
 
     #[test]

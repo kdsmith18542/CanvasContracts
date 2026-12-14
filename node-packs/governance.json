@@ -1,0 +1,16 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/governance",
+  "version": "1.0.0",
+  "description": "Governance activity and dormancy nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "CheckGovernanceDormancy",
+      "category": "Resurgence",
+      "gas": 100,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}

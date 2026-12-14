@@ -1,0 +1,72 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/baals-runtime",
+  "version": "1.0.0",
+  "description": "BaaLS runtime context, events, revert, cross-contract call and value transfer nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "GetSender",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_get_sender"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "GetContractId",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_get_contract_id"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "GetBlockTimestamp",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_get_block_timestamp"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "GetBlockHeight",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_get_block_index"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "EmitEvent",
+      "category": "BaaLS Runtime",
+      "gas": 50,
+      "imports": ["env.baals_emit_event"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Revert",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_revert"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "CallContract",
+      "category": "BaaLS Runtime",
+      "gas": 500,
+      "imports": ["env.baals_call_contract"],
+      "security": { "read_only": false, "requires_auth_guard": true }
+    },
+    {
+      "type": "ReadCallResult",
+      "category": "BaaLS Runtime",
+      "gas": 10,
+      "imports": ["env.baals_read_call_result"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "TransferValue",
+      "category": "BaaLS Runtime",
+      "gas": 150,
+      "imports": [],
+      "security": { "read_only": false, "requires_auth_guard": true }
+    }
+  ]
+}

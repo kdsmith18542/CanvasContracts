@@ -1,0 +1,3 @@
+# Check out and store text files with LF so byte-hashed inputs (e.g. WIT
+# sources and golden artifact fixtures) are identical on Windows, macOS and Linux.
+* text=auto eol=lf

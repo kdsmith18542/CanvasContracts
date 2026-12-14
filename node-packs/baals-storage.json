@@ -1,0 +1,23 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/baals-storage",
+  "version": "1.0.0",
+  "description": "BaaLS contract storage read/write nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "ReadStorage",
+      "category": "State",
+      "gas": 100,
+      "imports": ["env.baals_storage_read"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "WriteStorage",
+      "category": "State",
+      "gas": 200,
+      "imports": ["env.baals_storage_write"],
+      "security": { "read_only": false, "requires_auth_guard": true }
+    }
+  ]
+}

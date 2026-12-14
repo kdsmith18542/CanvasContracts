@@ -28,6 +28,21 @@ pub struct WitValidationReport {
     pub errors: Vec<String>,
 }
 
+fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            i += 2;
+            continue;
+        }
+        normalized.push(bytes[i]);
+        i += 1;
+    }
+    normalized
+}
+
 pub fn generate_wit_package(out_dir: &Path) -> CanvasResult<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir).map_err(CanvasError::Io)?;
 
@@ -49,7 +64,10 @@ pub fn generate_wit_package(out_dir: &Path) -> CanvasResult<Vec<PathBuf>> {
             )));
         }
         let dest = out_dir.join(file);
-        std::fs::copy(&src, &dest).map_err(CanvasError::Io)?;
+        // Normalize to LF so generated WIT packages and their hashes are
+        // identical regardless of the checkout's line-ending settings.
+        let bytes = std::fs::read(&src).map_err(CanvasError::Io)?;
+        std::fs::write(&dest, normalize_line_endings(&bytes)).map_err(CanvasError::Io)?;
         written.push(dest);
     }
 

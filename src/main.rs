@@ -21,6 +21,7 @@ use canvas_contracts::{
     config::ConfigManager,
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
+    node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
     nodes::{builtin_node_definitions, NodeRegistry},
     types::{ExecutionContext, VisualGraph},
     validation::{baals_wasm_v1_profile, inspect_wasm, print_wat, validate_wasm_against_profile},
@@ -152,6 +153,12 @@ enum Commands {
         #[command(subcommand)]
         action: ArchiveCommands,
     },
+
+    /// Inspect, validate and resolve node packs
+    Nodepack {
+        #[command(subcommand)]
+        action: NodepackCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -261,6 +268,31 @@ enum WitCommands {
         /// WIT directory to validate
         #[arg(short, long)]
         wit: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodepackCommands {
+    /// List the official node packs
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Validate a node-pack manifest file
+    Validate {
+        /// Node-pack manifest JSON file
+        #[arg(short, long)]
+        manifest: String,
+    },
+    /// Resolve node packs for a graph and emit its lock file
+    Lock {
+        /// Input graph file
+        #[arg(short, long)]
+        input: String,
+        /// Optional path to write node-pack.lock; prints to stdout when omitted
+        #[arg(short, long)]
+        out: Option<String>,
     },
 }
 
@@ -421,12 +453,110 @@ fn main() -> CanvasResult<()> {
             }
         },
 
+        Some(Commands::Nodepack { action }) => match action {
+            NodepackCommands::List { json } => nodepack_list(*json)?,
+            NodepackCommands::Validate { manifest } => nodepack_validate(manifest)?,
+            NodepackCommands::Lock { input, out } => {
+                nodepack_lock(input, out.as_deref())?;
+            }
+        },
+
         None => {
             // Default: start the visual editor
             start_editor(3000, "localhost", &config_manager)?
         }
     }
 
+    Ok(())
+}
+
+fn nodepack_list(json: bool) -> CanvasResult<()> {
+    let registry = NodePackRegistry::official()?;
+    if json {
+        let packs: Vec<serde_json::Value> = registry
+            .packs()
+            .iter()
+            .map(|pack| {
+                serde_json::json!({
+                    "name": pack.manifest.name,
+                    "version": pack.manifest.version,
+                    "description": pack.manifest.description,
+                    "manifest_hash": pack.manifest_hash,
+                    "nodes": pack.manifest.nodes.iter().map(|node| node.node_type.clone()).collect::<Vec<_>>(),
+                    "security": pack.security,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&packs)?);
+        return Ok(());
+    }
+
+    for pack in registry.packs() {
+        info!(
+            "{} v{} - {}",
+            pack.manifest.name, pack.manifest.version, pack.manifest.description
+        );
+        info!("  manifest hash: {}", pack.manifest_hash);
+        info!(
+            "  nodes ({}): {}",
+            pack.manifest.nodes.len(),
+            pack.manifest
+                .nodes
+                .iter()
+                .map(|node| node.node_type.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        info!(
+            "  security: {} read-only, {} state-changing, auth guard required for: {}",
+            pack.security.read_only_nodes,
+            pack.security.state_changing_nodes,
+            pack.security.nodes_requiring_auth_guard.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn nodepack_validate(manifest_path: &str) -> CanvasResult<()> {
+    let manifest = NodePackManifest::from_path(std::path::Path::new(manifest_path))?;
+    let registry = NodePackRegistry::from_manifests(vec![manifest])?;
+    let pack = &registry.packs()[0];
+    info!(
+        "Node pack '{}' v{} is valid",
+        pack.manifest.name, pack.manifest.version
+    );
+    info!("Manifest hash: {}", pack.manifest_hash);
+    info!(
+        "Nodes: {} ({} read-only, {} state-changing)",
+        pack.security.total_nodes,
+        pack.security.read_only_nodes,
+        pack.security.state_changing_nodes
+    );
+    info!("Host imports: {}", pack.security.host_imports.join(", "));
+    Ok(())
+}
+
+fn nodepack_lock(input: &str, out: Option<&str>) -> CanvasResult<()> {
+    let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let graph: VisualGraph =
+        serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
+    let lock = resolve_lock_for_graph(&graph)?;
+    let json = serde_json::to_string_pretty(&lock.canonical_value()?)?;
+
+    if let Some(out_path) = out {
+        std::fs::write(out_path, format!("{}\n", json)).map_err(CanvasError::Io)?;
+        info!("Wrote node-pack lock to {}", out_path);
+    } else {
+        println!("{}", json);
+    }
+
+    info!("Node-pack lock hash: {}", lock.hash()?);
+    for entry in &lock.packs {
+        info!(
+            "  {} v{} ({})",
+            entry.name, entry.version, entry.manifest_hash
+        );
+    }
     Ok(())
 }
 

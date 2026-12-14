@@ -86,6 +86,15 @@ export class TauriService {
         }
     }
 
+    static async getNodePacks(): Promise<NodePackSummary[]> {
+        try {
+            const result = await invoke('get_node_packs')
+            return result as NodePackSummary[]
+        } catch (error) {
+            throw new Error(`Failed to load node packs: ${error}`)
+        }
+    }
+
     static async debugStart(graph: VisualGraph): Promise<DebugState> {
         try {
             const result = await invoke('debug_start', { graph })
@@ -164,6 +173,23 @@ export class TauriService {
             throw new Error(`Audit bundle export failed: ${error}`)
         }
     }
+}
+
+export interface NodePackSecuritySummary {
+    total_nodes: number
+    read_only_nodes: number
+    state_changing_nodes: number
+    nodes_requiring_auth_guard: string[]
+    host_imports: string[]
+}
+
+export interface NodePackSummary {
+    name: string
+    version: string
+    description: string
+    manifest_hash: string
+    nodes: string[]
+    security: NodePackSecuritySummary
 }
 
 export interface DeployResult {

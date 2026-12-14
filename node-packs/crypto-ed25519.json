@@ -1,0 +1,23 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/crypto-ed25519",
+  "version": "1.0.0",
+  "description": "Ed25519 signature verification and SHA-256 hashing nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "VerifySignature",
+      "category": "Crypto",
+      "gas": 100,
+      "imports": ["env.baals_verify_signature"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "HashSha256",
+      "category": "BaaLS Runtime",
+      "gas": 100,
+      "imports": ["env.baals_hash_sha256"],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}

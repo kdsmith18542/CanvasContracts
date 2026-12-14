@@ -178,6 +178,39 @@ struct PortInfo {
     required: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct NodePackSummary {
+    name: String,
+    version: String,
+    description: String,
+    manifest_hash: String,
+    nodes: Vec<String>,
+    security: canvas_contracts::node_packs::NodePackSecurityMetadata,
+}
+
+#[tauri::command]
+async fn get_node_packs() -> Result<Vec<NodePackSummary>, String> {
+    let registry = canvas_contracts::node_packs::NodePackRegistry::official()
+        .map_err(|e| e.to_string())?;
+    Ok(registry
+        .packs()
+        .iter()
+        .map(|pack| NodePackSummary {
+            name: pack.manifest.name.clone(),
+            version: pack.manifest.version.clone(),
+            description: pack.manifest.description.clone(),
+            manifest_hash: pack.manifest_hash.clone(),
+            nodes: pack
+                .manifest
+                .nodes
+                .iter()
+                .map(|node| node.node_type.clone())
+                .collect(),
+            security: pack.security.clone(),
+        })
+        .collect())
+}
+
 #[tauri::command]
 async fn get_node_definitions() -> Result<Vec<NodeDefinitionResponse>, String> {
     let definitions = builtin_node_definitions();
@@ -232,6 +265,7 @@ fn main() {
             compile_contract,
             validate_graph,
             get_node_definitions,
+            get_node_packs,
             deploy_contract,
             debug_start,
             debug_step,

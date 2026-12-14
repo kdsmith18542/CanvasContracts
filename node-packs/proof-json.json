@@ -1,0 +1,16 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/proof-json",
+  "version": "1.0.0",
+  "description": "JSON proof decoding nodes for evidence payloads",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "DecodeProof",
+      "category": "Crypto",
+      "gas": 50,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}
