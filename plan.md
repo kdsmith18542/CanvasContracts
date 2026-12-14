@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock`; CoreIR-lowerable graphs emit `core.cbor` and a deterministic `core_ir` safety-report section, the Lean `core_cli` check runs when available (`core-check.json` bound by `manifest.validation.core_check_hash`), `artifact verify` re-derives CoreIR and validates both files; unsupported graphs record `not_lowerable` + reason |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 66 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; typed storage maps (`uint`/`asset` amount maps accumulate; `text`/`bool`/`bytes`/`int` scalar maps overwrite and return typed defaults) across Rust interpreter, Lean semantics, differential snapshots, CCL and graph lowering; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow, `AllTypes`, `StorageValues`, `Branch` (`if`/`else`) and `Messaging` (value-less and inline-asset sends) that pass the Lean checker; run-time `Stmt::If` across Rust/Lean interpreter, Lean checker branch rules, differential, CCL and graph lowering; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true`, `branching_false` and synthetic constant-`If`/read-add/scalar-storage/dynamic-boolean-`If` graphs with GraphExecutor fidelity and Lean checker acceptance, plus `GetSender`/`CallContract`/`TransferValue` graphs to `CallerAddress` and queued messages verified through the CoreIR interpreter, Lean checker and CCL round-trip, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; `artifact build` emits `core.cbor` and runs the Lean checker for lowerable graphs (item 11); specs/limits/`when` guards, remaining graph nodes (crypto/proof, system access, logic nodes) and the Lean rule proofs not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 74 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; typed storage maps (`uint`/`asset` amount maps accumulate; `text`/`bool`/`bytes`/`int` scalar maps overwrite and return typed defaults) across Rust interpreter, Lean semantics, differential snapshots, CCL and graph lowering; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow, `AllTypes`, `StorageValues`, `Branch` (`if`/`else`), `Messaging` (value-less and inline-asset sends) and `Logic` (`&&`/`||`/`!`) that pass the Lean checker; eager boolean `And`/`Or`/`Not` across Rust/Lean interpreter, Lean checker, differential, CCL expressions and graph lowering; run-time `Stmt::If` across Rust/Lean interpreter, Lean checker branch rules, differential, CCL and graph lowering; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true`, `branching_false` and synthetic constant-`If`/read-add/scalar-storage/dynamic-boolean-`If`/boolean-logic-`And`/`Or`/`Not` graphs with GraphExecutor fidelity and Lean checker acceptance, plus `GetSender`/`CallContract`/`TransferValue` graphs to `CallerAddress` and queued messages verified through the CoreIR interpreter, Lean checker and CCL round-trip, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; `artifact build` emits `core.cbor` and runs the Lean checker for lowerable graphs (item 11); specs/limits/`when` guards, remaining graph nodes (crypto/proof, system access) and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Signed releases | ✅ `canvas.release.v1` manifests (`src/release.rs`, `docs/reference/releases.md`): files under the release directory hashed (size + `sha256:`), sorted, POSIX-relative path confinement, hybrid Ed25519 + ML-DSA-65 signatures with release domain/context separation (`canvas.release.sig.v1`), trusted-signer verification, CLI `release manifest/sign/verify/inspect`; `tests/release_tests.rs` (4 tests incl. CLI round trip and tamper/trust refusal) |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
@@ -40,7 +40,7 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 340 tests passing
+cargo test --jobs 2                 # 346 tests passing
 cargo test --test hardening_property_tests   # proptest + deterministic mutation fuzz
 cargo test --test malicious_wasm_tests       # malicious WASM corpus
 cargo test --test artifact_coreir_tests      # artifact CoreIR emission + Lean checker/verify
@@ -344,10 +344,10 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       migration (`if v0 { ... } else { ... }`). Non-boolean conditions, merges
       at non-`End` nodes and value-producing branch nodes are refused.
     - Differential `conditional` scenario (4 calls; 62 total before item 15)
-      agrees between Rust and Lean; tests: `lean_differential_tests` (12),
-      `ccl_text_tests` (15), `graph_lowering_tests` (24), `lean_checker_tests`
-      (4); `lake build` clean. Remaining: merging branches with value results,
-      logic nodes, and the crypto/proof/system graph node families.
+      agrees between Rust and Lean; tests: `lean_differential_tests` (14),
+      `ccl_text_tests` (16), `graph_lowering_tests` (27), `lean_checker_tests`
+      (4); `lake build` clean. Remaining: merging branches with value results
+      and the crypto/proof/system graph node families.
 15. **Message node family (`GetSender`, `CallContract`, `TransferValue`)** — done:
     - `GetSender` lowers to `bind vN = CallerAddress` with CoreType `Address`;
       a note records that GraphExecutor falls back to the zero address while
@@ -369,12 +369,37 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       round-trip all variants, multiple sends, and inline amounts while keeping
       linear sends unchanged; `core_to_text` round-trips `Messaging`.
     - Differential `messages` scenario (`ping`, `pay`, `pay_sender`, `bad_pay`;
-      4 calls, 66 total) agrees between Rust and Lean, including atomic abort
-      on a send amount type mismatch. Tests: `lean_differential_tests` (12),
-      `ccl_text_tests` (15), `graph_lowering_tests` (24); 340 tests total.
-      Remaining: crypto/proof/system nodes, logic `And`/`Or`/`Not`, and
-      merging/value-producing dynamic branches.
-16. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
+      4 calls, 66 total at that point) agrees between Rust and Lean, including
+      atomic abort on a send amount type mismatch. Tests:
+      `lean_differential_tests` (14), `ccl_text_tests` (16),
+      `graph_lowering_tests` (27); 346 tests total. Remaining: crypto/proof/
+      system nodes and merging/value-producing dynamic branches.
+16. **Logic node family (`And`, `Or`, `Not`)** — done:
+    - CoreIR `ExprKind::And { left, right }` / `Or { left, right }` (CBOR tags
+      `and`/`or`, JSON `"and"`/`"or"`) alongside `Not`; Rust interpreter and
+      Lean `Semantics` evaluate both operands eagerly, combine booleans, and
+      abort with `type_mismatch` (`expected: "bool"`, left checked before
+      right) on non-boolean operands. Lean `Checker`/`Differential` decode the
+      new CBOR/JSON forms and count operand uses; `Logic` contract is accepted
+      by the Lean checker.
+    - CCL expressions add `&&` and `||` with precedence `||` < `&&` <
+      comparisons < `+ -` < `* / %` < unary `!` (left-associative, canonical
+      parentheses, `core_to_text` self-checked round-trip); `AllTypes` and
+      `Logic` contracts cover truth tables, precedence, eager right-operand
+      type abort and non-boolean `type_mismatch` aborts.
+    - Graph lowering converts `And`/`Or`/`Not` from boolean properties or
+      connected boolean values (`ReadStorage` of `Map<text, bool>`, logic
+      chains, dynamic `If` conditions) to eager `ExprKind::And`/`Or`/`Not`
+      binds with `CoreType::Bool`, GraphExecutor fidelity, Lean checker
+      acceptance and CCL migration; non-boolean/string/missing inputs and logic
+      nodes inside dynamic branches are refused with reasons.
+    - Differential `logic` scenario (8 calls: `ops` truth table, `bad_and`,
+      `bad_or`, `bad_not`, `eager_or`; 74 total) agrees between Rust and Lean.
+      Tests: `lean_differential_tests` (14), `ccl_text_tests` (16),
+      `graph_lowering_tests` (27), `lean_checker_tests` (4); 346 total.
+      Remaining: crypto/proof/system nodes, merging/value-producing dynamic
+      branches, specs/limits, Lean rule proofs and the CoreIR WASM back end.
+17. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
 

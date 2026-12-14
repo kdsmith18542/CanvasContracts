@@ -360,6 +360,34 @@ impl HandlerConverter<'_> {
                     None,
                 ))
             }
+            ExprKind::And { left, right } => {
+                let left_expr = self.operand_expr(left)?;
+                self.consume_operand(left, "`&&` operand")?;
+                let right_expr = self.operand_expr(right)?;
+                self.consume_operand(right, "`&&` operand")?;
+                Ok((
+                    Expr::And {
+                        left: Box::new(left_expr),
+                        right: Box::new(right_expr),
+                    },
+                    false,
+                    None,
+                ))
+            }
+            ExprKind::Or { left, right } => {
+                let left_expr = self.operand_expr(left)?;
+                self.consume_operand(left, "`||` operand")?;
+                let right_expr = self.operand_expr(right)?;
+                self.consume_operand(right, "`||` operand")?;
+                Ok((
+                    Expr::Or {
+                        left: Box::new(left_expr),
+                        right: Box::new(right_expr),
+                    },
+                    false,
+                    None,
+                ))
+            }
             ExprKind::Not { operand } => {
                 let inner = self.operand_expr(operand)?;
                 self.consume_operand(operand, "`!` operand")?;

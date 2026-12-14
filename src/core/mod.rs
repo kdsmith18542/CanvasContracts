@@ -654,6 +654,14 @@ pub enum ExprKind {
         left: Operand,
         right: Operand,
     },
+    And {
+        left: Operand,
+        right: Operand,
+    },
+    Or {
+        left: Operand,
+        right: Operand,
+    },
     Not {
         operand: Operand,
     },
@@ -702,6 +710,16 @@ impl ExprKind {
             ExprKind::Compare { op, left, right } => Cbor::Array(vec![
                 Cbor::Text("compare".to_string()),
                 Cbor::Text(op.as_str().to_string()),
+                left.to_cbor(),
+                right.to_cbor(),
+            ]),
+            ExprKind::And { left, right } => Cbor::Array(vec![
+                Cbor::Text("and".to_string()),
+                left.to_cbor(),
+                right.to_cbor(),
+            ]),
+            ExprKind::Or { left, right } => Cbor::Array(vec![
+                Cbor::Text("or".to_string()),
                 left.to_cbor(),
                 right.to_cbor(),
             ]),

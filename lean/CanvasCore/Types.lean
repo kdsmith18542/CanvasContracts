@@ -99,6 +99,8 @@ inductive ExprKind where
   | callerAddress
   | checkedBinOp (op : BinaryOp) (left right : Operand)
   | compare (op : CompareOp) (left right : Operand)
+  | logicalAnd (left right : Operand)
+  | logicalOr (left right : Operand)
   | not (operand : Operand)
   | storageGet (map : String) (key : Operand)
   | storageTake (map : String) (key amount : Operand)

@@ -245,6 +245,10 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
       pure (.checkedBinOp (← decodeBinaryOp op) (← decodeOperand left) (← decodeOperand right))
   | .array [.text "compare", .text op, left, right] =>
       pure (.compare (← decodeCompareOp op) (← decodeOperand left) (← decodeOperand right))
+  | .array [.text "and", left, right] =>
+      pure (.logicalAnd (← decodeOperand left) (← decodeOperand right))
+  | .array [.text "or", left, right] =>
+      pure (.logicalOr (← decodeOperand left) (← decodeOperand right))
   | .array [.text "not", operand] => pure (.not (← decodeOperand operand))
   | .array [.text "storage_get", .text map, key] =>
       pure (.storageGet map (← decodeOperand key))
@@ -501,6 +505,8 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
   | .callerAddress => state
   | .checkedBinOp _ left right => useOperand (useOperand state left) right
   | .compare _ left right => useOperand (useOperand state left) right
+  | .logicalAnd left right => useOperand (useOperand state left) right
+  | .logicalOr left right => useOperand (useOperand state left) right
   | .not operand => useOperand state operand
   | .storageGet map key => checkStorageRead state map key
   | .storageTake map key amount =>

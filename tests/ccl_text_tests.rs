@@ -194,7 +194,9 @@ contract AllTypes {
     let x = a - b
     let y = x < b
     let z = !y
-    emit Calc(x, y, z, true, -3, "note", b"0a0b", sender)
+    let both = y && true
+    let either = y || false
+    emit Calc(x, y, z, true, -3, "note", b"0a0b", sender, both, either)
   }
 
   handler send_out(to: Address, amount: u128)
@@ -313,6 +315,37 @@ contract Messaging {
     uses send(native)
   {
     send native to "0xcharity" asset Native(7)
+  }
+}
+"#;
+
+const LOGIC_CCL: &str = r#"
+contract Logic {
+  handler ops(a: bool, b: bool)
+    by anyone
+    uses emit(Ops)
+  {
+    let both = a && b
+    let either = a || b
+    let negated = !a
+    let combined = !(a && b) || false
+    emit Ops(both, either, negated, combined)
+  }
+
+  handler bad_input(a: bool, amount: u128)
+    by anyone
+    uses emit(Bad)
+  {
+    let flag = a && amount
+    emit Bad(flag)
+  }
+
+  handler eager(amount: u128)
+    by anyone
+    uses emit(Eager)
+  {
+    let flag = true || amount
+    emit Eager(flag)
   }
 }
 "#;
@@ -718,6 +751,8 @@ fn all_types_text_roundtrips_and_lowers_to_checked_coreir() {
     let mut saw_sub = false;
     let mut saw_lt = false;
     let mut saw_not = false;
+    let mut saw_and = false;
+    let mut saw_or = false;
     for stmt in &calc.body {
         if let Stmt::Bind { expr, .. } = stmt {
             match expr {
@@ -728,11 +763,13 @@ fn all_types_text_roundtrips_and_lowers_to_checked_coreir() {
                     op: CompareOp::Lt, ..
                 } => saw_lt = true,
                 ExprKind::Not { .. } => saw_not = true,
+                ExprKind::And { .. } => saw_and = true,
+                ExprKind::Or { .. } => saw_or = true,
                 _ => {}
             }
         }
     }
-    assert!(saw_sub && saw_lt && saw_not);
+    assert!(saw_sub && saw_lt && saw_not && saw_and && saw_or);
     assert_eq!(core.handler("merge").unwrap().body.len(), 2);
     assert_eq!(core.handler("send_out").unwrap().sends.len(), 1);
     assert_lean_accepts("AllTypes", &core);
@@ -1095,17 +1132,12 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
 
-    // Logical operators are not in CoreIR v1 yet.
+    // Logical operators require a right-hand operand.
     let error = parse_contract(
-        "contract X {\n  handler h(a: bool, b: bool)\n    by anyone\n    uses now\n  {\n    let x = a && b\n  }\n}\n",
+        "contract X {\n  handler h(a: bool, b: bool)\n    by anyone\n    uses now\n  {\n    let x = a &&\n  }\n}\n",
     )
     .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("logical `&&` / `||` are not part of CoreIR v1 yet"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("expected expression"), "{error}");
 
     // Bare calls are rejected in favour of method calls.
     let error = parse_contract(
@@ -1131,17 +1163,23 @@ contract Calc {
     let x = (a + b) * c
     let y = a + b * c
     let z = !(x < y) && false
-    emit Calc(x, y, z, -42, "a\"b\\c\n", b"00ff")
+    let w = x < y || !true && false
+    emit Calc(x, y, z, w, -42, "a\"b\\c\n", b"00ff")
   }
 }
 "#;
-    // `&&` is not in CoreIR v1 yet, so replace it with a supported expression.
-    let source = source.replace("!(x < y) && false", "!(x < y)");
-    let contract = parse_contract(&source).unwrap();
+    let contract = parse_contract(source).unwrap();
     let canonical = contract.canonical_text();
     assert!(canonical.contains("let x = (a + b) * c"), "{canonical}");
     assert!(canonical.contains("let y = a + b * c"), "{canonical}");
-    assert!(canonical.contains("let z = !(x < y)"), "{canonical}");
+    assert!(
+        canonical.contains("let z = !(x < y) && false"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("let w = x < y || !true && false"),
+        "{canonical}"
+    );
     assert!(canonical.contains(r#""a\"b\\c\n""#), "{canonical}");
     assert!(canonical.contains("b\"00ff\""), "{canonical}");
     assert!(canonical.contains("-42"), "{canonical}");
@@ -1197,6 +1235,67 @@ contract Calc {
             ..
         }
     ));
+    // z = !(x < y) && false: compare (4), not (5), and (6).
+    assert!(matches!(
+        &run.body[4],
+        Stmt::Bind {
+            result: ValueId(4),
+            expr: ExprKind::Compare { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[5],
+        Stmt::Bind {
+            result: ValueId(5),
+            expr: ExprKind::Not { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[6],
+        Stmt::Bind {
+            result: ValueId(6),
+            expr: ExprKind::And {
+                right: Operand::Lit(Literal::Bool(false)),
+                ..
+            },
+            ..
+        }
+    ));
+    // w = x < y || !true && false: compare (7), not (8), and (9), or (10).
+    assert!(matches!(
+        &run.body[7],
+        Stmt::Bind {
+            result: ValueId(7),
+            expr: ExprKind::Compare { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[8],
+        Stmt::Bind {
+            result: ValueId(8),
+            expr: ExprKind::Not { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[9],
+        Stmt::Bind {
+            result: ValueId(9),
+            expr: ExprKind::And { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[10],
+        Stmt::Bind {
+            result: ValueId(10),
+            expr: ExprKind::Or { .. },
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1248,8 +1347,9 @@ contract Calc {
   {
     let x = (a + b) * c
     let y = a + b * c
-    let z = !(x < y)
-    emit Calc(x, y, z, -42, "a\"b\\c\n", b"00ff", sender)
+    let z = !(x < y) && false
+    let w = (x < y) || !true && false
+    emit Calc(x, y, z, w, -42, "a\"b\\c\n", b"00ff", sender)
   }
 }
 "#;
@@ -1840,6 +1940,99 @@ fn messaging_sends_parse_print_lower_and_execute() {
             asset: Some("Native".to_string()),
             amount: Some(7),
         }]
+    );
+}
+
+#[test]
+fn logical_expressions_parse_print_lower_and_evaluate() {
+    let contract = parse_contract(LOGIC_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    for expected in [
+        "    let both = a && b\n",
+        "    let either = a || b\n",
+        "    let negated = !a\n",
+        "    let combined = !(a && b) || false\n",
+        "    let flag = a && amount\n",
+        "    let flag = true || amount\n",
+    ] {
+        assert!(
+            canonical.contains(expected),
+            "missing {expected:?}:\n{canonical}"
+        );
+    }
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    assert_lean_accepts("Logic", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+    assert!(text.contains(" && "), "{text}");
+    assert!(text.contains(" || "), "{text}");
+    assert!(text.contains("!"), "{text}");
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    let tt = interpreter
+        .call("ops", &[Value::Bool(true), Value::Bool(true)], &anyone)
+        .unwrap();
+    assert_eq!(
+        tt.events[0].data,
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+        ]
+    );
+    let tf = interpreter
+        .call("ops", &[Value::Bool(true), Value::Bool(false)], &anyone)
+        .unwrap();
+    assert_eq!(
+        tf.events[0].data,
+        vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+        ]
+    );
+    let ff = interpreter
+        .call("ops", &[Value::Bool(false), Value::Bool(false)], &anyone)
+        .unwrap();
+    assert_eq!(
+        ff.events[0].data,
+        vec![
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+        ]
+    );
+    let bad = interpreter
+        .call("bad_input", &[Value::Bool(true), Value::UInt(5)], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        bad,
+        AbortReason::TypeMismatch {
+            expected: "bool",
+            found: "uint",
+        }
+    );
+    let eager = interpreter
+        .call("eager", &[Value::UInt(5)], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        eager,
+        AbortReason::TypeMismatch {
+            expected: "bool",
+            found: "uint",
+        }
     );
 }
 

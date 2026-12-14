@@ -18,11 +18,12 @@ src/
   fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
   core/                 CoreIR v1: typed contract/handler model (incl. typed
-                        storage maps, run-time Stmt::If and queued sends),
-                        deterministic CBOR + SHA-256 hash, executable Rust
-                        reference interpreter, differential harness + Lean
-                        checker client, graph→CoreIR lowering (arithmetic,
-                        storage, If, GetSender/CallContract/TransferValue;
+                        storage maps, eager And/Or/Not, run-time Stmt::If and
+                        queued sends), deterministic CBOR + SHA-256 hash,
+                        executable Rust reference interpreter, differential
+                        harness + Lean checker client, graph→CoreIR lowering
+                        (arithmetic, logic, storage, If,
+                        GetSender/CallContract/TransferValue;
                         docs/reference/graph-migration.md)
   ccl/                  CCL text syntax: lexer/parser, canonical formatter +
                         text_hash, lowering to CoreIR, CoreIR->text printer
@@ -196,6 +197,15 @@ signatures never satisfy `--trusted-signers`.
   lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; branch
   merges are only allowed at a shared `End` and value-producing branch nodes
   are refused.
+- **Logic connectives**: `ExprKind::And { left, right }`, `Or { left, right }`
+  and `Not { operand }` evaluate operands eagerly (both `And`/`Or` operands
+  are evaluated and consumed; no short-circuiting) and abort with
+  `type_mismatch` (`expected: "bool"`, left checked before right) on non-bool
+  operands. CCL `&&`/`||` map to them with precedence `||` < `&&` < comparisons
+  < `+ -` < `* / %` < unary `!`; `core_to_text` round-trips them. Graph
+  lowering converts `And`/`Or`/`Not` from bool properties or connected bool
+  values to `CoreType::Bool` binds, refuses non-bool/missing inputs and logic
+  nodes inside dynamic branches (value-producing branch nodes).
 - **Messages and sender**: `GetSender` lowers to `ExprKind::CallerAddress`
   (`CoreType::Address`; CoreIR aborts `unauthorized` without a caller address
   while legacy `GraphExecutor` returns the zero address). `CallContract`
@@ -255,14 +265,15 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (`docs/reference/releases.md`).
 - `artifact build` still uses the legacy graph → AST → WASM path for the WASM
   artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
-  (arithmetic, constant/run-time `If`, `Map<text, u128 | text | bool>` storage,
-  `GetSender`/`CallContract`/`TransferValue`), records `not_lowerable`
-  otherwise, and a release binary does not yet bundle `core_cli` (set
-  `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce). Legacy
-  `GraphExecutor` still refuses `CallContract`/`TransferValue` locally.
-- Remaining graph node families (crypto/proof, system access, logic nodes
-  `And`/`Or`/`Not`) and dynamic branches that merge at a non-`End` node or
-  produce result values are still refused by graph lowering.
+  (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
+  `Map<text, u128 | text | bool>` storage, `GetSender`/`CallContract`/
+  `TransferValue`), records `not_lowerable` otherwise, and a release binary
+  does not yet bundle `core_cli` (set `CANVAS_LEAN_CORE_CLI` or
+  `CANVAS_REQUIRE_LEAN=1` to enforce). Legacy `GraphExecutor` still refuses
+  `CallContract`/`TransferValue` locally.
+- Remaining graph node families (crypto/proof, system access) and dynamic
+  branches that merge at a non-`End` node or produce result values are still
+  refused by graph lowering.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

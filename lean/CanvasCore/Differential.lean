@@ -222,6 +222,14 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       let left ← decodeOperand (← field j "left")
       let right ← decodeOperand (← field j "right")
       pure (.compare op left right)
+  | "and" => do
+      let left ← decodeOperand (← field j "left")
+      let right ← decodeOperand (← field j "right")
+      pure (.logicalAnd left right)
+  | "or" => do
+      let left ← decodeOperand (← field j "left")
+      let right ← decodeOperand (← field j "right")
+      pure (.logicalOr left right)
   | "not" => pure (.not (← decodeOperand (← field j "operand")))
   | "storage_get" => do
       let map ← fieldStr j "map"

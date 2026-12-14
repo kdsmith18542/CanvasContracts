@@ -104,8 +104,11 @@ contract <Name> {
 - **Expressions**: unsigned and negative integer literals (`1_000_000`
   allowed), `true`/`false`, `"strings"` with `\" \\ \n \t \r \0` escapes,
   `b"<hex>"` bytes, identifiers (parameters or locals), `sender` (the caller
-  address), method calls, `+ - * / %` (checked), `== != < <= > >=`, `!`, and
-  parentheses. Calls:
+  address), method calls, `+ - * / %` (checked), `== != < <= > >=`, boolean
+  connectives `&&` and `||` (eager: both operands are evaluated and must be
+  `bool`, otherwise the handler aborts with `type_mismatch`), `!`, and
+  parentheses. Precedence from loosest to tightest is `||`, `&&`, comparisons,
+  `+ -`, `* / %`, unary `!`, primary; `&&`/`||` associate left. Calls:
   - `map.get(key)` — `StorageGet`;
   - `map.take(key, amount)` — returns a **linear asset** value of the map's
     asset type (`Map<K, Asset>`), aborting at run time if the balance is too
@@ -143,7 +146,7 @@ The design document's sketches include `ensures`/`requires`/`invariant` specs,
 fields with actor names (`by buyer` without `actor`) and `held.take_all()`.
 These are not part of CoreIR v1 and are reported as unsupported (parser
 errors such as `` `ensures` clauses are not part of CoreIR v1 yet ``), not
-silently ignored. Logical `&&`/`||` are likewise not in CoreIR v1.
+silently ignored.
 
 ## Printing CoreIR back to text
 
@@ -153,8 +156,9 @@ syntax tree and prints one canonical text; it self-checks that
 contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
-`Messaging` contract with value-less and inline-asset sends, pure handlers with
-empty `uses`, and the migrated arithmetic/storage/branching/message fixtures).
+`Messaging` contract with value-less and inline-asset sends, `Logic` with
+`&&`/`||`/`!`, pure handlers with empty `uses`, and the migrated
+arithmetic/storage/branching/message/logic fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
@@ -217,7 +221,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (15 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (16 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -228,13 +232,14 @@ branch-local binds with sequential value IDs, runtime branching, both
 outcomes, non-bool condition abort, send/linear branch refusals), a `Messaging`
 contract with value-less sends, string/`sender` recipients, `asset
 Native(amount)` transfers and runtime queued-send checks (plus a pure handler
-with empty `uses`), and CoreIR → CCL text → CoreIR round-trips that preserve
-the exact CoreIR hash and pass the Lean checker (plus refusal cases for
-non-representable forms). It also checks source-level refusals for
-dropped/reused/copied linear values, missing capabilities, undeclared
-names/types/maps/states/roles/assets, missing effects, statements after
-`send`, non-linear sends, malformed send syntax, duplicate handlers and
-unsupported clauses.
+with empty `uses`), a `Logic` contract covering `&&`/`||`/`!` precedence,
+truth tables, eager evaluation and non-boolean aborts, and CoreIR → CCL text →
+CoreIR round-trips that preserve the exact CoreIR hash and pass the Lean
+checker (plus refusal cases for non-representable forms). It also checks
+source-level refusals for dropped/reused/copied linear values, missing
+capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
+statements after `send`, non-linear sends, malformed send syntax, duplicate
+handlers and unsupported clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and

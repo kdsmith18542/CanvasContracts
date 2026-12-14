@@ -123,14 +123,16 @@ fn format_string(text: &str) -> String {
 
 fn expr_precedence(expr: &Expr) -> u8 {
     match expr {
-        Expr::Compare { .. } => 1,
+        Expr::Or { .. } => 1,
+        Expr::And { .. } => 2,
+        Expr::Compare { .. } => 3,
         Expr::Binary {
             op: BinOp::Add | BinOp::Sub,
             ..
-        } => 2,
-        Expr::Binary { .. } => 3,
-        Expr::Not(_) => 4,
-        _ => 5,
+        } => 4,
+        Expr::Binary { .. } => 5,
+        Expr::Not(_) => 6,
+        _ => 7,
     }
 }
 
@@ -180,12 +182,22 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
             };
             format!(
                 "{} {} {}",
-                format_expr(left, 2),
+                format_expr(left, 4),
                 symbol,
-                format_expr(right, 2)
+                format_expr(right, 4)
             )
         }
-        Expr::Not(operand) => format!("!{}", format_expr(operand, 4)),
+        Expr::And { left, right } => format!(
+            "{} && {}",
+            format_expr(left, precedence),
+            format_expr(right, precedence + 1)
+        ),
+        Expr::Or { left, right } => format!(
+            "{} || {}",
+            format_expr(left, precedence),
+            format_expr(right, precedence + 1)
+        ),
+        Expr::Not(operand) => format!("!{}", format_expr(operand, 6)),
     };
     if precedence < context {
         format!("({text})")

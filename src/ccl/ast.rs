@@ -137,6 +137,14 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    And {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Or {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     Not(Box<Expr>),
 }
 

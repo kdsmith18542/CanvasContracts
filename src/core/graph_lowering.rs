@@ -6,13 +6,16 @@
 //! instead of silently changing it.
 //!
 //! Supported nodes: `Start`, `End`, `Add`, `Subtract`, `Multiply`, `Divide`,
-//! `If` (constant conditions are folded while converting flow; a connected
-//! boolean condition lowers to a run-time `Stmt::If`), `ReadStorage` and
-//! `WriteStorage`. The whole graph becomes one handler `main` with
-//! `by anyone`, no parameters and no sends:
+//! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
+//! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
+//! `ReadStorage`, `WriteStorage`, `GetSender`, `CallContract` and
+//! `TransferValue`. The whole graph becomes one handler `main` with
+//! `by anyone`, no parameters and no typestate:
 //!
 //! - arithmetic lowers to checked u128 `CheckedBinOp` statements (legacy i64
 //!   wrapping/overflow differences are reported in the lowering notes);
+//! - logic nodes lower to eager boolean `And`/`Or`/`Not` expressions; inputs
+//!   are boolean properties or connected boolean values;
 //! - storage nodes use one CoreIR map `storage: Map<text, V>` where `V` is
 //!   `u128` (amount writes), `text` (string writes) or `bool` (boolean
 //!   writes), chosen from the graph's write values; mixed value types are
@@ -58,6 +61,9 @@ const SUPPORTED_NODES: &[&str] = &[
     "Subtract",
     "Multiply",
     "Divide",
+    "And",
+    "Or",
+    "Not",
     "If",
     "ReadStorage",
     "WriteStorage",
@@ -380,6 +386,38 @@ impl Lowerer<'_> {
                 self.notes.push(format!(
                     "{} lowered to checked u128 arithmetic (legacy i64 overflow/wrapping semantics are not preserved)",
                     node.node_type
+                ));
+            }
+            "And" | "Or" => {
+                let left = self.resolve_bool_input(node, "a")?;
+                let right = self.resolve_bool_input(node, "b")?;
+                let expr = match node.node_type.as_str() {
+                    "And" => ExprKind::And { left, right },
+                    "Or" => ExprKind::Or { left, right },
+                    _ => unreachable!("matched logic node types"),
+                };
+                let result = self.bind(false, expr);
+                self.values
+                    .insert((node.id, "result".to_string()), result.clone());
+                self.value_types
+                    .insert((node.id, "result".to_string()), CoreType::Bool);
+                self.last_value = Some(result);
+                self.notes.push(format!(
+                    "{} node `{}` lowered to an eager boolean connective (both operands are evaluated; non-boolean runtime values abort with type_mismatch)",
+                    node.node_type, node.id
+                ));
+            }
+            "Not" => {
+                let operand = self.resolve_bool_input(node, "input")?;
+                let result = self.bind(false, ExprKind::Not { operand });
+                self.values
+                    .insert((node.id, "result".to_string()), result.clone());
+                self.value_types
+                    .insert((node.id, "result".to_string()), CoreType::Bool);
+                self.last_value = Some(result);
+                self.notes.push(format!(
+                    "Not node `{}` lowered to an eager boolean NOT (non-boolean runtime values abort with type_mismatch)",
+                    node.id
                 ));
             }
             "If" => {
@@ -729,6 +767,55 @@ impl Lowerer<'_> {
             ))
         })?;
         parse_uint_property(property, &format!("{label}: input `{port}`"))
+    }
+
+    fn resolve_bool_input(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+    ) -> Result<Operand, GraphLoweringError> {
+        let label = format!("{} node `{}`", node.node_type, node.id);
+        if let Some(conn) = self.incoming(node.id, port).cloned() {
+            let operand = self
+                .values
+                .get(&(conn.source, conn.source_port.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}`, which produces no value",
+                        label, conn.source, conn.source_port
+                    ))
+                })?;
+            if let Some(ty) = self
+                .value_types
+                .get(&(conn.source, conn.source_port.clone()))
+            {
+                if !matches!(ty, CoreType::Bool) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}` of type {}; logic nodes expect boolean values",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
+        }
+        let property = node.properties.get(port).ok_or_else(|| {
+            GraphLoweringError::new(format!(
+                "{}: missing input `{port}` (no connection and no property)",
+                label
+            ))
+        })?;
+        match property {
+            serde_json::Value::Bool(flag) => Ok(Operand::Lit(Literal::Bool(*flag))),
+            other => Err(GraphLoweringError::new(format!(
+                "{}: input `{port}` must be a boolean property or connected boolean value, found {}",
+                label,
+                json_kind(other)
+            ))),
+        }
     }
 
     fn resolve_text_input(

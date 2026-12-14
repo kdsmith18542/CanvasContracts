@@ -15,9 +15,10 @@ it, and every back end translates it. The Rust implementation lives in
 > `core_cli check`), the CCL text front end (parser, canonical
 > formatter, lowering to CoreIR, self-checked CoreIR printing and graph to CCL
 > migration; see [`ccl-text.md`](ccl-text.md)) and the graph → CoreIR migration
-> slice (arithmetic, constant/run-time `If`, typed `Map<text, u128 | text |
-> bool>` storage, `GetSender`, `CallContract` and `TransferValue` messages; see
-> [`graph-migration.md`](graph-migration.md)) are implemented and tested.
+> slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
+> `Map<text, u128 | text | bool>` storage, `GetSender`, `CallContract` and
+> `TransferValue` messages; see [`graph-migration.md`](graph-migration.md)) are
+> implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
 > deterministic `core_ir` safety-report section, and runs the Lean checker when
 > `core_cli` is available (see below); still to come: converting the remaining
@@ -31,7 +32,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `CheckedBinOp`, `Compare`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -80,6 +81,11 @@ rules that the Lean semantics will define:
   match `caller.actors[A]`; `in_state` must equal the current typestate.
 - **Checked arithmetic:** unsigned and signed `Add`/`Sub`/`Mul`/`Div`/`Rem`
   abort with `Overflow`, `Underflow` or `DivideByZero` instead of wrapping.
+- **Boolean connectives:** `And { left, right }`, `Or { left, right }` and
+  `Not { operand }` evaluate their operands eagerly (both operands of `And`/
+  `Or` are evaluated and consumed before the result is computed; there is no
+  short-circuiting). Non-boolean operands abort with `type_mismatch`
+  (`expected: "bool"`), checking `left` before `right` for `And`/`Or`.
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge). Reusing it aborts with
   `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
@@ -162,8 +168,11 @@ JSON for:
   binds/events/storage, non-boolean condition abort (4 calls).
 - **messages** — value-less outgoing calls, `Native` asset transfers with
   literal/parameter/`CallerAddress`/arithmetic operands, and a send amount
-  type mismatch that aborts atomically before any message is queued (4 calls;
-  66 total across all scenarios).
+  type mismatch that aborts atomically before any message is queued (4 calls).
+- **logic** — eager `And`/`Or`/`Not` truth tables, left/right non-boolean
+  `type_mismatch` aborts, and eager evaluation of the right operand even when
+  the left side already decides the result (8 calls; 74 total across all
+  scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.

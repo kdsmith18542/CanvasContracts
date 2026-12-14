@@ -594,6 +594,16 @@ impl Frame<'_> {
                 let right = self.operand(right)?;
                 eval_compare(*op, &left, &right)
             }
+            ExprKind::And { left, right } => {
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                eval_logical(true, left, right)
+            }
+            ExprKind::Or { left, right } => {
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                eval_logical(false, left, right)
+            }
             ExprKind::Not { operand } => match self.operand(operand)? {
                 Value::Bool(flag) => Ok(Value::Bool(!flag)),
                 other => Err(AbortReason::TypeMismatch {
@@ -760,6 +770,26 @@ impl Frame<'_> {
         });
         Ok(())
     }
+}
+
+fn eval_logical(is_and: bool, left: Value, right: Value) -> Result<Value, AbortReason> {
+    let Value::Bool(left) = left else {
+        return Err(AbortReason::TypeMismatch {
+            expected: "bool",
+            found: left.type_name(),
+        });
+    };
+    let Value::Bool(right) = right else {
+        return Err(AbortReason::TypeMismatch {
+            expected: "bool",
+            found: right.type_name(),
+        });
+    };
+    Ok(Value::Bool(if is_and {
+        left && right
+    } else {
+        left || right
+    }))
 }
 
 fn eval_binop(op: BinaryOp, left: Value, right: Value) -> Result<Value, AbortReason> {

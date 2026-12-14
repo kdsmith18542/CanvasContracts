@@ -655,6 +655,34 @@ impl LowerCtx<'_> {
                 );
                 Ok(Operand::Var(id))
             }
+            Expr::And { left, right } => {
+                let left_operand = self.lower_expr(left)?;
+                self.consume(&left_operand)?;
+                let right_operand = self.lower_expr(right)?;
+                self.consume(&right_operand)?;
+                let id = self.bind(
+                    false,
+                    ExprKind::And {
+                        left: left_operand,
+                        right: right_operand,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            Expr::Or { left, right } => {
+                let left_operand = self.lower_expr(left)?;
+                self.consume(&left_operand)?;
+                let right_operand = self.lower_expr(right)?;
+                self.consume(&right_operand)?;
+                let id = self.bind(
+                    false,
+                    ExprKind::Or {
+                        left: left_operand,
+                        right: right_operand,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
             Expr::Not(operand) => {
                 let operand = self.lower_expr(operand)?;
                 self.consume(&operand)?;

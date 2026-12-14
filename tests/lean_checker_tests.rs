@@ -610,6 +610,41 @@ fn if_contract() -> CoreContract {
         })
 }
 
+fn logic_contract() -> CoreContract {
+    CoreContract::new("Logic").with_handler(Handler {
+        name: "ops".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Emit("Ops".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("a", CoreType::Bool), param("b", CoreType::Bool)],
+        body: vec![
+            bind(
+                0,
+                false,
+                ExprKind::And {
+                    left: param_op(0),
+                    right: param_op(1),
+                },
+            ),
+            bind(
+                1,
+                false,
+                ExprKind::Or {
+                    left: param_op(0),
+                    right: param_op(1),
+                },
+            ),
+            bind(2, false, ExprKind::Not { operand: var(0) }),
+            Stmt::Emit {
+                event: "Ops".to_string(),
+                data: vec![var(0), var(1), var(2)],
+            },
+        ],
+        sends: vec![],
+    })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -619,6 +654,7 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "Escrow", &escrow_contract());
     expect_valid(&cli, "AllTypes", &valid_types_contract());
     expect_valid(&cli, "IfContract", &if_contract());
+    expect_valid(&cli, "Logic", &logic_contract());
 }
 
 #[test]

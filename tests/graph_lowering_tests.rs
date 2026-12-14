@@ -1788,6 +1788,426 @@ fn message_nodes_refuse_dynamic_inputs_payloads_bad_recipients_and_branches() {
     );
 }
 
+fn logic_property_graph(node_type: &str, properties: &[(&str, bool)]) -> VisualGraph {
+    let mut graph = VisualGraph::new("Logic Properties");
+    let start = Uuid::new_v4();
+    let logic = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    let mut node = if node_type == "Not" {
+        VisualNode::new(logic, node_type, Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("input", "Input", ValueType::Boolean).required()
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+    } else {
+        VisualNode::new(logic, node_type, Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("a", "A", ValueType::Boolean).required(),
+                Port::new("b", "B", ValueType::Boolean).required(),
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+    };
+    for (port, value) in properties {
+        node = node.with_property(*port, serde_json::json!(*value));
+    }
+    graph.add_node(node);
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", end, "flow_in");
+    graph
+}
+
+fn write_storage_node(id: Uuid, key: &str, value: serde_json::Value) -> VisualNode {
+    flow_node(id, "WriteStorage")
+        .with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("key", "Key", ValueType::String).required(),
+            Port::new("value", "Value", ValueType::Any).required(),
+        ])
+        .with_property("key", serde_json::json!(key))
+        .with_property("value", value)
+}
+
+#[test]
+fn logic_nodes_lower_with_graph_executor_fidelity_and_ccl_roundtrip() {
+    for a in [false, true] {
+        for b in [false, true] {
+            for (node_type, expected) in [("And", a && b), ("Or", a || b)] {
+                let graph = logic_property_graph(node_type, &[("a", a), ("b", b)]);
+                let name = format!("logic_{node_type}_{a}_{b}");
+                assert_lowering_fidelity(&name, &graph);
+
+                let lowered = lower_graph(&graph).unwrap();
+                let handler = &lowered.contract.handlers[0];
+                assert_eq!(handler.body.len(), 2);
+                assert!(matches!(
+                    &handler.body[0],
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::And { .. } | ExprKind::Or { .. },
+                    }
+                ));
+                assert!(matches!(
+                    &handler.body[1],
+                    Stmt::Emit { event, .. } if event == RESULT_EVENT
+                ));
+                assert!(lowered
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(node_type) && note.contains("boolean connective")));
+
+                let mut interpreter = Interpreter::new(lowered.contract.clone());
+                let outcome = interpreter
+                    .call(&lowered.handler_name, &[], &Caller::anyone())
+                    .unwrap();
+                let event = outcome
+                    .events
+                    .iter()
+                    .find(|event| event.event == RESULT_EVENT)
+                    .unwrap();
+                assert_eq!(event.data, vec![Value::Bool(expected)]);
+
+                let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+                let expected_expr = if node_type == "And" {
+                    format!("{a} && {b}")
+                } else {
+                    format!("{a} || {b}")
+                };
+                assert!(
+                    migrated.text.contains(&format!("let v0 = {expected_expr}")),
+                    "{}",
+                    migrated.text
+                );
+                let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+                assert_eq!(tree.canonical_text(), migrated.text);
+                assert_eq!(tree.to_core().unwrap(), migrated.contract);
+            }
+        }
+    }
+    for flag in [false, true] {
+        let graph = logic_property_graph("Not", &[("input", flag)]);
+        let name = format!("logic_Not_{flag}");
+        assert_lowering_fidelity(&name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        assert!(matches!(
+            &lowered.contract.handlers[0].body[0],
+            Stmt::Bind {
+                expr: ExprKind::Not { .. },
+                ..
+            }
+        ));
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        let outcome = interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        assert_eq!(outcome.events[0].data, vec![Value::Bool(!flag)]);
+        let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+        assert!(
+            migrated.text.contains(&format!("let v0 = !{flag}")),
+            "{}",
+            migrated.text
+        );
+    }
+}
+
+fn connected_logic_branch_graph(flag: bool) -> VisualGraph {
+    // Start -> WriteStorage(flag) -> ReadStorage(flag) -> If
+    // read.value -> Not.input; Not.result -> And.a; And.b=true;
+    // And.result -> Or.a; Or.b=false; Or.result -> If.condition;
+    // If true -> WriteStorage(ticket=true), false -> WriteStorage(ticket=false) -> End
+    let mut graph = VisualGraph::new("Logic Branch");
+    let start = Uuid::new_v4();
+    let write_flag = Uuid::new_v4();
+    let read_flag = Uuid::new_v4();
+    let not = Uuid::new_v4();
+    let and = Uuid::new_v4();
+    let or = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let true_write = Uuid::new_v4();
+    let false_write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(write_storage_node(
+        write_flag,
+        "flag",
+        serde_json::json!(flag),
+    ));
+    graph.add_node(
+        flow_node(read_flag, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("flag")),
+    );
+    graph.add_node(
+        VisualNode::new(not, "Not", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("input", "Input", ValueType::Boolean).required()
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)]),
+    );
+    graph.add_node(
+        VisualNode::new(and, "And", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("a", "A", ValueType::Boolean).required(),
+                Port::new("b", "B", ValueType::Boolean).required(),
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+            .with_property("b", serde_json::json!(true)),
+    );
+    graph.add_node(
+        VisualNode::new(or, "Or", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("a", "A", ValueType::Boolean).required(),
+                Port::new("b", "B", ValueType::Boolean).required(),
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+            .with_property("b", serde_json::json!(false)),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    graph.add_node(write_storage_node(
+        true_write,
+        "ticket",
+        serde_json::json!(true),
+    ));
+    graph.add_node(write_storage_node(
+        false_write,
+        "ticket",
+        serde_json::json!(false),
+    ));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_flag, "flow_in");
+    connect(&mut graph, write_flag, "flow_out", read_flag, "flow_in");
+    connect(&mut graph, read_flag, "flow_out", branch, "flow_in");
+    connect(&mut graph, read_flag, "value", not, "input");
+    connect(&mut graph, not, "result", and, "a");
+    connect(&mut graph, and, "result", or, "a");
+    connect(&mut graph, or, "result", branch, "condition");
+    connect(&mut graph, branch, "true_flow", true_write, "flow_in");
+    connect(&mut graph, branch, "false_flow", false_write, "flow_in");
+    connect(&mut graph, true_write, "flow_out", end, "flow_in");
+    connect(&mut graph, false_write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn connected_logic_nodes_feed_dynamic_if_and_match_graph_executor() {
+    for flag in [false, true] {
+        let graph = connected_logic_branch_graph(flag);
+        let name = if flag {
+            "logic_branch_true"
+        } else {
+            "logic_branch_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        assert!(matches!(
+            &handler.body[0],
+            Stmt::PutStorage { map, .. } if map == STORAGE_MAP
+        ));
+        assert!(matches!(
+            &handler.body[1],
+            Stmt::Bind {
+                expr: ExprKind::StorageGet { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &handler.body[2],
+            Stmt::Bind {
+                expr: ExprKind::Not { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &handler.body[3],
+            Stmt::Bind {
+                expr: ExprKind::And { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &handler.body[4],
+            Stmt::Bind {
+                expr: ExprKind::Or { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &handler.body[5],
+            Stmt::If {
+                condition: Operand::Var(ValueId(3)),
+                ..
+            }
+        ));
+        for node_type in ["Not", "And", "Or"] {
+            assert!(
+                lowered
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(node_type) && note.contains("eager boolean")),
+                "{:?}",
+                lowered.notes
+            );
+        }
+
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        let outcome = interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        let event = outcome
+            .events
+            .iter()
+            .find(|event| event.event == RESULT_EVENT)
+            .unwrap();
+        assert_eq!(event.data, vec![Value::Bool(!flag)]);
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text("ticket".to_string()))
+                .unwrap(),
+            Value::Bool(!flag)
+        );
+
+        let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+        for needle in [
+            "let v0 = storage.get(\"flag\")",
+            "let v1 = !v0",
+            "let v2 = v1 && true",
+            "let v3 = v2 || false",
+            "if v3 {",
+        ] {
+            assert!(
+                migrated.text.contains(needle),
+                "missing {needle:?}:\n{}",
+                migrated.text
+            );
+        }
+        let expected_ticket = if flag { "false" } else { "true" };
+        assert!(
+            migrated
+                .text
+                .contains(&format!("storage.put(\"ticket\", {expected_ticket})")),
+            "{}",
+            migrated.text
+        );
+        let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+        assert_eq!(tree.canonical_text(), migrated.text);
+        assert_eq!(tree.to_core().unwrap(), migrated.contract);
+    }
+}
+
+#[test]
+fn logic_nodes_refuse_non_boolean_inputs_and_dynamic_branches() {
+    // A text storage value connected to Not is refused.
+    let mut graph = single_write_graph("label", serde_json::json!("hello"));
+    let write = graph.nodes[1].id;
+    let end = graph.nodes[2].id;
+    let read = Uuid::new_v4();
+    let not = Uuid::new_v4();
+    graph.add_node(
+        flow_node(read, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("label")),
+    );
+    graph.add_node(
+        VisualNode::new(not, "Not", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("input", "Input", ValueType::Boolean).required()
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)]),
+    );
+    graph
+        .connections
+        .retain(|conn| conn.source_node != write || conn.target_node != end);
+    connect(&mut graph, write, "flow_out", read, "flow_in");
+    connect(&mut graph, read, "flow_out", end, "flow_in");
+    connect(&mut graph, read, "value", not, "input");
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("logic nodes expect boolean values") && error.contains("text"),
+        "{error}"
+    );
+
+    // A string property is not a boolean input.
+    let graph = single_node_graph("And", |node| {
+        node.with_property("a", serde_json::json!("true"))
+            .with_property("b", serde_json::json!(true))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`a` must be a boolean property or connected boolean value")
+            && error.contains("a string"),
+        "{error}"
+    );
+
+    // Missing input property/connection is refused.
+    let graph = single_node_graph("Not", |node| node);
+    let error = lowering_error(&graph);
+    assert!(error.contains("missing input `input`"), "{error}");
+
+    // Value-producing logic nodes inside dynamic branches are refused.
+    let branch = dynamic_branch_with_node("Not", |node| {
+        node.with_property("input", serde_json::json!(true))
+    });
+    let error = lowering_error(&branch);
+    assert!(
+        error.contains("contains a value-producing node")
+            && error.contains("dynamic branches with result values are not lowered yet"),
+        "{error}"
+    );
+}
+
 #[test]
 fn unsupported_node_types_are_listed() {
     let graph = single_node_graph("GetBlockTimestamp", |node| node);

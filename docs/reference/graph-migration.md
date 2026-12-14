@@ -73,6 +73,7 @@ reviewer.
 |------------|-----------------|
 | `Start`, `End` | flow bookkeeping only |
 | `Add`, `Subtract`, `Multiply`, `Divide` | `CheckedBinOp` statements on `u128` values (inputs from connections or non-negative integer properties) |
+| `And`, `Or`, `Not` | eager boolean `ExprKind::And`/`Or`/`Not` statements with `CoreType::Bool`; inputs are boolean properties or connected boolean values (for example `ReadStorage` of a `Map<text, bool>` key or another logic node) |
 | `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch nodes must not merge except at a shared `End`, and branch nodes with result values are refused |
 | `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
@@ -90,6 +91,9 @@ reviewer.
   access-control guard before production use.
 - Arithmetic is noted as checked `u128` arithmetic: legacy `i64` wrapping and
   overflow behaviour is not preserved.
+- Logic nodes are noted as eager boolean connectives (`And`/`Or` evaluate and
+  type-check both operands; non-boolean runtime values abort with
+  `type_mismatch`), matching the legacy `And`/`Or`/`Not` node behaviour.
 - Storage maps are typed. `u128`/asset amount maps accumulate with checked
   addition, so repeated writes to one key are refused; `text` and `bool` maps
   overwrite scalar entries (matching `GraphExecutor`) and repeated writes are
@@ -102,14 +106,18 @@ reviewer.
 `lower_graph` returns `GraphLoweringError` naming the node and limitation for:
 
 - **Unsupported node types**: `DecodeProof`, `VerifySignature`, ChronoNode,
-  Resurgence, `HashSha256`, logic nodes, etc. (the `dormancy_oracle` fixture is
-  refused listing `DecodeProof` and `VerifySignature`). They need CoreIR
-  operations that do not exist yet (crypto/proof/system access, boolean
-  connectives).
+  Resurgence, `HashSha256`, etc. (the `dormancy_oracle` fixture is refused
+  listing `DecodeProof` and `VerifySignature`). They need CoreIR operations that
+  do not exist yet (crypto/proof/system access).
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
   (a non-`End` node reachable by both branches), and **value-producing nodes
   inside a dynamic branch**.
+- **Logic node inputs**: `And`/`Or` inputs `a`/`b` (or `Not` input `input`)
+  must be boolean properties or connected boolean values; string/number
+  properties, missing inputs and connected values whose CoreIR type is not
+  `bool` (for example text storage) are refused. Logic nodes inside dynamic
+  branches are refused as value-producing branch nodes.
 - **Message lowering limitations**: `CallContract` methods must be constant
   identifiers; connected method inputs, connected `arguments`, non-empty
   `arguments` properties, and `CallContract`/`TransferValue` nodes inside
@@ -150,7 +158,11 @@ constant `If` branches (only the active branch is lowered), dynamic `If` on a
 stored boolean flag (both true/false outcomes, shared `End`, nested CCL
 `if` migration), boolean/string scalar writes, repeated scalar overwrite,
 mixed-type refusal, a read → add arithmetic flow (`42 + 8 = 50`), an empty
-`Start → End` no-op, and refusal cases for every limitation above.
+`Start → End` no-op, `And`/`Or` truth-table properties and `Not` graphs (CCL
+migration and Lean checker included), connected boolean logic (`ReadStorage`
+→ `Not` → `And` → `Or`) feeding a dynamic `If` for both true and false branch
+outcomes, and refusal cases for every limitation above including non-boolean
+logic inputs and logic nodes inside dynamic branches.
 
 Message nodes cannot be compared against `GraphExecutor` because legacy
 `CallContract`/`TransferValue` refuse local execution and `GetSender` falls
@@ -183,7 +195,7 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   `manifest.validation.core_check_hash`), and records `not_lowerable` with the
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
-- Converting the remaining nodes (crypto/proof/system access, logic nodes
-  `And`/`Or`/`Not`, and merging/value-producing dynamic branches) comes with
-  the back-end and library work; those graphs are refused by both `lower_graph`
-  and `graph_to_ccl` with reasons.
+- Converting the remaining nodes (crypto/proof/system access, and
+  merging/value-producing dynamic branches) comes with the back-end and library
+  work; those graphs are refused by both `lower_graph` and `graph_to_ccl` with
+  reasons.

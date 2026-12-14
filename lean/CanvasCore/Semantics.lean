@@ -389,6 +389,24 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       let (rightValue, frame2) ← evalOperand frame1 right
       let result ← evalCompare op leftValue rightValue
       pure (result, frame2)
+  | .logicalAnd left right => do
+      let (leftValue, frame1) ← evalOperand frame left
+      let (rightValue, frame2) ← evalOperand frame1 right
+      match leftValue with
+      | .bool a =>
+          match rightValue with
+          | .bool b => pure (.bool (a && b), frame2)
+          | other => .error (.typeMismatch "bool" other.typeName)
+      | other => .error (.typeMismatch "bool" other.typeName)
+  | .logicalOr left right => do
+      let (leftValue, frame1) ← evalOperand frame left
+      let (rightValue, frame2) ← evalOperand frame1 right
+      match leftValue with
+      | .bool a =>
+          match rightValue with
+          | .bool b => pure (.bool (a || b), frame2)
+          | other => .error (.typeMismatch "bool" other.typeName)
+      | other => .error (.typeMismatch "bool" other.typeName)
   | .not operand => do
       let (value, frame1) ← evalOperand frame operand
       match value with

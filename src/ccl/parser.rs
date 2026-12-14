@@ -511,11 +511,33 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, CclError> {
-        let expr = self.parse_comparison()?;
-        if matches!(self.peek_kind(), TokenKind::AndAnd | TokenKind::OrOr) {
-            return self.error("logical `&&` / `||` are not part of CoreIR v1 yet");
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, CclError> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek_kind(), TokenKind::OrOr) {
+            self.bump();
+            let right = self.parse_and()?;
+            left = Expr::Or {
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
-        Ok(expr)
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, CclError> {
+        let mut left = self.parse_comparison()?;
+        while matches!(self.peek_kind(), TokenKind::AndAnd) {
+            self.bump();
+            let right = self.parse_comparison()?;
+            left = Expr::And {
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, CclError> {
@@ -627,9 +649,6 @@ impl Parser {
                     ));
                 };
                 Ok(Expr::Int(signed))
-            }
-            TokenKind::AndAnd | TokenKind::OrOr => {
-                self.error("logical `&&` / `||` are not part of CoreIR v1 yet")
             }
             _ => self.parse_primary(),
         }

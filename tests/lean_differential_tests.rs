@@ -658,6 +658,162 @@ fn messages_scenario() -> Scenario {
     }
 }
 
+/// Contract exercising eager boolean connectives `And`/`Or`/`Not`: full truth
+/// tables, left/right non-boolean aborts and eager evaluation of the right
+/// operand even when the left side already decides the result.
+fn logic_scenario() -> Scenario {
+    let contract = CoreContract::new("Logic")
+        .with_handler(Handler {
+            name: "ops".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Ops".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("a", CoreType::Bool), param("b", CoreType::Bool)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::And {
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                bind(
+                    1,
+                    false,
+                    ExprKind::Or {
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                bind(
+                    2,
+                    false,
+                    ExprKind::Not {
+                        operand: param_op(0),
+                    },
+                ),
+                bind(3, false, ExprKind::Not { operand: var(0) }),
+                Stmt::Emit {
+                    event: "Ops".to_string(),
+                    data: vec![var(0), var(1), var(2), var(3)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "bad_and".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Bad".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::And {
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Bad".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "bad_or".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Bad".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty()), param("flag", CoreType::Bool)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::Or {
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Bad".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "bad_not".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Bad".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::Not {
+                        operand: param_op(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Bad".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "eager_or".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Eager".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::Or {
+                        left: lit(Literal::Bool(true)),
+                        right: param_op(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Eager".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        });
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("ops", vec![Value::Bool(true), Value::Bool(true)], anyone()),
+            call("ops", vec![Value::Bool(true), Value::Bool(false)], anyone()),
+            call("ops", vec![Value::Bool(false), Value::Bool(true)], anyone()),
+            call(
+                "ops",
+                vec![Value::Bool(false), Value::Bool(false)],
+                anyone(),
+            ),
+            call("bad_and", vec![Value::Bool(true), Value::UInt(5)], anyone()),
+            call("bad_or", vec![Value::UInt(5), Value::Bool(true)], anyone()),
+            call("bad_not", vec![Value::UInt(5)], anyone()),
+            call("eager_or", vec![Value::UInt(5)], anyone()),
+        ],
+    }
+}
+
 /// Contract with typed scalar storage maps (`Map<text, text>` and
 /// `Map<text, bool>`): overwrite/read/default semantics and type-mismatch
 /// aborts must agree between Rust and Lean.
@@ -1415,6 +1571,63 @@ fn conditional_scenario_agrees_between_rust_and_lean() {
 #[test]
 fn messages_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("messages", &messages_scenario());
+}
+
+#[test]
+fn logic_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("logic", &logic_scenario());
+}
+
+#[test]
+fn logic_semantics_evaluates_eager_connectives_and_rejects_non_bools() {
+    let outcome = run_scenario(&logic_scenario()).unwrap();
+    let expected_events = [
+        vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+        ],
+        vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+        ],
+        vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+        ],
+        vec![
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+        ],
+    ];
+    for (index, expected) in expected_events.iter().enumerate() {
+        assert!(outcome.results[index].ok, "call {index} should succeed");
+        assert_eq!(outcome.results[index].events.len(), 1);
+        assert_eq!(outcome.results[index].events[0].event, "Ops");
+        assert_eq!(&outcome.results[index].events[0].data, expected);
+    }
+    for (index, handler) in [
+        (4, "bad_and"),
+        (5, "bad_or"),
+        (6, "bad_not"),
+        (7, "eager_or"),
+    ] {
+        assert!(!outcome.results[index].ok, "{handler} should abort");
+        let error = serde_json::to_value(outcome.results[index].error.as_ref().unwrap()).unwrap();
+        assert_eq!(error["kind"], "type_mismatch", "{handler}: {error}");
+        assert_eq!(error["expected"], "bool", "{handler}: {error}");
+        assert_eq!(error["found"], "uint", "{handler}: {error}");
+        assert!(outcome.results[index].events.is_empty());
+        assert!(outcome.results[index].sends.is_empty());
+    }
+    assert!(outcome.storage.is_empty());
 }
 
 #[test]
