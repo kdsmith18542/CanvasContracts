@@ -12,15 +12,17 @@ it, and every back end translates it. The Rust implementation lives in
 > the Rust ↔ Lean differential harness (`src/core/differential.rs` +
 > `lean/CanvasCore/Differential.lean`), and the per-build Lean checker over
 > canonical CBOR (`lean/CanvasCore/Cbor.lean`, `Checker.lean`,
-> `core_cli check`), the first CCL text front end (parser, canonical
-> formatter, lowering to CoreIR; see [`ccl-text.md`](ccl-text.md)) and the
-> first graph → CoreIR migration slice (arithmetic, constant `If`, integer
-> storage; see [`graph-migration.md`](graph-migration.md)) are implemented and
-> tested. `artifact build` emits canonical `core.cbor` for lowerable graphs,
-> records a deterministic `core_ir` safety-report section, and runs the Lean
-> checker when `core_cli` is available (see below); still to come: converting
-> the remaining graph node types and replacing the legacy graph → WASM build
-> path with the CoreIR back end.
+> `core_cli check`), the CCL text front end (parser, canonical
+> formatter, lowering to CoreIR, self-checked CoreIR printing and graph to CCL
+> migration; see [`ccl-text.md`](ccl-text.md)) and the graph → CoreIR migration
+> slice (arithmetic, constant/run-time `If`, typed `Map<text, u128 | text |
+> bool>` storage, `GetSender`, `CallContract` and `TransferValue` messages; see
+> [`graph-migration.md`](graph-migration.md)) are implemented and tested.
+> `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
+> deterministic `core_ir` safety-report section, and runs the Lean checker when
+> `core_cli` is available (see below); still to come: converting the remaining
+> graph node types and replacing the legacy graph → WASM build path with the
+> CoreIR back end.
 
 ## Data model
 
@@ -158,6 +160,10 @@ JSON for:
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 - **conditional** — `Stmt::If` true/false branch execution with branch-local
   binds/events/storage, non-boolean condition abort (4 calls).
+- **messages** — value-less outgoing calls, `Native` asset transfers with
+  literal/parameter/`CallerAddress`/arithmetic operands, and a send amount
+  type mismatch that aborts atomically before any message is queued (4 calls;
+  66 total across all scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.

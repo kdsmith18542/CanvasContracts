@@ -237,12 +237,16 @@ impl Parser {
                     return self.error(format!("handler `{name}` has more than one `uses` clause"));
                 }
                 self.bump();
-                let mut effects = vec![self.parse_effect()?];
-                while matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.bump();
-                    effects.push(self.parse_effect()?);
+                if matches!(self.peek_kind(), TokenKind::LBrace) || self.is_ident("by") {
+                    uses = Some(Vec::new());
+                } else {
+                    let mut effects = vec![self.parse_effect()?];
+                    while matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        effects.push(self.parse_effect()?);
+                    }
+                    uses = Some(effects);
                 }
-                uses = Some(effects);
             }
         }
 
@@ -426,18 +430,32 @@ impl Parser {
                 let route = self.expect_ident()?;
                 if !self.is_ident("to") {
                     return self.error(
-                        "expected `to` in `send <route> to <recipient> <- <asset expression>`",
+                        "expected `to` in `send <route> to <recipient> [<- <asset expression> | asset <Asset>(<amount>)]`",
                     );
                 }
                 self.bump();
                 let recipient = if self.is_ident("sender") {
                     self.bump();
                     Expr::Sender
+                } else if let TokenKind::Str(text) = self.peek_kind().clone() {
+                    self.bump();
+                    Expr::Text(text)
                 } else {
                     Expr::Ident(self.expect_ident()?)
                 };
-                self.expect(TokenKind::LeftArrow, "`<-`")?;
-                let value = self.parse_expr()?;
+                let value = if matches!(self.peek_kind(), TokenKind::LeftArrow) {
+                    self.bump();
+                    SendValue::Linear(self.parse_expr()?)
+                } else if self.is_ident("asset") {
+                    self.bump();
+                    let asset = self.expect_ident()?;
+                    self.expect(TokenKind::LParen, "`(`")?;
+                    let amount = self.parse_expr()?;
+                    self.expect(TokenKind::RParen, "`)`")?;
+                    SendValue::Asset { asset, amount }
+                } else {
+                    SendValue::NoValue
+                };
                 Ok(Stmt::Send {
                     route,
                     recipient,

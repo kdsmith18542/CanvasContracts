@@ -649,40 +649,55 @@ impl HandlerConverter<'_> {
                         ))
                     })?,
                 Operand::Param(index) => Expr::Ident(self.param_name(*index)?),
+                Operand::Lit(Literal::Text(text)) => Expr::Text(text.clone()),
                 Operand::Lit(_) => {
                     return self.error(
-                        "send recipient must be a binding or parameter; literal recipients are not expressible in CCL text",
+                        "send recipient must be a binding, parameter or text literal; other literal recipients are not expressible in CCL text",
                     )
                 }
             };
             self.consume_operand(&send.recipient, "send recipient")?;
-            let Some(transfer) = &send.value else {
-                return self.error(
-                    "send without a value cannot be represented in CCL text yet (every CCL `send` carries a linear asset)",
-                );
+            let value = match &send.value {
+                None => SendValue::NoValue,
+                Some(transfer) => {
+                    if let Operand::Var(id) = &transfer.amount {
+                        if let Some(binding) = self.linear_bindings.get(id).cloned() {
+                            if binding.asset == transfer.asset && !self.consumed_linear.contains(id)
+                            {
+                                self.consume_operand(&Operand::Var(*id), "send value")?;
+                                self.statements.push(Stmt::Send {
+                                    route: send.route.clone(),
+                                    recipient,
+                                    value: SendValue::Linear(Expr::Ident(binding.name)),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    ensure_identifier("asset", &transfer.asset)?;
+                    if !self
+                        .contract
+                        .assets
+                        .iter()
+                        .any(|asset| asset.name == transfer.asset)
+                    {
+                        return self.error(format!(
+                            "send declares asset `{}` which is not declared by the contract",
+                            transfer.asset
+                        ));
+                    }
+                    let amount = self.operand_expr(&transfer.amount)?;
+                    self.consume_operand(&transfer.amount, "send value")?;
+                    SendValue::Asset {
+                        asset: transfer.asset.clone(),
+                        amount,
+                    }
+                }
             };
-            let Operand::Var(id) = &transfer.amount else {
-                return self.error(
-                    "send value must be a linear asset binding; inline amounts are not expressible in CCL text",
-                );
-            };
-            let Some(binding) = self.linear_bindings.get(id).cloned() else {
-                return self.error(format!(
-                    "send value v{} is not a linear asset binding (from `take`, `mint` or `merge`)",
-                    id.0
-                ));
-            };
-            if binding.asset != transfer.asset {
-                return self.error(format!(
-                    "send declares asset `{}` but value `{}` is of asset `{}`",
-                    transfer.asset, binding.name, binding.asset
-                ));
-            }
-            self.consume_operand(&Operand::Var(*id), "send value")?;
             self.statements.push(Stmt::Send {
                 route: send.route.clone(),
                 recipient,
-                value: Expr::Ident(binding.name),
+                value,
             });
         }
         for (id, binding) in &self.linear_bindings {

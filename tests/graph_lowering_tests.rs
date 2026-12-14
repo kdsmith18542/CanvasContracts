@@ -14,8 +14,8 @@ use canvas_contracts::core::graph_lowering::{
 };
 use canvas_contracts::core::lean_checker::run_lean_checker;
 use canvas_contracts::core::{
-    BinaryOp, Caller, CallerSpec, CoreType, Effect, ExprKind, Interpreter, Literal, Operand, Stmt,
-    Value, ValueId,
+    AbortReason, AssetKind, BinaryOp, Caller, CallerSpec, CoreType, Effect, ExprKind, Interpreter,
+    Literal, Operand, OutgoingMessage, Stmt, Value, ValueId,
 };
 use canvas_contracts::nodes::{builtin_node_definitions, NodeRegistry};
 use canvas_contracts::types::{
@@ -345,6 +345,14 @@ fn fixtures_coreir_v1_cannot_express_are_refused_with_reasons() {
 // ---------------------------------------------------------------------------
 // Synthetic graphs for edge cases
 // ---------------------------------------------------------------------------
+
+fn var(id: u32) -> Operand {
+    Operand::Var(ValueId(id))
+}
+
+fn lit(value: Literal) -> Operand {
+    Operand::Lit(value)
+}
 
 fn flow_node(id: Uuid, node_type: &str) -> VisualNode {
     VisualNode::new(id, node_type, Position::new(0.0, 0.0))
@@ -1004,8 +1012,8 @@ fn read_value_connected_to_arithmetic_flows_through_lowering() {
 }
 
 #[test]
-fn unsupported_node_types_are_listed() {
-    let mut graph = VisualGraph::new("Unsupported Nodes");
+fn get_sender_lowers_to_caller_address_and_reports_caller_requirement() {
+    let mut graph = VisualGraph::new("Sender Lookup");
     let start = Uuid::new_v4();
     let sender = Uuid::new_v4();
     let end = Uuid::new_v4();
@@ -1027,9 +1035,765 @@ fn unsupported_node_types_are_listed() {
     );
     connect(&mut graph, start, "flow_out", sender, "flow_in");
     connect(&mut graph, sender, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![Stmt::Bind {
+            result: ValueId(0),
+            linear: false,
+            expr: ExprKind::CallerAddress,
+        }]
+    );
+    assert!(handler.sends.is_empty());
+    assert!(handler.uses.is_empty());
+    assert!(lowered.contract.assets.is_empty());
+    assert!(
+        lowered.notes.iter().any(|note| note.contains("GetSender")
+            && note.contains("CallerAddress")
+            && note.contains("zero address")),
+        "{:?}",
+        lowered.notes
+    );
+    assert_lean_accepts("get_sender", &lowered);
+
+    // GraphExecutor falls back to the zero address, hence the lowering note.
+    let (trace, _) = simulate_graph(&graph);
+    assert!(trace.success);
+    let step = trace
+        .steps
+        .iter()
+        .find(|step| step.node_id == sender)
+        .unwrap();
+    assert_eq!(
+        step.outputs.get("sender"),
+        Some(&serde_json::json!(
+            "0x0000000000000000000000000000000000000000"
+        ))
+    );
+
+    // CoreIR requires a caller address and aborts without one.
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_address("0xalice"),
+        )
+        .unwrap();
+    assert!(outcome.events.is_empty());
+    assert!(outcome.sends.is_empty());
+    let mut no_caller = Interpreter::new(lowered.contract.clone());
+    assert_eq!(
+        no_caller
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap_err(),
+        AbortReason::Unauthorized(HANDLER_NAME.to_string())
+    );
+
+    // CCL migration prints the sender bind and round-trips the CoreIR.
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    assert!(
+        migrated.text.contains("    let v0 = sender\n"),
+        "{}",
+        migrated.text
+    );
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn transfer_value_lowers_to_native_send_with_sender_recipient() {
+    // Start -> GetSender -> TransferValue(recipient=sender, amount=42) -> End
+    let mut graph = VisualGraph::new("Transfer Native");
+    let start = Uuid::new_v4();
+    let sender = Uuid::new_v4();
+    let transfer = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(flow_node(sender, "GetSender"));
+    graph.add_node(
+        flow_node(transfer, "TransferValue")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("recipient", "Recipient", ValueType::String).required(),
+                Port::new("amount", "Amount", ValueType::Integer).required(),
+            ])
+            .with_property("amount", serde_json::json!(42)),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", sender, "flow_in");
+    connect(&mut graph, sender, "flow_out", transfer, "flow_in");
+    connect(&mut graph, sender, "sender", transfer, "recipient");
+    connect(&mut graph, transfer, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let contract = &lowered.contract;
+    assert_eq!(contract.assets.len(), 1);
+    assert_eq!(contract.assets[0].name, "Native");
+    assert_eq!(contract.assets[0].kind, AssetKind::Coin);
+    let handler = &contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![Stmt::Bind {
+            result: ValueId(0),
+            linear: false,
+            expr: ExprKind::CallerAddress,
+        }]
+    );
+    assert_eq!(handler.uses, vec![Effect::Send("native".to_string())]);
+    assert_eq!(handler.sends.len(), 1);
+    assert_eq!(handler.sends[0].route, "native");
+    assert_eq!(handler.sends[0].recipient, var(0));
+    let transfer_value = handler.sends[0].value.as_ref().unwrap();
+    assert_eq!(transfer_value.asset, "Native");
+    assert_eq!(transfer_value.amount, lit(Literal::UInt(42)));
+    assert!(
+        lowered
+            .notes
+            .iter()
+            .any(|note| note.contains("TransferValue")
+                && note.contains("`native`")
+                && note.contains("coin")),
+        "{:?}",
+        lowered.notes
+    );
+    assert_lean_accepts("transfer_value_sender", &lowered);
+
+    let mut interpreter = Interpreter::new(contract.clone());
+    let outcome = interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_address("0xalice"),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xalice".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(42),
+        }]
+    );
+    let mut no_caller = Interpreter::new(contract.clone());
+    assert_eq!(
+        no_caller
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap_err(),
+        AbortReason::Unauthorized(HANDLER_NAME.to_string())
+    );
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "asset Native: u128",
+        "uses send(native)",
+        "let v0 = sender",
+        "send native to v0 asset Native(42)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn transfer_value_amount_resolves_connected_arithmetic_and_property_recipient() {
+    // Start -> WriteStorage(answer=42) -> ReadStorage(answer) -> Add(read, 8)
+    //       -> TransferValue(recipient="0xrecipient", amount=add) -> End
+    let mut graph = single_write_graph("answer", serde_json::json!(42));
+    let start = graph.nodes[0].id;
+    let write = graph.nodes[1].id;
+    let read = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let transfer = Uuid::new_v4();
+    let end = graph.nodes[2].id;
+
+    graph.add_node(
+        flow_node(read, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("answer")),
+    );
+    graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("b", serde_json::json!(8)),
+    );
+    graph.add_node(
+        flow_node(transfer, "TransferValue")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("recipient", "Recipient", ValueType::String).required(),
+                Port::new("amount", "Amount", ValueType::Integer).required(),
+            ])
+            .with_property("recipient", serde_json::json!("0xrecipient")),
+    );
+    graph
+        .connections
+        .retain(|conn| conn.source_node != write || conn.target_node != end);
+    connect(&mut graph, write, "flow_out", read, "flow_in");
+    connect(&mut graph, read, "flow_out", add, "flow_in");
+    connect(&mut graph, read, "value", add, "a");
+    connect(&mut graph, add, "flow_out", transfer, "flow_in");
+    connect(&mut graph, add, "result", transfer, "amount");
+    connect(&mut graph, transfer, "flow_out", end, "flow_in");
+    let _ = start;
+
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(handler.sends.len(), 1);
+    assert_eq!(
+        handler.sends[0].recipient,
+        lit(Literal::Text("0xrecipient".to_string()))
+    );
+    assert_eq!(handler.sends[0].route, "native");
+    let transfer_value = handler.sends[0].value.as_ref().unwrap();
+    assert_eq!(transfer_value.asset, "Native");
+    assert_eq!(transfer_value.amount, var(1));
+    assert_lean_accepts("transfer_value_arithmetic", &lowered);
+
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        outcome.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xrecipient".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(50),
+        }]
+    );
+    let result_event = outcome
+        .events
+        .iter()
+        .find(|event| event.event == RESULT_EVENT)
+        .unwrap();
+    assert_eq!(result_event.data, vec![Value::UInt(50)]);
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    assert!(
+        migrated
+            .text
+            .contains("send native to \"0xrecipient\" asset Native(v1)"),
+        "{}",
+        migrated.text
+    );
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn call_contract_lowers_to_valueless_messages_with_text_or_sender_recipients() {
+    // Start -> GetSender -> CallContract(ping, "0xaaa")
+    //       -> CallContract(pong, sender) -> End
+    let mut graph = VisualGraph::new("Call Contracts");
+    let start = Uuid::new_v4();
+    let sender = Uuid::new_v4();
+    let ping = Uuid::new_v4();
+    let pong = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(flow_node(sender, "GetSender"));
+    let call_node = |id: Uuid, method: &str| {
+        flow_node(id, "CallContract")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("contract_address", "Contract Address", ValueType::String).required(),
+                Port::new("method", "Method", ValueType::String).required(),
+                Port::new(
+                    "arguments",
+                    "Arguments",
+                    ValueType::Array(Box::new(ValueType::Any)),
+                ),
+            ])
+            .with_property("method", serde_json::json!(method))
+            .with_property("arguments", serde_json::json!([]))
+    };
+    graph.add_node(
+        call_node(ping, "ping").with_property("contract_address", serde_json::json!("0xaaa")),
+    );
+    graph.add_node(call_node(pong, "pong"));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", sender, "flow_in");
+    connect(&mut graph, sender, "flow_out", ping, "flow_in");
+    connect(&mut graph, ping, "flow_out", pong, "flow_in");
+    connect(&mut graph, sender, "sender", pong, "contract_address");
+    connect(&mut graph, pong, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let contract = &lowered.contract;
+    assert!(contract.assets.is_empty());
+    let handler = &contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![Stmt::Bind {
+            result: ValueId(0),
+            linear: false,
+            expr: ExprKind::CallerAddress,
+        }]
+    );
+    assert_eq!(
+        handler.uses,
+        vec![
+            Effect::Send("ping".to_string()),
+            Effect::Send("pong".to_string()),
+        ]
+    );
+    assert_eq!(handler.sends.len(), 2);
+    assert_eq!(handler.sends[0].route, "ping");
+    assert_eq!(
+        handler.sends[0].recipient,
+        lit(Literal::Text("0xaaa".to_string()))
+    );
+    assert_eq!(handler.sends[0].value, None);
+    assert_eq!(handler.sends[1].route, "pong");
+    assert_eq!(handler.sends[1].recipient, var(0));
+    assert_eq!(handler.sends[1].value, None);
+    assert!(
+        lowered
+            .notes
+            .iter()
+            .filter(|note| note.contains("CallContract")
+                && note.contains("success")
+                && note.contains("output"))
+            .count()
+            == 2,
+        "{:?}",
+        lowered.notes
+    );
+    assert_lean_accepts("call_contract_messages", &lowered);
+
+    let mut interpreter = Interpreter::new(contract.clone());
+    let outcome = interpreter
+        .call(
+            &lowered.handler_name,
+            &[],
+            &Caller::anyone().with_address("0xcaller"),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome.sends,
+        vec![
+            OutgoingMessage {
+                route: "ping".to_string(),
+                recipient: Value::Text("0xaaa".to_string()),
+                asset: None,
+                amount: None,
+            },
+            OutgoingMessage {
+                route: "pong".to_string(),
+                recipient: Value::Text("0xcaller".to_string()),
+                asset: None,
+                amount: None,
+            },
+        ]
+    );
+    let mut no_caller = Interpreter::new(contract.clone());
+    assert_eq!(
+        no_caller
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap_err(),
+        AbortReason::Unauthorized(HANDLER_NAME.to_string())
+    );
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "uses send(ping), send(pong)",
+        "let v0 = sender",
+        "send ping to \"0xaaa\"",
+        "send pong to v0",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+fn single_node_graph(
+    node_type: &str,
+    configure: impl FnOnce(VisualNode) -> VisualNode,
+) -> VisualGraph {
+    let mut graph = VisualGraph::new("Single Node");
+    let start = Uuid::new_v4();
+    let node_id = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(configure(flow_node(node_id, node_type)));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", node_id, "flow_in");
+    connect(&mut graph, node_id, "flow_out", end, "flow_in");
+    graph
+}
+
+fn dynamic_branch_with_node(
+    node_type: &str,
+    configure: impl FnOnce(VisualNode) -> VisualNode,
+) -> VisualGraph {
+    let mut graph = VisualGraph::new("Message Branch");
+    let start = Uuid::new_v4();
+    let write_flag = Uuid::new_v4();
+    let read_flag = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let branch_node = configure(flow_node(Uuid::new_v4(), node_type));
+    let false_write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    let write_node = |id: Uuid, key: &str, value: serde_json::Value| {
+        flow_node(id, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!(key))
+            .with_property("value", value)
+    };
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(write_node(write_flag, "flag", serde_json::json!(true)));
+    graph.add_node(
+        flow_node(read_flag, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("flag")),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    let branch_node_id = branch_node.id;
+    graph.add_node(branch_node);
+    graph.add_node(write_node(false_write, "ticket", serde_json::json!(false)));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_flag, "flow_in");
+    connect(&mut graph, write_flag, "flow_out", read_flag, "flow_in");
+    connect(&mut graph, read_flag, "flow_out", branch, "flow_in");
+    connect(&mut graph, read_flag, "value", branch, "condition");
+    connect(&mut graph, branch, "true_flow", branch_node_id, "flow_in");
+    connect(&mut graph, branch, "false_flow", false_write, "flow_in");
+    connect(&mut graph, branch_node_id, "flow_out", end, "flow_in");
+    connect(&mut graph, false_write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn message_nodes_refuse_dynamic_inputs_payloads_bad_recipients_and_branches() {
+    let contract_node = |method: &str, address: &str| {
+        single_node_graph("CallContract", |node| {
+            node.with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("contract_address", "Contract Address", ValueType::String).required(),
+                Port::new("method", "Method", ValueType::String).required(),
+                Port::new(
+                    "arguments",
+                    "Arguments",
+                    ValueType::Array(Box::new(ValueType::Any)),
+                ),
+            ])
+            .with_property("method", serde_json::json!(method))
+            .with_property("contract_address", serde_json::json!(address))
+        })
+    };
+
+    // Dynamic connected method is refused.
+    let mut dynamic_method = contract_node("ping", "0xaaa");
+    let start = dynamic_method.nodes[0].id;
+    let call = dynamic_method.nodes[1].id;
+    let end = dynamic_method.nodes[2].id;
+    let sender = Uuid::new_v4();
+    dynamic_method.add_node(flow_node(sender, "GetSender"));
+    dynamic_method
+        .connections
+        .retain(|conn| !(conn.source_node == start && conn.target_node == call));
+    connect(&mut dynamic_method, start, "flow_out", sender, "flow_in");
+    connect(&mut dynamic_method, sender, "flow_out", call, "flow_in");
+    connect(&mut dynamic_method, sender, "sender", call, "method");
+    let _ = end;
+    let error = lowering_error(&dynamic_method);
+    assert!(
+        error.contains("`method` is connected") && error.contains("constant method identifiers"),
+        "{error}"
+    );
+
+    // Non-identifier method is refused.
+    let error = lowering_error(&contract_node("bad-method", "0xaaa"));
+    assert!(
+        error.contains("`method` `bad-method` is not an identifier"),
+        "{error}"
+    );
+
+    // Non-empty call arguments are refused.
+    let with_arguments = single_node_graph("CallContract", |node| {
+        node.with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("contract_address", "Contract Address", ValueType::String).required(),
+            Port::new("method", "Method", ValueType::String).required(),
+            Port::new(
+                "arguments",
+                "Arguments",
+                ValueType::Array(Box::new(ValueType::Any)),
+            ),
+        ])
+        .with_property("method", serde_json::json!("ping"))
+        .with_property("contract_address", serde_json::json!("0xaaa"))
+        .with_property("arguments", serde_json::json!([1, 2]))
+    });
+    let error = lowering_error(&with_arguments);
+    assert!(
+        error.contains("non-empty call arguments are not lowered"),
+        "{error}"
+    );
+
+    // Connected arguments are refused.
+    let mut connected_arguments = contract_node("ping", "0xaaa");
+    let start = connected_arguments.nodes[0].id;
+    let call = connected_arguments.nodes[1].id;
+    let sender = Uuid::new_v4();
+    connected_arguments.add_node(flow_node(sender, "GetSender"));
+    connected_arguments
+        .connections
+        .retain(|conn| !(conn.source_node == start && conn.target_node == call));
+    connect(
+        &mut connected_arguments,
+        start,
+        "flow_out",
+        sender,
+        "flow_in",
+    );
+    connect(
+        &mut connected_arguments,
+        sender,
+        "flow_out",
+        call,
+        "flow_in",
+    );
+    connect(
+        &mut connected_arguments,
+        sender,
+        "sender",
+        call,
+        "arguments",
+    );
+    let error = lowering_error(&connected_arguments);
+    assert!(
+        error.contains("`arguments` is connected") && error.contains("no payload field"),
+        "{error}"
+    );
+
+    // TransferValue recipient/amount validation.
+    let transfer_node = |recipient: Option<serde_json::Value>, amount: serde_json::Value| {
+        single_node_graph("TransferValue", |node| {
+            let mut node = node.with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("recipient", "Recipient", ValueType::String).required(),
+                Port::new("amount", "Amount", ValueType::Integer).required(),
+            ]);
+            node = node.with_property("amount", amount);
+            if let Some(recipient) = recipient {
+                node = node.with_property("recipient", recipient);
+            }
+            node
+        })
+    };
+    let error = lowering_error(&transfer_node(None, serde_json::json!(5)));
+    assert!(error.contains("missing input `recipient`"), "{error}");
+    let error = lowering_error(&transfer_node(
+        Some(serde_json::json!(7)),
+        serde_json::json!(5),
+    ));
+    assert!(
+        error.contains("`recipient` must be a string property or connected text/address value")
+            && error.contains("a number"),
+        "{error}"
+    );
+    let error = lowering_error(&transfer_node(
+        Some(serde_json::json!("0xaaa")),
+        serde_json::json!(-1),
+    ));
+    assert!(
+        error.contains("negative integer -1") && error.contains("input `amount`"),
+        "{error}"
+    );
+
+    // Connected u128 recipient is refused.
+    let mut wrong_recipient_type =
+        transfer_node(Some(serde_json::json!("0xaaa")), serde_json::json!(5));
+    let start = wrong_recipient_type.nodes[0].id;
+    let transfer = wrong_recipient_type.nodes[1].id;
+    let end = wrong_recipient_type.nodes[2].id;
+    let add = Uuid::new_v4();
+    wrong_recipient_type.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(1))
+            .with_property("b", serde_json::json!(2)),
+    );
+    wrong_recipient_type
+        .connections
+        .retain(|conn| !(conn.source_node == start && conn.target_node == transfer));
+    connect(&mut wrong_recipient_type, start, "flow_out", add, "flow_in");
+    connect(
+        &mut wrong_recipient_type,
+        add,
+        "flow_out",
+        transfer,
+        "flow_in",
+    );
+    connect(
+        &mut wrong_recipient_type,
+        add,
+        "result",
+        transfer,
+        "recipient",
+    );
+    let _ = end;
+    let error = lowering_error(&wrong_recipient_type);
+    assert!(
+        error.contains("expected text or address") && error.contains("u128"),
+        "{error}"
+    );
+
+    // Messages inside dynamic branches are refused.
+    let transfer_branch = dynamic_branch_with_node("TransferValue", |node| {
+        node.with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("recipient", "Recipient", ValueType::String).required(),
+            Port::new("amount", "Amount", ValueType::Integer).required(),
+        ])
+        .with_property("recipient", serde_json::json!("0xaaa"))
+        .with_property("amount", serde_json::json!(5))
+    });
+    let error = lowering_error(&transfer_branch);
+    assert!(
+        error.contains("TransferValue")
+            && error.contains("inside a dynamic branch are not supported"),
+        "{error}"
+    );
+    let call_branch = dynamic_branch_with_node("CallContract", |node| {
+        node.with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("contract_address", "Contract Address", ValueType::String).required(),
+            Port::new("method", "Method", ValueType::String).required(),
+        ])
+        .with_property("method", serde_json::json!("ping"))
+        .with_property("contract_address", serde_json::json!("0xaaa"))
+    });
+    let error = lowering_error(&call_branch);
+    assert!(
+        error.contains("CallContract")
+            && error.contains("messages inside a dynamic branch are not supported"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unsupported_node_types_are_listed() {
+    let graph = single_node_graph("GetBlockTimestamp", |node| node);
     let error = lowering_error(&graph);
     assert!(
-        error.contains("cannot represent yet") && error.contains("GetSender"),
+        error.contains("cannot represent yet") && error.contains("GetBlockTimestamp"),
         "{error}"
     );
 }

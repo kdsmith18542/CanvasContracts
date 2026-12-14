@@ -6,7 +6,7 @@ use canvas_contracts::ccl::{compile_text, core_to_text, parse_contract};
 use canvas_contracts::core::{
     lean_checker::run_lean_checker, AbortReason, AssetDecl, AssetKind, AssetTransfer, BinaryOp,
     Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
-    Literal, Operand, Param, SendMessage, Stmt, StorageField, Value, ValueId,
+    Literal, Operand, OutgoingMessage, Param, SendMessage, Stmt, StorageField, Value, ValueId,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -272,6 +272,47 @@ contract Branch {
       state.put("flag", false)
       emit Ran(y)
     }
+  }
+}
+"#;
+
+const MESSAGING_CCL: &str = r#"
+contract Messaging {
+  asset Native: u128
+
+  handler notify(target: Address)
+    by anyone
+    uses send(notify)
+  {
+    send notify to target
+  }
+
+  handler ping()
+    by anyone
+    uses send(ping)
+  {
+    send ping to "0xcontract"
+  }
+
+  handler pay(target: text, amount: u128)
+    by anyone
+    uses send(native)
+  {
+    send native to target asset Native(amount)
+  }
+
+  handler pay_sender(amount: u128)
+    by anyone
+    uses send(native)
+  {
+    send native to sender asset Native(amount + 1)
+  }
+
+  handler donate()
+    by anyone
+    uses send(native)
+  {
+    send native to "0xcharity" asset Native(7)
   }
 }
 "#;
@@ -1167,6 +1208,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("Precedence", PRECEDENCE_CCL),
         ("StorageValues", STORAGE_VALUES_CCL),
         ("Branch", BRANCH_CCL),
+        ("Messaging", MESSAGING_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1565,7 +1607,7 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
     let error = core_to_text(&bad_name).unwrap_err().to_string();
     assert!(error.contains("not a CCL identifier"), "{error}");
 
-    let bare_send = CoreContract::new("BareSend").with_handler(Handler {
+    let valueless_send = CoreContract::new("BareSend").with_handler(Handler {
         name: "send_out".to_string(),
         by: CallerSpec::Anyone,
         uses: vec![Effect::Send("native".to_string())],
@@ -1579,6 +1621,263 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
             value: None,
         }],
     });
-    let error = core_to_text(&bare_send).unwrap_err().to_string();
-    assert!(error.contains("without a value"), "{error}");
+    let text = core_to_text(&valueless_send).unwrap();
+    assert!(text.contains("send native to to"), "{text}");
+
+    let non_text_recipient = CoreContract::new("UintRecipient").with_handler(Handler {
+        name: "send_out".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Send("native".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![],
+        sends: vec![SendMessage {
+            route: "native".to_string(),
+            recipient: Operand::Lit(Literal::UInt(5)),
+            value: None,
+        }],
+    });
+    let error = core_to_text(&non_text_recipient).unwrap_err().to_string();
+    assert!(error.contains("other literal recipients"), "{error}");
+
+    let undeclared_asset_send = CoreContract::new("UndeclaredAssetSend").with_handler(Handler {
+        name: "send_out".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Send("native".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("amount", uint_ty())],
+        body: vec![],
+        sends: vec![SendMessage {
+            route: "native".to_string(),
+            recipient: param_op(0),
+            value: Some(AssetTransfer {
+                asset: "Missing".to_string(),
+                amount: param_op(0),
+            }),
+        }],
+    });
+    let error = core_to_text(&undeclared_asset_send)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not declared by the contract"), "{error}");
+}
+
+#[test]
+fn messaging_sends_parse_print_lower_and_execute() {
+    let contract = parse_contract(MESSAGING_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    for expected in [
+        "    send notify to target\n",
+        "    send ping to \"0xcontract\"\n",
+        "    send native to target asset Native(amount)\n",
+        "    send native to sender asset Native(amount + 1)\n",
+        "    send native to \"0xcharity\" asset Native(7)\n",
+    ] {
+        assert!(
+            canonical.contains(expected),
+            "missing {expected:?}:\n{canonical}"
+        );
+    }
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    assert_lean_accepts("Messaging", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+    for expected in [
+        "    let v0 = sender\n",
+        "    let v1 = amount + 1\n",
+        "    send native to v0 asset Native(v1)\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+    }
+
+    let notify = core.handler("notify").unwrap();
+    assert_eq!(notify.sends.len(), 1);
+    assert_eq!(
+        notify.sends[0],
+        SendMessage {
+            route: "notify".to_string(),
+            recipient: param_op(0),
+            value: None,
+        }
+    );
+    let ping = core.handler("ping").unwrap();
+    assert_eq!(
+        ping.sends[0],
+        SendMessage {
+            route: "ping".to_string(),
+            recipient: Operand::Lit(Literal::Text("0xcontract".to_string())),
+            value: None,
+        }
+    );
+    let pay = core.handler("pay").unwrap();
+    assert_eq!(
+        pay.sends[0],
+        SendMessage {
+            route: "native".to_string(),
+            recipient: param_op(0),
+            value: Some(AssetTransfer {
+                asset: "Native".to_string(),
+                amount: param_op(1),
+            }),
+        }
+    );
+    let pay_sender = core.handler("pay_sender").unwrap();
+    assert_eq!(
+        pay_sender.body,
+        vec![
+            bind(0, false, ExprKind::CallerAddress),
+            bind(
+                1,
+                false,
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: param_op(0),
+                    right: lit(Literal::UInt(1)),
+                }
+            ),
+        ]
+    );
+    assert_eq!(
+        pay_sender.sends[0],
+        SendMessage {
+            route: "native".to_string(),
+            recipient: var(0),
+            value: Some(AssetTransfer {
+                asset: "Native".to_string(),
+                amount: var(1),
+            }),
+        }
+    );
+    let donate = core.handler("donate").unwrap();
+    assert_eq!(
+        donate.sends[0],
+        SendMessage {
+            route: "native".to_string(),
+            recipient: Operand::Lit(Literal::Text("0xcharity".to_string())),
+            value: Some(AssetTransfer {
+                asset: "Native".to_string(),
+                amount: lit(Literal::UInt(7)),
+            }),
+        }
+    );
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    let notified = interpreter
+        .call("notify", &[Value::Text("0xabc".to_string())], &anyone)
+        .unwrap();
+    assert_eq!(
+        notified.sends,
+        vec![OutgoingMessage {
+            route: "notify".to_string(),
+            recipient: Value::Text("0xabc".to_string()),
+            asset: None,
+            amount: None,
+        }]
+    );
+    let pinged = interpreter.call("ping", &[], &anyone).unwrap();
+    assert_eq!(
+        pinged.sends,
+        vec![OutgoingMessage {
+            route: "ping".to_string(),
+            recipient: Value::Text("0xcontract".to_string()),
+            asset: None,
+            amount: None,
+        }]
+    );
+    let paid = interpreter
+        .call(
+            "pay",
+            &[Value::Text("0xbob".to_string()), Value::UInt(25)],
+            &anyone,
+        )
+        .unwrap();
+    assert_eq!(
+        paid.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xbob".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(25),
+        }]
+    );
+    let sender_pay = interpreter
+        .call(
+            "pay_sender",
+            &[Value::UInt(4)],
+            &Caller::anyone().with_address("0xalice"),
+        )
+        .unwrap();
+    assert_eq!(
+        sender_pay.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xalice".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(5),
+        }]
+    );
+    let no_caller = interpreter
+        .call("pay_sender", &[Value::UInt(4)], &anyone)
+        .unwrap_err();
+    assert_eq!(no_caller, AbortReason::Unauthorized("pay_sender".into()));
+    let donated = interpreter.call("donate", &[], &anyone).unwrap();
+    assert_eq!(
+        donated.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xcharity".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(7),
+        }]
+    );
+}
+
+#[test]
+fn empty_uses_clause_roundtrips_for_pure_handlers() {
+    let source = "contract Pure {\n  handler noop()\n    by anyone\n    uses\n  {\n  }\n}\n";
+    let contract = parse_contract(source).unwrap();
+    assert!(contract.handlers[0].uses.is_empty());
+    assert!(contract.handlers[0].body.is_empty());
+    assert_eq!(contract.canonical_text(), source);
+    let core = contract.to_core().unwrap();
+    assert!(core.handlers[0].uses.is_empty());
+    assert!(core.handlers[0].body.is_empty());
+    assert_lean_accepts("Pure", &core);
+    assert_eq!(core_to_text(&core).unwrap(), source);
+}
+
+#[test]
+fn send_source_rules_refuse_undeclared_assets_missing_effects_and_malformed_syntax() {
+    let undeclared = MESSAGING_CCL.replace("asset Native(amount)", "asset Gold(amount)");
+    let error = compile_text(&undeclared).unwrap_err().to_string();
+    assert!(error.contains("`Gold` is not a declared asset"), "{error}");
+
+    let missing_effect = MESSAGING_CCL.replace("uses send(ping)", "uses now");
+    let error = compile_text(&missing_effect).unwrap_err().to_string();
+    assert!(
+        error.contains("must declare `send(ping)` in `uses`"),
+        "{error}"
+    );
+
+    let malformed_asset = MESSAGING_CCL.replace("asset Native(amount)", "asset 123(amount)");
+    let error = compile_text(&malformed_asset).unwrap_err().to_string();
+    assert!(
+        error.contains("expected identifier") && error.contains("123"),
+        "{error}"
+    );
+
+    let missing_amount_paren = MESSAGING_CCL.replace("asset Native(amount)", "asset Native amount");
+    let error = compile_text(&missing_amount_paren).unwrap_err().to_string();
+    assert!(error.contains("expected `(`"), "{error}");
 }

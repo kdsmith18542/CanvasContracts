@@ -63,7 +63,11 @@ pub fn format_contract(contract: &Contract) -> String {
         };
         let _ = writeln!(out, "    by {by}");
         let uses: Vec<String> = handler.uses.iter().map(format_effect).collect();
-        let _ = writeln!(out, "    uses {}", uses.join(", "));
+        if uses.is_empty() {
+            let _ = writeln!(out, "    uses");
+        } else {
+            let _ = writeln!(out, "    uses {}", uses.join(", "));
+        }
         let _ = writeln!(out, "  {{");
         write_statements(&mut out, &handler.body, 4);
         let _ = writeln!(out, "  }}");
@@ -234,7 +238,16 @@ pub fn format_stmt(stmt: &Stmt) -> String {
                 Expr::Ident(name) => name.clone(),
                 other => format_expr(other, 0),
             };
-            format!("send {route} to {recipient} <- {}", format_expr(value, 0))
+            match value {
+                SendValue::NoValue => format!("send {route} to {recipient}"),
+                SendValue::Linear(expr) => {
+                    format!("send {route} to {recipient} <- {}", format_expr(expr, 0))
+                }
+                SendValue::Asset { asset, amount } => format!(
+                    "send {route} to {recipient} asset {asset}({})",
+                    format_expr(amount, 0)
+                ),
+            }
         }
         Stmt::If { .. } => {
             let mut out = String::new();

@@ -18,10 +18,12 @@ src/
   fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
   core/                 CoreIR v1: typed contract/handler model (incl. typed
-                        storage maps and run-time Stmt::If), deterministic CBOR
-                        + SHA-256 hash, executable Rust reference interpreter,
-                        differential harness + Lean checker client, graph→CoreIR
-                        lowering (docs/reference/graph-migration.md)
+                        storage maps, run-time Stmt::If and queued sends),
+                        deterministic CBOR + SHA-256 hash, executable Rust
+                        reference interpreter, differential harness + Lean
+                        checker client, graph→CoreIR lowering (arithmetic,
+                        storage, If, GetSender/CallContract/TransferValue;
+                        docs/reference/graph-migration.md)
   ccl/                  CCL text syntax: lexer/parser, canonical formatter +
                         text_hash, lowering to CoreIR, CoreIR->text printer
                         (from_core.rs), graph->CCL migration (migrate.rs)
@@ -194,6 +196,20 @@ signatures never satisfy `--trusted-signers`.
   lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; branch
   merges are only allowed at a shared `End` and value-producing branch nodes
   are refused.
+- **Messages and sender**: `GetSender` lowers to `ExprKind::CallerAddress`
+  (`CoreType::Address`; CoreIR aborts `unauthorized` without a caller address
+  while legacy `GraphExecutor` returns the zero address). `CallContract`
+  lowers to a value-less `SendMessage` with a constant identifier method route
+  and `contract_address` recipient (string or connected text/address) plus
+  `Effect::Send(route)`; it refuses dynamic/connected/non-identifier methods,
+  connected or non-empty `arguments` and messages inside dynamic branches.
+  `TransferValue` lowers to route `native` with `AssetTransfer { asset:
+  "Native", amount }` (amount from `resolve_int_input`, recipient from
+  `resolve_text_input`, `Native` declared as a `Coin`) plus
+  `Effect::Send("native")`. CCL supports `send route to recipient` (no value),
+  `send route to recipient asset Asset(amount)` and the linear `<-` form, with
+  `sender`/identifier/text-literal recipients and empty `uses` for pure
+  handlers; `core_to_text` round-trips all variants.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
   deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
   unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
@@ -239,12 +255,14 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (`docs/reference/releases.md`).
 - `artifact build` still uses the legacy graph → AST → WASM path for the WASM
   artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
-  (arithmetic, constant `If`, `Map<text, u128 | text | bool>` storage), records
-  `not_lowerable` otherwise, and a release binary does not yet bundle
-  `core_cli` (set `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce).
-- Remaining graph node families (crypto/proof, system access, messages, value
-  transfer, logic nodes `And`/`Or`/`Not`) and dynamic branches that merge at a
-  non-`End` node or produce result values are still refused by graph lowering.
+  (arithmetic, constant/run-time `If`, `Map<text, u128 | text | bool>` storage,
+  `GetSender`/`CallContract`/`TransferValue`), records `not_lowerable`
+  otherwise, and a release binary does not yet bundle `core_cli` (set
+  `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce). Legacy
+  `GraphExecutor` still refuses `CallContract`/`TransferValue` locally.
+- Remaining graph node families (crypto/proof, system access, logic nodes
+  `And`/`Or`/`Not`) and dynamic branches that merge at a non-`End` node or
+  produce result values are still refused by graph lowering.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

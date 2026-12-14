@@ -64,8 +64,10 @@ contract Storage_Read_Write {
 ## Mapping
 
 The whole graph becomes one CoreIR handler named `main` with `by anyone`, no
-parameters, no typestate and no sends. `lowered.notes` records migration
-decisions for the safety report / human reviewer.
+parameters and no typestate. Message nodes populate `Handler.sends` (delivered
+after the handler body), contract `assets` and `Effect::Send(route)` entries.
+`lowered.notes` records migration decisions for the safety report / human
+reviewer.
 
 | Graph node | CoreIR lowering |
 |------------|-----------------|
@@ -74,12 +76,16 @@ decisions for the safety report / human reviewer.
 | `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch nodes must not merge except at a shared `End`, and branch nodes with result values are refused |
 | `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
+| `GetSender` | `bind vN = CallerAddress` with type `CoreType::Address`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `unauthorized` when the caller has no address |
+| `CallContract` | value-less `SendMessage { route: <constant method identifier>, recipient: <contract_address>, value: None }` plus `Effect::Send(route)`; `contract_address` comes from a string property or a connected text/address value. Connected/non-identifier/dynamic methods, connected `arguments`, non-empty `arguments` properties (CoreIR `SendMessage` has no payload field) and nodes inside dynamic branches are refused. The `success`/`output` ports are not produced, and legacy `GraphExecutor` refuses local call execution |
+| `TransferValue` | `SendMessage { route: "native", recipient: <recipient>, value: Some(AssetTransfer { asset: "Native", amount }) }` plus `Effect::Send("native")`; `amount` resolves from a non-negative integer property or connected `u128` arithmetic/storage value, `recipient` from a string property or connected text/address value, and asset `Native` is declared as `AssetKind::Coin`. Nodes inside dynamic branches and invalid inputs are refused; legacy `GraphExecutor` refuses local transfers |
 
 - The final value-producing node (the value legacy WASM `main` returned) is
   reported through an `emit GraphResult(<value>)` event so the handler's output
   is observable and comparable with `GraphExecutor`.
-- `uses` collects `write(storage)`, `read(storage)` and `emit(GraphResult)` as
-  used; the lowered contract passes the Lean per-build checker.
+- `uses` collects `write(storage)`, `read(storage)`, `send(route)` and
+  `emit(GraphResult)` as used; the lowered contract passes the Lean per-build
+  checker.
 - Graphs that write storage get a note that `main` is `by anyone` and needs an
   access-control guard before production use.
 - Arithmetic is noted as checked `u128` arithmetic: legacy `i64` wrapping and
@@ -96,14 +102,20 @@ decisions for the safety report / human reviewer.
 `lower_graph` returns `GraphLoweringError` naming the node and limitation for:
 
 - **Unsupported node types**: `DecodeProof`, `VerifySignature`, ChronoNode,
-  Resurgence, `CallContract`, `TransferValue`, `GetSender`, `HashSha256`, logic
-  nodes, etc. (the `dormancy_oracle` fixture is refused listing `DecodeProof`
-  and `VerifySignature`). They need CoreIR operations that do not exist yet
-  (crypto/proof/system access, messages, value transfer, boolean connectives).
+  Resurgence, `HashSha256`, logic nodes, etc. (the `dormancy_oracle` fixture is
+  refused listing `DecodeProof` and `VerifySignature`). They need CoreIR
+  operations that do not exist yet (crypto/proof/system access, boolean
+  connectives).
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
   (a non-`End` node reachable by both branches), and **value-producing nodes
   inside a dynamic branch**.
+- **Message lowering limitations**: `CallContract` methods must be constant
+  identifiers; connected method inputs, connected `arguments`, non-empty
+  `arguments` properties, and `CallContract`/`TransferValue` nodes inside
+  dynamic branches are refused. `TransferValue` recipients must be strings or
+  connected text/address values, and its amount must resolve to a non-negative
+  `u128` value.
 - **Mixed storage value types**: one graph uses one `storage` map with one
   value type; writing both a text and a `u128` value (or another mix) is
   refused, and `null`/arrays/objects have no CoreIR storage value.
@@ -140,6 +152,18 @@ stored boolean flag (both true/false outcomes, shared `End`, nested CCL
 mixed-type refusal, a read → add arithmetic flow (`42 + 8 = 50`), an empty
 `Start → End` no-op, and refusal cases for every limitation above.
 
+Message nodes cannot be compared against `GraphExecutor` because legacy
+`CallContract`/`TransferValue` refuse local execution and `GetSender` falls
+back to the zero address. Their lowering is instead verified directly: the
+`GetSender` zero-address note and `CallerAddress` bind, `CallContract`
+value-less messages with text/`sender` recipients, `TransferValue` native
+sends with property/arithmetic/`sender` operands and the declared `Native`
+coin, runtime queued sends and caller-address aborts in the CoreIR interpreter,
+Lean checker acceptance of the canonical CBOR, and CCL migration round-trips.
+Refusals cover dynamic/connected/non-identifier methods, connected and
+non-empty arguments, missing/non-string/wrong-typed recipients, negative
+amounts and message nodes inside dynamic branches.
+
 ## Tests for the CCL conversion
 
 `tests/ccl_migration_tests.rs` runs `graph_to_ccl` over the supported
@@ -159,7 +183,7 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   `manifest.validation.core_check_hash`), and records `not_lowerable` with the
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
-- Converting the remaining nodes (crypto/proof/system access, messages, value
-  transfer, logic nodes `And`/`Or`/`Not`, and merging/value-producing dynamic
-  branches) comes with the back-end and library work; those graphs are refused
-  by both `lower_graph` and `graph_to_ccl` with reasons.
+- Converting the remaining nodes (crypto/proof/system access, logic nodes
+  `And`/`Or`/`Not`, and merging/value-producing dynamic branches) comes with
+  the back-end and library work; those graphs are refused by both `lower_graph`
+  and `graph_to_ccl` with reasons.

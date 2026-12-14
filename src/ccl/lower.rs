@@ -477,35 +477,64 @@ impl LowerCtx<'_> {
                 self.seen_send = true;
                 let recipient_operand = self.lower_expr(recipient)?;
                 self.consume(&recipient_operand)?;
-                let value_operand = self.lower_expr(value)?;
-                let Operand::Var(id) = &value_operand else {
-                    return self.error(format!(
-                        "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
-                        self.handler.name
-                    ));
-                };
-                let id = *id;
-                let Some(entry) = self.linear_live.remove(&id) else {
-                    if let Some(existing) = self.linear_consumed.get(&id).cloned() {
-                        return self.error(format!(
-                            "handler `{}`: linear value `{existing}` is used more than once",
-                            self.handler.name
-                        ));
+                match value {
+                    SendValue::NoValue => {
+                        self.sends.push(SendMessage {
+                            route: route.clone(),
+                            recipient: recipient_operand,
+                            value: None,
+                        });
                     }
-                    return self.error(format!(
-                        "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
-                        self.handler.name
-                    ));
-                };
-                self.linear_consumed.insert(id, entry.name);
-                self.sends.push(SendMessage {
-                    route: route.clone(),
-                    recipient: recipient_operand,
-                    value: Some(AssetTransfer {
-                        asset: entry.asset,
-                        amount: Operand::Var(id),
-                    }),
-                });
+                    SendValue::Linear(expr) => {
+                        let value_operand = self.lower_expr(expr)?;
+                        let Operand::Var(id) = &value_operand else {
+                            return self.error(format!(
+                                "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
+                                self.handler.name
+                            ));
+                        };
+                        let id = *id;
+                        let Some(entry) = self.linear_live.remove(&id) else {
+                            if let Some(existing) = self.linear_consumed.get(&id).cloned() {
+                                return self.error(format!(
+                                    "handler `{}`: linear value `{existing}` is used more than once",
+                                    self.handler.name
+                                ));
+                            }
+                            return self.error(format!(
+                                "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
+                                self.handler.name
+                            ));
+                        };
+                        self.linear_consumed.insert(id, entry.name);
+                        self.sends.push(SendMessage {
+                            route: route.clone(),
+                            recipient: recipient_operand,
+                            value: Some(AssetTransfer {
+                                asset: entry.asset,
+                                amount: Operand::Var(id),
+                            }),
+                        });
+                    }
+                    SendValue::Asset { asset, amount } => {
+                        if !self.is_asset(asset) {
+                            return self.error(format!(
+                                "handler `{}`: `send` asset `{asset}` is not a declared asset",
+                                self.handler.name
+                            ));
+                        }
+                        let amount_operand = self.lower_expr(amount)?;
+                        self.consume(&amount_operand)?;
+                        self.sends.push(SendMessage {
+                            route: route.clone(),
+                            recipient: recipient_operand,
+                            value: Some(AssetTransfer {
+                                asset: asset.clone(),
+                                amount: amount_operand,
+                            }),
+                        });
+                    }
+                }
                 Ok(())
             }
         }

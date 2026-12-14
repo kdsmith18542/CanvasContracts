@@ -62,7 +62,7 @@ contract <Name> {
   storage { <field>: <Type> ... }
   handler <name>(<param>: <Type>, ...) [in <State> [-> <State>]]
     by <anyone | role <Role> | actor <name>>
-    uses <effect> [, <effect> ...]
+    uses [<effect> [, <effect> ...]]
   {
     <statement> ...
   }
@@ -74,6 +74,8 @@ contract <Name> {
   `Map<K, V>`, `Vault<T>`, `Cap<Role>`, `BoundedVec<T, N>`, `Option<T>`,
   `Result<T, E>`, `Decimal<D>`. An `asset` unit must be `u128` in CoreIR v1.
 - **Effects**: `read(map)`, `write(map)`, `send(route)`, `emit(Event)`, `now`.
+  Effect-free handlers may write `uses` with no effects (canonical) before the
+  body block; `uses now` declares the `Now` effect.
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
@@ -83,9 +85,16 @@ contract <Name> {
     (`0`, `false`, empty text/bytes) when missing;
   - `emit <Event>(<arg>, ...)`;
   - `send <route> to <recipient> <- <asset-expr>` — queues an outgoing
-    message carrying a linear asset value; no statement may follow a `send`
-    (messages leave after the handler body), though several `send`s may follow
-    each other;
+    message carrying a linear asset value (`SendMessage.value = Some(...)`);
+    no statement may follow a `send` (messages leave after the handler body),
+    though several `send`s may follow each other;
+  - `send <route> to <recipient>` — queues a value-less outgoing message
+    (`value = None`, for example a contract call);
+  - `send <route> to <recipient> asset <Asset>(<amount>)` — queues an outgoing
+    message transferring an explicit `u128` amount of a declared asset;
+    `<amount>` may be any non-linear `u128` expression;
+  - `<recipient>` is `sender` (`CallerAddress`), an identifier (parameter or
+    local) or a string literal;
   - `if <expr> { <statements> } else { <statements> }` — run-time conditional
     lowered to `Stmt::If`; both blocks are mandatory, branches are printed
     with two-space nested indentation, `send` inside a branch is refused
@@ -119,7 +128,9 @@ rule:
 - storage operations need matching `uses` effects: `get`/`take` require
   `read(map)` or `write(map)`, `put` requires `write(map)`, `emit` requires
   `emit(Event)`, `send` requires `send(route)`;
-- `send` needs a linear asset value.
+- `send ... <- <expr>` needs a linear asset value; `send ... asset
+  Asset(<amount>)` needs a declared asset and a non-linear `u128` amount;
+  value-less sends only need the `send(route)` effect.
 
 The resulting CoreIR is then re-checked independently by the Lean per-build
 checker over the canonical CBOR (`core_cli check`, see
@@ -141,16 +152,17 @@ syntax tree and prints one canonical text; it self-checks that
 `parse(text).to_core() == core`, so it refuses rather than silently changing a
 contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
-`StorageValues` with `Map<text, text>` / `Map<text, bool>`, and the migrated
-arithmetic/storage/branching fixtures).
+`StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
+`Messaging` contract with value-less and inline-asset sends, pure handlers with
+empty `uses`, and the migrated arithmetic/storage/branching/message fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
 `in State -> NextState` on the handler instead), `Bind` of a constant or
 parameter (CCL inlines those into operands), asset kind `vault`, `Map`
-`max_entries`, `unit` literals, non-negative `int` literals, sends without a
-linear asset value or with a literal recipient, and names that are not CCL
-identifiers.
+`max_entries`, `unit` literals, non-negative `int` literals, send recipients
+that are neither bindings/parameters nor text literals, sends declaring an
+undeclared asset, and names that are not CCL identifiers.
 
 ## Graph → CCL migration
 
@@ -205,7 +217,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (12 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (15 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -213,13 +225,16 @@ expression form, a `StorageValues` contract with `Map<text, text>` and
 `Map<text, bool>` maps (defaults, overwrite semantics, atomic type-mismatch
 abort), a `Branch` contract with `if`/`else` (canonical nested printing,
 branch-local binds with sequential value IDs, runtime branching, both
-outcomes, non-bool condition abort, send/linear branch refusals), and CoreIR →
-CCL text → CoreIR round-trips that preserve the exact CoreIR hash and pass the
-Lean checker (plus refusal cases for non-representable forms). It also checks
-source-level refusals for dropped/reused/copied linear values, missing
-capabilities, undeclared names/types/maps/states/roles, missing effects,
-statements after `send`, non-linear sends, duplicate handlers and unsupported
-clauses.
+outcomes, non-bool condition abort, send/linear branch refusals), a `Messaging`
+contract with value-less sends, string/`sender` recipients, `asset
+Native(amount)` transfers and runtime queued-send checks (plus a pure handler
+with empty `uses`), and CoreIR → CCL text → CoreIR round-trips that preserve
+the exact CoreIR hash and pass the Lean checker (plus refusal cases for
+non-representable forms). It also checks source-level refusals for
+dropped/reused/copied linear values, missing capabilities, undeclared
+names/types/maps/states/roles/assets, missing effects, statements after
+`send`, non-linear sends, malformed send syntax, duplicate handlers and
+unsupported clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and

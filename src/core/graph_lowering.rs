@@ -35,8 +35,8 @@
 //! the reason.
 
 use super::{
-    BinaryOp, CallerSpec, CoreContract, CoreType, Effect, ExprKind, Handler, Literal, Operand,
-    Stmt, StorageField, ValueId, CORE_IR_SCHEMA,
+    AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, Effect,
+    ExprKind, Handler, Literal, Operand, SendMessage, Stmt, StorageField, ValueId, CORE_IR_SCHEMA,
 };
 use crate::compiler::graph_ir::{GraphIR, GraphIRConnection, GraphIRNode};
 use crate::types::{NodeId, VisualGraph};
@@ -61,6 +61,9 @@ const SUPPORTED_NODES: &[&str] = &[
     "If",
     "ReadStorage",
     "WriteStorage",
+    "GetSender",
+    "CallContract",
+    "TransferValue",
 ];
 
 /// Error raised when a graph cannot be represented faithfully in CoreIR v1.
@@ -133,6 +136,9 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         last_value: None,
         storage_used: false,
         storage_value_type: None,
+        assets: Vec::new(),
+        sends: Vec::new(),
+        branch_depth: 0,
         notes: Vec::new(),
     };
 
@@ -170,6 +176,9 @@ struct Lowerer<'a> {
     last_value: Option<Operand>,
     storage_used: bool,
     storage_value_type: Option<CoreType>,
+    assets: Vec<AssetDecl>,
+    sends: Vec<SendMessage>,
+    branch_depth: usize,
     notes: Vec<String>,
 }
 
@@ -264,6 +273,7 @@ impl Lowerer<'_> {
             .insert((if_id, "false_flow".to_string()), port == "false_flow");
         let outer_statements = std::mem::take(&mut self.statements);
         let outer_last = self.last_value.clone();
+        self.branch_depth += 1;
         let result = (|| -> Result<Vec<Stmt>, GraphLoweringError> {
             for node_id in branch_nodes {
                 if self.handled_nodes.contains(node_id) {
@@ -288,6 +298,7 @@ impl Lowerer<'_> {
             }
             Ok(std::mem::take(&mut self.statements))
         })();
+        self.branch_depth -= 1;
         self.statements = outer_statements;
         self.last_value = outer_last;
         result
@@ -567,6 +578,107 @@ impl Lowerer<'_> {
                 self.storage_used = true;
                 self.flow.insert((node.id, "flow_out".to_string()), true);
             }
+            "GetSender" => {
+                let result = self.bind(false, ExprKind::CallerAddress);
+                self.values.insert((node.id, "sender".to_string()), result);
+                self.value_types.insert(
+                    (node.id, "sender".to_string()),
+                    CoreType::Address { chain: None },
+                );
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "GetSender node `{}` lowered to ExprKind::CallerAddress; CoreIR aborts when the caller has no address while GraphExecutor falls back to the zero address",
+                    node.id
+                ));
+            }
+            "CallContract" => {
+                if self.branch_depth > 0 {
+                    return Err(GraphLoweringError::new(format!(
+                        "{label}: messages inside a dynamic branch are not supported (CoreIR sends run after the handler body)"
+                    )));
+                }
+                if let Some(conn) = self.incoming(node.id, "method") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `method` is connected to node `{}` output `{}`; only constant method identifiers are supported",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                let route = node
+                    .properties
+                    .get("method")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: missing string `method` property",
+                            label
+                        ))
+                    })?;
+                if !is_route_identifier(route) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `method` `{route}` is not an identifier; CoreIR routes must be constant identifiers",
+                        label
+                    )));
+                }
+                let route = route.to_string();
+                if let Some(conn) = self.incoming(node.id, "arguments") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `arguments` is connected to node `{}` output `{}`; CoreIR SendMessage has no payload field, so call arguments are not lowered",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                match node.properties.get("arguments") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::Array(items)) if items.is_empty() => {}
+                    Some(other) => {
+                        return Err(GraphLoweringError::new(format!(
+                            "{}: `arguments` is {}; CoreIR SendMessage has no payload field, so non-empty call arguments are not lowered",
+                            label,
+                            json_kind(other)
+                        )));
+                    }
+                }
+                let recipient = self.resolve_text_input(node, "contract_address")?;
+                self.sends.push(SendMessage {
+                    route: route.clone(),
+                    recipient,
+                    value: None,
+                });
+                self.add_effect(Effect::Send(route.clone()));
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "CallContract node `{}` lowered to outgoing message route `{route}`; its `success`/`output` ports are not produced and legacy GraphExecutor refuses local call execution",
+                    node.id
+                ));
+            }
+            "TransferValue" => {
+                if self.branch_depth > 0 {
+                    return Err(GraphLoweringError::new(format!(
+                        "{label}: value transfers inside a dynamic branch are not supported (CoreIR sends run after the handler body)"
+                    )));
+                }
+                let amount = self.resolve_int_input(node, "amount")?;
+                let recipient = self.resolve_text_input(node, "recipient")?;
+                if !self.assets.iter().any(|asset| asset.name == "Native") {
+                    self.assets.push(AssetDecl {
+                        name: "Native".to_string(),
+                        kind: AssetKind::Coin,
+                    });
+                }
+                self.sends.push(SendMessage {
+                    route: "native".to_string(),
+                    recipient,
+                    value: Some(AssetTransfer {
+                        asset: "Native".to_string(),
+                        amount,
+                    }),
+                });
+                self.add_effect(Effect::Send("native".to_string()));
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "TransferValue node `{}` lowered to outgoing `native` message transferring asset `Native` (declared as a coin); legacy GraphExecutor refuses local transfers",
+                    node.id
+                ));
+            }
             other => {
                 return Err(GraphLoweringError::new(format!(
                     "{}: node type `{other}` is not supported",
@@ -617,6 +729,55 @@ impl Lowerer<'_> {
             ))
         })?;
         parse_uint_property(property, &format!("{label}: input `{port}`"))
+    }
+
+    fn resolve_text_input(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+    ) -> Result<Operand, GraphLoweringError> {
+        let label = format!("{} node `{}`", node.node_type, node.id);
+        if let Some(conn) = self.incoming(node.id, port).cloned() {
+            let operand = self
+                .values
+                .get(&(conn.source, conn.source_port.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}`, which produces no value",
+                        label, conn.source, conn.source_port
+                    ))
+                })?;
+            if let Some(ty) = self
+                .value_types
+                .get(&(conn.source, conn.source_port.clone()))
+            {
+                if !matches!(ty, CoreType::Text | CoreType::Address { .. }) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}` of type {}; expected text or address",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
+        }
+        let property = node.properties.get(port).ok_or_else(|| {
+            GraphLoweringError::new(format!(
+                "{}: missing input `{port}` (no connection and no property)",
+                label
+            ))
+        })?;
+        match property {
+            serde_json::Value::String(text) => Ok(Operand::Lit(Literal::Text(text.clone()))),
+            other => Err(GraphLoweringError::new(format!(
+                "{}: input `{port}` must be a string property or connected text/address value, found {}",
+                label,
+                json_kind(other)
+            ))),
+        }
     }
 
     fn constant_key(&self, node: &GraphIRNode, label: &str) -> Result<String, GraphLoweringError> {
@@ -676,7 +837,7 @@ impl Lowerer<'_> {
             next_state: None,
             params: Vec::new(),
             body: self.statements,
-            sends: Vec::new(),
+            sends: self.sends,
         };
         let name = if graph_name.trim().is_empty() {
             "Contract".to_string()
@@ -686,7 +847,7 @@ impl Lowerer<'_> {
         let contract = CoreContract {
             schema: CORE_IR_SCHEMA.to_string(),
             name,
-            assets: Vec::new(),
+            assets: self.assets,
             roles: Vec::new(),
             states: Vec::new(),
             initial_state: None,
@@ -699,6 +860,15 @@ impl Lowerer<'_> {
             notes,
         })
     }
+}
+
+fn is_route_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn is_amount_map_type(ty: &CoreType) -> bool {

@@ -553,6 +553,111 @@ fn conditional_scenario() -> Scenario {
     }
 }
 
+/// Contract exercising outgoing messages: value-less calls, native asset
+/// transfers with literal/parameter/linear/arithmetic operands, `CallerAddress`
+/// recipients and a send whose amount type mismatches (atomic abort).
+fn messages_scenario() -> Scenario {
+    let contract = CoreContract::new("Messages")
+        .with_assets(vec![AssetDecl {
+            name: "Native".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_handler(Handler {
+            name: "ping".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Send("ping".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![],
+            sends: vec![SendMessage {
+                route: "ping".to_string(),
+                recipient: lit(Literal::Text("0xcontract".to_string())),
+                value: None,
+            }],
+        })
+        .with_handler(Handler {
+            name: "pay".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Send("native".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("to", CoreType::Text), param("amount", uint_ty())],
+            body: vec![],
+            sends: vec![SendMessage {
+                route: "native".to_string(),
+                recipient: param_op(0),
+                value: Some(AssetTransfer {
+                    asset: "Native".to_string(),
+                    amount: param_op(1),
+                }),
+            }],
+        })
+        .with_handler(Handler {
+            name: "pay_sender".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Send("native".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, ExprKind::CallerAddress),
+                bind(
+                    1,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: param_op(0),
+                        right: lit(Literal::UInt(1)),
+                    },
+                ),
+            ],
+            sends: vec![SendMessage {
+                route: "native".to_string(),
+                recipient: var(0),
+                value: Some(AssetTransfer {
+                    asset: "Native".to_string(),
+                    amount: var(1),
+                }),
+            }],
+        })
+        .with_handler(Handler {
+            name: "bad_pay".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Send("native".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", CoreType::Text)],
+            body: vec![],
+            sends: vec![SendMessage {
+                route: "native".to_string(),
+                recipient: lit(Literal::Text("0xrecipient".to_string())),
+                value: Some(AssetTransfer {
+                    asset: "Native".to_string(),
+                    amount: param_op(0),
+                }),
+            }],
+        });
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("ping", vec![], caller(None, &[], &[])),
+            call(
+                "pay",
+                vec![text("bob"), Value::UInt(25)],
+                caller(None, &[], &[]),
+            ),
+            call(
+                "pay_sender",
+                vec![Value::UInt(4)],
+                caller(Some("0xalice"), &[], &[]),
+            ),
+            call("bad_pay", vec![text("oops")], caller(None, &[], &[])),
+        ],
+    }
+}
+
 /// Contract with typed scalar storage maps (`Map<text, text>` and
 /// `Map<text, bool>`): overwrite/read/default semantics and type-mismatch
 /// aborts must agree between Rust and Lean.
@@ -1305,6 +1410,45 @@ fn linear_use_rules_agree_between_rust_and_lean() {
 #[test]
 fn conditional_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("conditional", &conditional_scenario());
+}
+
+#[test]
+fn messages_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("messages", &messages_scenario());
+}
+
+#[test]
+fn messages_semantics_queues_sends_and_aborts_atomically() {
+    let outcome = run_scenario(&messages_scenario()).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(outcome.results[0].sends.len(), 1);
+    assert_eq!(outcome.results[0].sends[0].route, "ping");
+    assert_eq!(outcome.results[0].sends[0].recipient, text("0xcontract"));
+    assert_eq!(outcome.results[0].sends[0].asset, None);
+    assert_eq!(outcome.results[0].sends[0].amount, None);
+
+    assert!(outcome.results[1].ok);
+    assert_eq!(outcome.results[1].sends.len(), 1);
+    assert_eq!(outcome.results[1].sends[0].route, "native");
+    assert_eq!(outcome.results[1].sends[0].recipient, text("bob"));
+    assert_eq!(outcome.results[1].sends[0].asset.as_deref(), Some("Native"));
+    assert_eq!(outcome.results[1].sends[0].amount, Some(25));
+
+    assert!(outcome.results[2].ok);
+    assert_eq!(outcome.results[2].sends.len(), 1);
+    assert_eq!(outcome.results[2].sends[0].route, "native");
+    assert_eq!(outcome.results[2].sends[0].recipient, text("0xalice"));
+    assert_eq!(outcome.results[2].sends[0].asset.as_deref(), Some("Native"));
+    assert_eq!(outcome.results[2].sends[0].amount, Some(5));
+
+    assert!(!outcome.results[3].ok);
+    assert!(outcome.results[3].sends.is_empty());
+    assert!(outcome.results[3].events.is_empty());
+    let error = serde_json::to_value(outcome.results[3].error.as_ref().unwrap()).unwrap();
+    assert_eq!(error["kind"], "type_mismatch");
+    assert_eq!(error["expected"], "uint");
+    assert_eq!(error["found"], "text");
+    assert!(outcome.storage.is_empty());
 }
 
 #[test]

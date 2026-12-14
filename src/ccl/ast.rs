@@ -93,13 +93,22 @@ pub enum Stmt {
     Send {
         route: String,
         recipient: Expr,
-        value: Expr,
+        value: SendValue,
     },
     If {
         condition: Expr,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+}
+
+/// Payload of a `send` statement: no value, an existing linear asset value
+/// (`<- expr`), or an explicit asset amount (`asset Asset(expr)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendValue {
+    NoValue,
+    Linear(Expr),
+    Asset { asset: String, amount: Expr },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
