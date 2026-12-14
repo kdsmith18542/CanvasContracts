@@ -72,8 +72,8 @@ decisions for the safety report / human reviewer.
 | `Start`, `End` | flow bookkeeping only |
 | `Add`, `Subtract`, `Multiply`, `Divide` | `CheckedBinOp` statements on `u128` values (inputs from connections or non-negative integer properties) |
 | `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note |
-| `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, u128>` |
-| `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler |
+| `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
+| `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
 
 - The final value-producing node (the value legacy WASM `main` returned) is
   reported through an `emit GraphResult(<value>)` event so the handler's output
@@ -84,6 +84,12 @@ decisions for the safety report / human reviewer.
   access-control guard before production use.
 - Arithmetic is noted as checked `u128` arithmetic: legacy `i64` wrapping and
   overflow behaviour is not preserved.
+- Storage maps are typed. `u128`/asset amount maps accumulate with checked
+  addition, so repeated writes to one key are refused; `text` and `bool` maps
+  overwrite scalar entries (matching `GraphExecutor`) and repeated writes are
+  allowed. Scalar maps get a migration note; `ReadStorage` of a missing key is
+  still refused because `GraphExecutor` returns `null` while CoreIR returns a
+  typed default (`0`, `false`, empty text/bytes).
 
 ## Refused with a reason (not silently changed)
 
@@ -96,14 +102,15 @@ decisions for the safety report / human reviewer.
   (crypto/proof/system access, messages, value transfer, boolean connectives).
 - **Run-time `If` conditions** (a connected `condition` input): CoreIR v1
   handlers are straight-line and cannot lower dynamic branching.
-- **Non-integer storage values**: `branching_true` / `branching_false` write
-  the strings `"true_path"` / `"false_path"`; CoreIR v1 storage maps hold
-  `u128` amounts only (strings, booleans, null are not representable).
+- **Mixed storage value types**: one graph uses one `storage` map with one
+  value type; writing both a text and a `u128` value (or another mix) is
+  refused, and `null`/arrays/objects have no CoreIR storage value.
 - **Negative integer inputs**: graph lowering uses `u128`.
-- **Repeated `WriteStorage` to one key**: `GraphExecutor` overwrites, while
-  CoreIR `put` accumulates amounts.
+- **Repeated amount `WriteStorage` to one key**: `GraphExecutor` overwrites,
+  while CoreIR amount-map `put` accumulates; repeated scalar text/bool writes
+  are allowed because `put` overwrites them in both engines.
 - **`ReadStorage` before any write of that key**: `GraphExecutor` reads `null`
-  while CoreIR reads `0`.
+  while CoreIR returns a typed default.
 - **Connected (dynamic) keys** for storage nodes; only constant string keys are
   supported.
 - **Cycles**.
@@ -114,27 +121,31 @@ decisions for the safety report / human reviewer.
 `GraphExecutor` (legacy) and the CoreIR reference interpreter and compares:
 
 - final storage (`GraphExecutor` JSON storage vs the CoreIR `storage` map
-  with tagged text keys decoded back to strings);
+  with tagged text keys decoded back to strings and typed values — `u128`,
+  text, bool — compared as JSON);
 - the final value (`GraphExecutor` last `result`/`value` trace output vs the
   `GraphResult` event);
 - success, and acceptance of the lowered contract's canonical CBOR by the Lean
   per-build checker (`core_cli check`) when available.
 
 Covered fixtures: `simple_arithmetic` (value 30), `multi_arithmetic` (6),
-`storage_rw` (value 42, `stored_value = 42`), plus synthetic graphs for
-constant `If` branches (only the active branch is lowered), a read → add
+`storage_rw` (value 42, `stored_value = 42`), `branching_true` /
+`branching_false` (string storage `branch_result = "true_path"` /
+`"false_path"` through constant `If` folding), plus synthetic graphs for
+constant `If` branches (only the active branch is lowered), boolean/string
+scalar writes, repeated scalar overwrite, mixed-type refusal, a read → add
 arithmetic flow (`42 + 8 = 50`), an empty `Start → End` no-op, and refusal
 cases for every limitation above.
 
 ## Tests for the CCL conversion
 
 `tests/ccl_migration_tests.rs` runs `graph_to_ccl` over the supported
-fixtures, checks the canonical text fixes point, lowerings equal direct
-`lower_graph` output (modulo sanitized name), notes are preserved, and the Lean
-checker accepts the migrated contract's canonical CBOR. It also checks the
-refusal reasons for `branching_true`, `branching_false` and `dormancy_oracle`,
-contract identifier sanitization, and the `ccl migrate`/`ccl format` CLI
-commands.
+fixtures (`simple_arithmetic`, `multi_arithmetic`, `storage_rw`,
+`branching_true`, `branching_false`), checks the canonical text fixed point,
+lowerings equal direct `lower_graph` output (modulo sanitized name), notes are
+preserved, and the Lean checker accepts the migrated contract's canonical
+CBOR. It also checks the refusal reason for `dormancy_oracle`, contract
+identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
 
 ## Not yet done
 
@@ -146,6 +157,6 @@ commands.
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
 - Converting the remaining nodes (crypto/proof/system access, messages, value
-  transfer, strings/bools in storage, dynamic branching) comes with the
-  back-end and library work; those graphs are refused by both `lower_graph`
-  and `graph_to_ccl` with reasons.
+  transfer, logic nodes and dynamic branching — CoreIR handlers are still
+  straight-line) comes with the back-end and library work; those graphs are
+  refused by both `lower_graph` and `graph_to_ccl` with reasons.

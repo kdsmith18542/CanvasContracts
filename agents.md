@@ -173,6 +173,15 @@ signatures never satisfy `--trusted-signers`.
 - **Fuzzing**: cargo-fuzz targets live in `fuzz/fuzz_targets/` and call
   `canvas_contracts::fuzz::fuzz_*` in `src/fuzz.rs` (compiled and smoke-tested
   by normal `cargo test`); keep target bodies in `src/fuzz.rs` so CI covers them.
+- **Typed storage**: CoreIR storage maps store typed runtime values. `uint`
+  and `asset` maps are amount maps (missing = 0, `put` adds with overflow
+  check, `take` subtracts with insufficient-balance abort); scalar maps
+  (`text`, `bool`, `bytes`, `int`, `unit`, `address`) overwrite on `put`,
+  return typed defaults on `get` and abort with `type_mismatch` on wrong types.
+  Keep Rust `src/core/interp.rs`, Lean `CanvasCore/Semantics.lean` and
+  differential snapshots (`EntrySnapshot { key_hex, value }`) in lockstep.
+  Graph lowering picks one `storage: Map<text, V>` value type per graph
+  (`u128`/`text`/`bool`) and refuses mixed types.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
   deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
   unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
@@ -218,9 +227,12 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (`docs/reference/releases.md`).
 - `artifact build` still uses the legacy graph → AST → WASM path for the WASM
   artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
-  (arithmetic, constant `If`, `Map<text, u128>` storage), records
+  (arithmetic, constant `If`, `Map<text, u128 | text | bool>` storage), records
   `not_lowerable` otherwise, and a release binary does not yet bundle
   `core_cli` (set `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce).
+- Dynamic run-time `If` (connected boolean condition) and the remaining graph
+  node families (crypto/proof, system access, messages, value transfer) are
+  still refused by graph lowering; CoreIR handlers are straight-line.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

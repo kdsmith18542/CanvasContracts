@@ -81,7 +81,14 @@ rules that the Lean semantics will define:
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge). Reusing it aborts with
   `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
-- **Storage:** `StorageTake { map, key, amount }` removes an amount and aborts
+- **Typed storage maps:** each `Map<K, V>` storage field stores values of its
+  declared `V`. `uint` and `asset` maps are amount maps: missing keys read
+  `0`, `PutStorage` adds a `uint` with checked addition (overflow aborts) and
+  `StorageTake` subtracts with an insufficient-balance abort. Scalar maps
+  (`text`, `bool`, `bytes`, `int`, `unit`, `address`) overwrite on
+  `PutStorage`, return typed defaults when missing (`false`, `""`, empty
+  bytes, `0`) and abort with a type mismatch on wrong-typed puts or `take`.
+- **Storage amounts:** `StorageTake { map, key, amount }` removes an amount and aborts
   with `InsufficientBalance { map, available, requested }` if the balance is
   too small; `PutStorage` adds a `uint` into the map entry with a checked add.
 - **Capabilities:** `AssetMint` requires the capability role named in the
@@ -122,7 +129,8 @@ theorem fails the build.
 `src/core/differential.rs` defines a JSON `Scenario` (`contract`,
 `initial_balances`, `calls` with handler, `Value` args and caller) and a
 normalized `ScenarioOutcome` (`results` per call with ok/state/sends/events/
-error, final `state`, sorted storage snapshot with hex-encoded tagged keys).
+error, final `state`, sorted storage snapshot with hex-encoded tagged keys and
+typed `value` objects — uint amounts as decimal strings, text, bool, bytes).
 `run_scenario` executes it on the Rust interpreter. In Lean,
 `CanvasCore.Differential` decodes the same JSON, runs `Interpreter.call` and
 prints the same outcome shape via the `core_cli` executable
@@ -142,6 +150,8 @@ JSON for:
 - **toolbox** — every `CoreType` variant, every expression form, all abort
   reasons, `u128`/`i128` edge cases, truncated signed division and key
   encodings for bytes/text/bool/int keys (31 calls).
+- **typed_storage** — `Map<text, text>` and `Map<text, bool>` defaults,
+  overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.

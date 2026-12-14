@@ -207,6 +207,52 @@ contract AllTypes {
 }
 "#;
 
+const STORAGE_VALUES_CCL: &str = r#"
+contract StorageValues {
+  storage {
+    labels: Map<text, text>
+    flags: Map<text, bool>
+  }
+
+  handler set_label(key: text, value: text)
+    by anyone
+    uses write(labels)
+  {
+    labels.put(key, value)
+  }
+
+  handler get_label(key: text)
+    by anyone
+    uses read(labels), emit(LabelRead)
+  {
+    let value = labels.get(key)
+    emit LabelRead(value)
+  }
+
+  handler put_wrong_label(key: text, amount: u128)
+    by anyone
+    uses write(labels)
+  {
+    labels.put(key, amount)
+  }
+
+  handler set_flag(key: text, value: bool)
+    by anyone
+    uses write(flags)
+  {
+    flags.put(key, value)
+  }
+
+  handler get_flag(key: text)
+    by anyone
+    uses read(flags), emit(FlagRead)
+  {
+    let value = flags.get(key)
+    emit FlagRead(value)
+  }
+}
+"#;
+
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -1096,6 +1142,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("Escrow", ESCROW_CCL),
         ("AllTypes", ALL_TYPES_CCL),
         ("Precedence", PRECEDENCE_CCL),
+        ("StorageValues", STORAGE_VALUES_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1140,6 +1187,107 @@ contract Calc {
   }
 }
 "#;
+
+#[test]
+fn text_and_bool_storage_records_roundtrip_and_overwrite() {
+    let (_, core) = compile_text(STORAGE_VALUES_CCL).unwrap();
+    assert_lean_accepts("StorageValues", &core);
+    let text = core_to_text(&core).unwrap();
+    let (tree, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(tree.canonical_text(), text);
+    assert!(text.contains("labels: Map<text, text>"), "{text}");
+    assert!(text.contains("flags: Map<text, bool>"), "{text}");
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+
+    // Missing scalar entries return typed defaults.
+    let missing_label = interpreter
+        .call("get_label", &[Value::Text("none".into())], &anyone)
+        .unwrap();
+    assert_eq!(
+        missing_label.events[0].data,
+        vec![Value::Text(String::new())]
+    );
+    let missing_flag = interpreter
+        .call("get_flag", &[Value::Text("none".into())], &anyone)
+        .unwrap();
+    assert_eq!(missing_flag.events[0].data, vec![Value::Bool(false)]);
+
+    // put overwrites scalar entries instead of accumulating.
+    interpreter
+        .call(
+            "set_label",
+            &[Value::Text("greeting".into()), Value::Text("hello".into())],
+            &anyone,
+        )
+        .unwrap();
+    interpreter
+        .call(
+            "set_label",
+            &[Value::Text("greeting".into()), Value::Text("world".into())],
+            &anyone,
+        )
+        .unwrap();
+    let label = interpreter
+        .call("get_label", &[Value::Text("greeting".into())], &anyone)
+        .unwrap();
+    assert_eq!(label.events[0].data, vec![Value::Text("world".into())]);
+    assert_eq!(
+        interpreter
+            .storage_value("labels", &Value::Text("greeting".into()))
+            .unwrap(),
+        Value::Text("world".into())
+    );
+
+    interpreter
+        .call(
+            "set_flag",
+            &[Value::Text("ready".into()), Value::Bool(true)],
+            &anyone,
+        )
+        .unwrap();
+    interpreter
+        .call(
+            "set_flag",
+            &[Value::Text("ready".into()), Value::Bool(false)],
+            &anyone,
+        )
+        .unwrap();
+    let flag = interpreter
+        .call("get_flag", &[Value::Text("ready".into())], &anyone)
+        .unwrap();
+    assert_eq!(flag.events[0].data, vec![Value::Bool(false)]);
+    assert_eq!(
+        interpreter
+            .storage_value("flags", &Value::Text("ready".into()))
+            .unwrap(),
+        Value::Bool(false)
+    );
+
+    // Runtime type mismatches abort atomically and leave the text entry intact.
+    let mismatch = interpreter
+        .call(
+            "put_wrong_label",
+            &[Value::Text("greeting".into()), Value::UInt(7)],
+            &anyone,
+        )
+        .unwrap_err();
+    assert_eq!(
+        mismatch,
+        AbortReason::TypeMismatch {
+            expected: "text",
+            found: "uint"
+        }
+    );
+    assert_eq!(
+        interpreter
+            .storage_value("labels", &Value::Text("greeting".into()))
+            .unwrap(),
+        Value::Text("world".into())
+    );
+}
 
 #[test]
 fn core_to_text_refuses_forms_ccl_cannot_represent() {

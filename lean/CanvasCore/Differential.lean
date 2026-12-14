@@ -507,10 +507,10 @@ def bytesLt : List UInt8 → List UInt8 → Bool
   | x :: xs, y :: ys =>
       if x < y then true else if y < x then false else bytesLt xs ys
 
-def entryToJson (entry : List UInt8 × Nat) : Json :=
+def entryToJson (entry : List UInt8 × Value) : Json :=
   Json.mkObj [
     ("key_hex", toJson (bytesToHex entry.1)),
-    ("amount", toJson (toString entry.2))
+    ("value", valueToJson entry.2)
   ]
 
 def storageToJson (storage : Storage) : List Json :=

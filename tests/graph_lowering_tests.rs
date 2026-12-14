@@ -159,20 +159,26 @@ fn assert_lowering_fidelity(name: &str, graph: &VisualGraph) {
     }
 
     // 2. Final storage: GraphExecutor key->value map vs CoreIR `storage` map
-    //    with text keys encoded as 0x02 || UTF-8.
-    let mut expected_storage: BTreeMap<String, u128> = BTreeMap::new();
+    //    with text keys encoded as 0x02 || UTF-8 and typed values.
+    let mut expected_storage: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     for (key, value) in &context.storage {
-        let amount = value.as_u64().unwrap_or_else(|| {
-            panic!("{name}: non-integer GraphExecutor storage value for `{key}`")
-        }) as u128;
-        expected_storage.insert(key.clone(), amount);
+        let normalized = match value {
+            serde_json::Value::Number(number) => {
+                let amount = number.as_u64().unwrap_or_else(|| {
+                    panic!("{name}: negative GraphExecutor storage value for `{key}`")
+                });
+                serde_json::json!(amount)
+            }
+            other => other.clone(),
+        };
+        expected_storage.insert(key.clone(), normalized);
     }
-    let mut actual_storage: BTreeMap<String, u128> = BTreeMap::new();
+    let mut actual_storage: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     if let Some(entries) = interpreter.storage().get(STORAGE_MAP) {
-        for (key_bytes, amount) in entries {
+        for (key_bytes, value) in entries {
             assert_eq!(key_bytes.first(), Some(&0x02), "{name}: text key tag");
             let key = String::from_utf8(key_bytes[1..].to_vec()).expect("text key");
-            actual_storage.insert(key, *amount);
+            actual_storage.insert(key, value_to_json(value));
         }
     }
     assert_eq!(actual_storage, expected_storage, "{name}: final storage");
@@ -200,6 +206,57 @@ fn multi_arithmetic_lowering_matches_graph_executor() {
 #[test]
 fn storage_rw_lowering_matches_graph_executor() {
     assert_lowering_fidelity("storage_rw", &load_fixture("storage_rw"));
+}
+
+#[test]
+fn branching_fixtures_lower_with_string_storage_and_match_graph_executor() {
+    for (fixture, expected) in [
+        ("branching_true", "true_path"),
+        ("branching_false", "false_path"),
+    ] {
+        let graph = load_fixture(fixture);
+        assert_lowering_fidelity(fixture, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let field = &lowered.contract.storage[0];
+        assert_eq!(field.name, STORAGE_MAP);
+        assert_eq!(
+            field.ty,
+            CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Text),
+                max_entries: None,
+            },
+            "{fixture}: storage map value type"
+        );
+        let handler = &lowered.contract.handlers[0];
+        assert_eq!(
+            handler.body,
+            vec![Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: Operand::Lit(Literal::Text("branch_result".to_string())),
+                value: Operand::Lit(Literal::Text(expected.to_string())),
+            }],
+            "{fixture}: body"
+        );
+        assert!(lowered
+            .notes
+            .iter()
+            .any(|note| note.contains("holds text values") && note.contains("overwrites")));
+        assert!(lowered
+            .notes
+            .iter()
+            .any(|note| note.contains("by anyone") && note.contains("access-control")));
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text("branch_result".to_string()))
+                .unwrap(),
+            Value::Text(expected.to_string())
+        );
+    }
 }
 
 #[test]
@@ -276,20 +333,6 @@ fn lowering_error(graph: &VisualGraph) -> String {
 
 #[test]
 fn fixtures_coreir_v1_cannot_express_are_refused_with_reasons() {
-    let branching_true = lowering_error(&load_fixture("branching_true"));
-    assert!(
-        branching_true.contains("WriteStorage")
-            && branching_true.contains("branch_result")
-            && branching_true.contains("u128 amounts only")
-            && branching_true.contains("a string"),
-        "{branching_true}"
-    );
-    let branching_false = lowering_error(&load_fixture("branching_false"));
-    assert!(
-        branching_false.contains("branch_result") && branching_false.contains("u128 amounts only"),
-        "{branching_false}"
-    );
-
     let dormancy = lowering_error(&load_fixture("dormancy_oracle"));
     assert!(
         dormancy.contains("cannot represent yet")
@@ -512,18 +555,123 @@ fn single_write_graph(key: &str, value: serde_json::Value) -> VisualGraph {
 }
 
 #[test]
-fn non_integer_storage_value_is_refused_with_its_type() {
-    let error = lowering_error(&single_write_graph("flag", serde_json::json!(true)));
+fn scalar_storage_values_lower_and_overwrite() {
+    for (name, value, expected_type, expected_value) in [
+        (
+            "bool",
+            serde_json::json!(true),
+            CoreType::Bool,
+            Value::Bool(true),
+        ),
+        (
+            "string",
+            serde_json::json!("hello"),
+            CoreType::Text,
+            Value::Text("hello".to_string()),
+        ),
+    ] {
+        let graph = single_write_graph(name, value);
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let field = &lowered.contract.storage[0];
+        assert_eq!(
+            field.ty,
+            CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(expected_type),
+                max_entries: None,
+            }
+        );
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text(name.to_string()))
+                .unwrap(),
+            expected_value
+        );
+    }
+
+    // Null, arrays and objects are still refused with their JSON kind.
+    for (value, kind) in [
+        (serde_json::Value::Null, "null"),
+        (serde_json::json!([1, 2]), "an array"),
+        (serde_json::json!({"a": 1}), "an object"),
+    ] {
+        let error = lowering_error(&single_write_graph("bad", value));
+        assert!(
+            error.contains("bad") && error.contains(kind) && error.contains("text or bool"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn mixed_storage_value_types_are_refused() {
+    let mut graph = single_write_graph("name", serde_json::json!("hello"));
+    let first_write = graph.nodes[1].id;
+    let end = graph.nodes[2].id;
+    let second_write = Uuid::new_v4();
+    graph.add_node(
+        flow_node(second_write, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("count"))
+            .with_property("value", serde_json::json!(7)),
+    );
+    graph
+        .connections
+        .retain(|conn| conn.source_node != first_write || conn.target_node != end);
+    connect(&mut graph, first_write, "flow_out", second_write, "flow_in");
+    connect(&mut graph, second_write, "flow_out", end, "flow_in");
+    let error = lowering_error(&graph);
     assert!(
-        error.contains("flag")
-            && error.contains("a boolean")
-            && error.contains("u128 amounts only"),
+        error.contains("count")
+            && error.contains("writes a u128 value")
+            && error.contains("already holds text values")
+            && error.contains("mixed-type storage"),
         "{error}"
     );
-    let error = lowering_error(&single_write_graph("name", serde_json::json!("hello")));
-    assert!(
-        error.contains("a string") && error.contains("u128 amounts only"),
-        "{error}"
+}
+
+#[test]
+fn repeated_scalar_storage_write_overwrites_in_both_engines() {
+    let mut graph = single_write_graph("label", serde_json::json!("first"));
+    let first_write = graph.nodes[1].id;
+    let end = graph.nodes[2].id;
+    let second_write = Uuid::new_v4();
+    graph.add_node(
+        flow_node(second_write, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("label"))
+            .with_property("value", serde_json::json!("second")),
+    );
+    graph
+        .connections
+        .retain(|conn| conn.source_node != first_write || conn.target_node != end);
+    connect(&mut graph, first_write, "flow_out", second_write, "flow_in");
+    connect(&mut graph, second_write, "flow_out", end, "flow_in");
+    assert_lowering_fidelity("repeated_text_write", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let handler_name = lowered.handler_name;
+    let mut interpreter = Interpreter::new(lowered.contract);
+    interpreter
+        .call(&handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("label".to_string()))
+            .unwrap(),
+        Value::Text("second".to_string())
     );
 }
 

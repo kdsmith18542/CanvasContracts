@@ -463,6 +463,161 @@ fn linear_rules_scenario() -> Scenario {
     }
 }
 
+/// Contract with typed scalar storage maps (`Map<text, text>` and
+/// `Map<text, bool>`): overwrite/read/default semantics and type-mismatch
+/// aborts must agree between Rust and Lean.
+fn typed_storage_scenario() -> Scenario {
+    let map_field = |name: &str, value: CoreType| StorageField {
+        name: name.to_string(),
+        ty: CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(value),
+            max_entries: None,
+        },
+    };
+    let contract = CoreContract::new("TypedStorage")
+        .with_storage(vec![
+            map_field("labels", CoreType::Text),
+            map_field("flags", CoreType::Bool),
+        ])
+        .with_handler(Handler {
+            name: "set_label".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("labels".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("value", CoreType::Text)],
+            body: vec![Stmt::PutStorage {
+                map: "labels".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "get_label".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Read("labels".to_string()),
+                Effect::Emit("LabelRead".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::StorageGet {
+                        map: "labels".to_string(),
+                        key: param_op(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "LabelRead".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "set_flag".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("flags".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("value", CoreType::Bool)],
+            body: vec![Stmt::PutStorage {
+                map: "flags".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "get_flag".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Read("flags".to_string()),
+                Effect::Emit("FlagRead".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text)],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::StorageGet {
+                        map: "flags".to_string(),
+                        key: param_op(0),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "FlagRead".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "put_wrong_label".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("labels".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("amount", uint_ty())],
+            body: vec![Stmt::PutStorage {
+                map: "labels".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "take_label".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Read("labels".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("amount", uint_ty())],
+            body: vec![bind(
+                0,
+                true,
+                ExprKind::StorageTake {
+                    map: "labels".to_string(),
+                    key: param_op(0),
+                    amount: param_op(1),
+                },
+            )],
+            sends: vec![],
+        });
+
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("get_label", vec![text("missing")], anyone()),
+            call("get_flag", vec![text("missing")], anyone()),
+            call("set_label", vec![text("a"), text("hello")], anyone()),
+            call("set_label", vec![text("a"), text("world")], anyone()),
+            call("get_label", vec![text("a")], anyone()),
+            call("set_flag", vec![text("ready"), Value::Bool(true)], anyone()),
+            call(
+                "set_flag",
+                vec![text("ready"), Value::Bool(false)],
+                anyone(),
+            ),
+            call("get_flag", vec![text("ready")], anyone()),
+            call("put_wrong_label", vec![text("a"), Value::UInt(7)], anyone()),
+            call("get_label", vec![text("a")], anyone()),
+            call("take_label", vec![text("a"), Value::UInt(1)], anyone()),
+            call("get_flag", vec![text("ready")], anyone()),
+        ],
+    }
+}
+
 /// Contract exercising every CoreType variant, every expression form and all
 /// abort reasons in one scenario.
 fn toolbox_contract() -> CoreContract {
@@ -1058,6 +1213,45 @@ fn linear_use_rules_agree_between_rust_and_lean() {
 }
 
 #[test]
+fn typed_storage_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("typed_storage", &typed_storage_scenario());
+}
+
+#[test]
+fn typed_storage_semantics_defaults_overwrites_and_type_aborts() {
+    let outcome = run_scenario(&typed_storage_scenario()).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(
+        outcome.results[0].events[0].data,
+        vec![Value::Text(String::new())]
+    );
+    assert!(outcome.results[1].ok);
+    assert_eq!(outcome.results[1].events[0].data, vec![Value::Bool(false)]);
+    assert!(outcome.results[2].ok && outcome.results[3].ok);
+    assert!(outcome.results[4].ok);
+    assert_eq!(outcome.results[4].events[0].data, vec![text("world")]);
+    assert!(outcome.results[5].ok && outcome.results[6].ok);
+    assert!(outcome.results[7].ok);
+    assert_eq!(outcome.results[7].events[0].data, vec![Value::Bool(false)]);
+    assert_eq!(abort_kind(&outcome, 8).as_deref(), Some("type_mismatch"));
+    assert!(outcome.results[9].ok);
+    assert_eq!(outcome.results[9].events[0].data, vec![text("world")]);
+    assert_eq!(abort_kind(&outcome, 10).as_deref(), Some("type_mismatch"));
+    assert!(outcome.results[11].ok);
+    assert_eq!(outcome.results[11].events[0].data, vec![Value::Bool(false)]);
+
+    assert_eq!(outcome.storage.len(), 2);
+    assert_eq!(outcome.storage[0].map, "flags");
+    assert_eq!(outcome.storage[0].entries.len(), 1);
+    assert_eq!(outcome.storage[0].entries[0].key_hex, "027265616479");
+    assert_eq!(outcome.storage[0].entries[0].value, Value::Bool(false));
+    assert_eq!(outcome.storage[1].map, "labels");
+    assert_eq!(outcome.storage[1].entries.len(), 1);
+    assert_eq!(outcome.storage[1].entries[0].key_hex, "0261");
+    assert_eq!(outcome.storage[1].entries[0].value, text("world"));
+}
+
+#[test]
 fn toolbox_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("toolbox", &toolbox_scenario());
 }
@@ -1121,9 +1315,10 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
                 .unwrap()
                 .iter()
                 .map(|entry| {
+                    assert_eq!(entry["value"]["kind"], "uint");
                     (
                         entry["key_hex"].as_str().unwrap().to_string(),
-                        entry["amount"].as_str().unwrap().to_string(),
+                        entry["value"]["value"].as_str().unwrap().to_string(),
                     )
                 })
                 .collect();
@@ -1176,5 +1371,5 @@ fn linear_rules_scenario_hits_dropped_and_reused_linear_values() {
     assert_eq!(outcome.storage[0].map, "balances");
     assert_eq!(outcome.storage[0].entries.len(), 1);
     assert_eq!(outcome.storage[0].entries[0].key_hex, "02616c696365");
-    assert_eq!(outcome.storage[0].entries[0].amount, 10);
+    assert_eq!(outcome.storage[0].entries[0].value, Value::UInt(10));
 }

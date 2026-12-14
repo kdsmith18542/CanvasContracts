@@ -12,19 +12,23 @@
 //!
 //! - arithmetic lowers to checked u128 `CheckedBinOp` statements (legacy i64
 //!   wrapping/overflow differences are reported in the lowering notes);
-//! - storage nodes use one CoreIR map `storage: Map<text, u128>`; a
-//!   `WriteStorage` lowers to `put` and a `ReadStorage` to `get` with a
-//!   constant text key. Keys must be written at most once before they are read
-//!   (CoreIR `put` accumulates instead of overwriting, and a missing
-//!   `ReadStorage` key is `null` in `GraphExecutor` but `0` in CoreIR);
+//! - storage nodes use one CoreIR map `storage: Map<text, V>` where `V` is
+//!   `u128` (amount writes), `text` (string writes) or `bool` (boolean
+//!   writes), chosen from the graph's write values; mixed value types are
+//!   refused. A `WriteStorage` lowers to `put` and a `ReadStorage` to `get`
+//!   with a constant text key. Amount maps accumulate with checked addition,
+//!   so a key may be written at most once (GraphExecutor overwrites); scalar
+//!   text/bool maps are overwritten by `put` and may be written again. Keys
+//!   must be written before they are read (a missing `ReadStorage` key is
+//!   `null` in `GraphExecutor` but a CoreIR default);
 //! - the final value-producing node is reported through a `GraphResult`
 //!   event so the handler's output is observable and can be compared with the
 //!   `GraphExecutor` trace.
 //!
-//! Anything else (strings/booleans in storage, run-time `If` conditions,
+//! Anything else (mixed storage value types, run-time `If` conditions,
 //! negative integers, crypto/ChronoNode/Resurgence/runtime nodes, repeated
-//! writes to one key, reads of unwritten keys) is refused with a message
-//! naming the node and the reason.
+//! amount writes to one key, reads of unwritten keys) is refused with a
+//! message naming the node and the reason.
 
 use super::{
     BinaryOp, CallerSpec, CoreContract, CoreType, Effect, ExprKind, Handler, Literal, Operand,
@@ -117,9 +121,11 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         uses: Vec::new(),
         flow: HashMap::new(),
         values: HashMap::new(),
+        value_types: HashMap::new(),
         written_keys: Vec::new(),
         last_value: None,
         storage_used: false,
+        storage_value_type: None,
         notes: Vec::new(),
     };
 
@@ -147,9 +153,12 @@ struct Lowerer<'a> {
     flow: HashMap<(NodeId, String), bool>,
     /// Value operands produced by nodes, by (node, output port).
     values: HashMap<(NodeId, String), Operand>,
+    /// CoreIR type of each value operand produced by a node.
+    value_types: HashMap<(NodeId, String), CoreType>,
     written_keys: Vec<String>,
     last_value: Option<Operand>,
     storage_used: bool,
+    storage_value_type: Option<CoreType>,
     notes: Vec<String>,
 }
 
@@ -216,6 +225,10 @@ impl Lowerer<'_> {
                 let result = self.bind(false, ExprKind::CheckedBinOp { op, left, right });
                 self.values
                     .insert((node.id, "result".to_string()), result.clone());
+                self.value_types.insert(
+                    (node.id, "result".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
                 self.last_value = Some(result);
                 self.flow.insert((node.id, "flow_out".to_string()), true);
                 self.notes.push(format!(
@@ -265,10 +278,16 @@ impl Lowerer<'_> {
                 let key = self.constant_key(node, &label)?;
                 if !self.written_keys.iter().any(|written| written == &key) {
                     return Err(GraphLoweringError::new(format!(
-                        "{}: reads key `{key}` before any WriteStorage; GraphExecutor would read null while CoreIR reads 0, so this graph is not lowered",
+                        "{}: reads key `{key}` before any WriteStorage; GraphExecutor would read null while CoreIR returns a typed default, so this graph is not lowered",
                         label
                     )));
                 }
+                let value_type = self.storage_value_type.clone().ok_or_else(|| {
+                    GraphLoweringError::new(format!(
+                        "{}: reads key `{key}` but the storage map value type is unknown",
+                        label
+                    ))
+                })?;
                 self.add_effect(Effect::Read(STORAGE_MAP.to_string()));
                 self.storage_used = true;
                 let result = self.bind(
@@ -282,23 +301,40 @@ impl Lowerer<'_> {
                     .insert((node.id, "value".to_string()), result.clone());
                 self.values
                     .insert((node.id, "result".to_string()), result.clone());
+                self.value_types
+                    .insert((node.id, "value".to_string()), value_type.clone());
+                self.value_types
+                    .insert((node.id, "result".to_string()), value_type);
                 self.last_value = Some(result);
                 self.flow.insert((node.id, "flow_out".to_string()), true);
             }
             "WriteStorage" => {
                 let key = self.constant_key(node, &label)?;
                 let connection = self.incoming(node.id, "value").cloned();
-                let value = match connection {
-                    Some(conn) => self
-                        .values
-                        .get(&(conn.source, conn.source_port.clone()))
-                        .cloned()
-                        .ok_or_else(|| {
-                            GraphLoweringError::new(format!(
-                                "{}: `value` is connected to node `{}` output `{}`, which produces no value",
-                                label, conn.source, conn.source_port
-                            ))
-                        })?,
+                let (value, value_type) = match connection {
+                    Some(conn) => {
+                        let operand = self
+                            .values
+                            .get(&(conn.source, conn.source_port.clone()))
+                            .cloned()
+                            .ok_or_else(|| {
+                                GraphLoweringError::new(format!(
+                                    "{}: `value` is connected to node `{}` output `{}`, which produces no value",
+                                    label, conn.source, conn.source_port
+                                ))
+                            })?;
+                        let ty = self
+                            .value_types
+                            .get(&(conn.source, conn.source_port.clone()))
+                            .cloned()
+                            .ok_or_else(|| {
+                                GraphLoweringError::new(format!(
+                                    "{}: `value` from node `{}` output `{}` has no known CoreIR type",
+                                    label, conn.source, conn.source_port
+                                ))
+                            })?;
+                        (operand, ty)
+                    }
                     None => {
                         let property = node.properties.get("value").ok_or_else(|| {
                             GraphLoweringError::new(format!(
@@ -307,13 +343,22 @@ impl Lowerer<'_> {
                             ))
                         })?;
                         match property {
-                            serde_json::Value::Number(_) => parse_uint_property(
-                                property,
-                                &format!("{label} (key `{key}`): `value`"),
-                            )?,
+                            serde_json::Value::Number(_) => (
+                                parse_uint_property(
+                                    property,
+                                    &format!("{label} (key `{key}`): `value`"),
+                                )?,
+                                CoreType::UInt { bits: 128 },
+                            ),
+                            serde_json::Value::String(text) => {
+                                (Operand::Lit(Literal::Text(text.clone())), CoreType::Text)
+                            }
+                            serde_json::Value::Bool(flag) => {
+                                (Operand::Lit(Literal::Bool(*flag)), CoreType::Bool)
+                            }
                             other => {
                                 return Err(GraphLoweringError::new(format!(
-                                    "{} (key `{key}`): `value` is {}; CoreIR v1 storage maps hold u128 amounts only (strings, booleans and null are not representable yet)",
+                                    "{} (key `{key}`): `value` is {}; CoreIR v1 storage maps hold u128 amounts, text or bool values (null, arrays and objects are not representable)",
                                     label,
                                     json_kind(other)
                                 )));
@@ -321,9 +366,33 @@ impl Lowerer<'_> {
                         }
                     }
                 };
-                if self.written_keys.iter().any(|written| written == &key) {
+                if let Some(existing) = &self.storage_value_type {
+                    if existing != &value_type {
+                        return Err(GraphLoweringError::new(format!(
+                            "{} (key `{key}`): writes a {} value but storage map `{}` already holds {} values; CoreIR v1 maps have one value type, so mixed-type storage is not lowered",
+                            label,
+                            core_type_label(&value_type),
+                            STORAGE_MAP,
+                            core_type_label(existing)
+                        )));
+                    }
+                } else {
+                    if !is_amount_map_type(&value_type) {
+                        self.notes.push(format!(
+                            "storage map `{STORAGE_MAP}` holds {} values (`put` overwrites scalar entries instead of accumulating amounts)",
+                            core_type_label(&value_type)
+                        ));
+                    }
+                    self.storage_value_type = Some(value_type.clone());
+                }
+                if self.written_keys.iter().any(|written| written == &key)
+                    && self
+                        .storage_value_type
+                        .as_ref()
+                        .is_some_and(is_amount_map_type)
+                {
                     return Err(GraphLoweringError::new(format!(
-                        "{}: writes key `{key}` more than once; CoreIR v1 `put` accumulates amounts rather than overwriting, so this graph is not lowered",
+                        "{}: writes key `{key}` more than once; CoreIR v1 amount-map `put` accumulates rather than overwriting, so this graph is not lowered",
                         label
                     )));
                 }
@@ -332,7 +401,9 @@ impl Lowerer<'_> {
                     key: Operand::Lit(Literal::Text(key.clone())),
                     value,
                 });
-                self.written_keys.push(key);
+                if !self.written_keys.iter().any(|written| written == &key) {
+                    self.written_keys.push(key);
+                }
                 self.add_effect(Effect::Write(STORAGE_MAP.to_string()));
                 self.storage_used = true;
                 self.flow.insert((node.id, "flow_out".to_string()), true);
@@ -354,7 +425,7 @@ impl Lowerer<'_> {
     ) -> Result<Operand, GraphLoweringError> {
         let label = format!("{} node `{}`", node.node_type, node.id);
         if let Some(conn) = self.incoming(node.id, port).cloned() {
-            return self
+            let operand = self
                 .values
                 .get(&(conn.source, conn.source_port.clone()))
                 .cloned()
@@ -363,7 +434,22 @@ impl Lowerer<'_> {
                         "{}: input `{port}` is connected to node `{}` output `{}`, which produces no value",
                         label, conn.source, conn.source_port
                     ))
-                });
+                })?;
+            if let Some(ty) = self
+                .value_types
+                .get(&(conn.source, conn.source_port.clone()))
+            {
+                if !matches!(ty, CoreType::UInt { .. }) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}` of type {}; arithmetic expects u128 values",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
         }
         let property = node.properties.get(port).ok_or_else(|| {
             GraphLoweringError::new(format!(
@@ -412,7 +498,11 @@ impl Lowerer<'_> {
                 name: STORAGE_MAP.to_string(),
                 ty: CoreType::Map {
                     key: Box::new(CoreType::Text),
-                    value: Box::new(CoreType::UInt { bits: 128 }),
+                    value: Box::new(
+                        self.storage_value_type
+                            .clone()
+                            .unwrap_or(CoreType::UInt { bits: 128 }),
+                    ),
                     max_entries: None,
                 },
             }]
@@ -449,6 +539,19 @@ impl Lowerer<'_> {
             handler_name: HANDLER_NAME.to_string(),
             notes,
         })
+    }
+}
+
+fn is_amount_map_type(ty: &CoreType) -> bool {
+    matches!(ty, CoreType::UInt { .. } | CoreType::Asset(_))
+}
+
+fn core_type_label(ty: &CoreType) -> &'static str {
+    match ty {
+        CoreType::UInt { .. } => "u128",
+        CoreType::Text => "text",
+        CoreType::Bool => "bool",
+        _ => "unsupported",
     }
 }
 
