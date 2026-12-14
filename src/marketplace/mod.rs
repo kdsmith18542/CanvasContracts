@@ -6,7 +6,7 @@ use crate::{
     types::Graph,
 };
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -31,8 +31,8 @@ pub struct MarketplaceItem {
     pub tags: Vec<String>,
     pub rating: f64,
     pub downloads: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub price: Option<f64>, // None for free items
     pub license: String,
     pub dependencies: Vec<String>,
@@ -130,7 +130,7 @@ pub struct UserProfile {
     pub reputation_score: f64,
     pub items_published: u32,
     pub total_downloads: u64,
-    pub member_since: DateTime<Utc>,
+    pub member_since: UtcTimestamp,
     pub verified: bool,
 }
 
@@ -145,8 +145,8 @@ pub struct Review {
     pub content: String,
     pub pros: Vec<String>,
     pub cons: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub helpful_votes: u32,
     pub verified_purchase: bool,
 }
@@ -162,7 +162,7 @@ pub struct SearchFilters {
     pub author: Option<String>,
     pub compatibility: Option<String>,
     pub difficulty: Option<String>,
-    pub date_range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub date_range: Option<(UtcTimestamp, UtcTimestamp)>,
 }
 
 /// Marketplace client
@@ -211,8 +211,8 @@ impl MarketplaceClient {
             tags: vec!["mock".to_string()],
             rating: 4.0,
             downloads: 0,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             price: None,
             license: "MIT".to_string(),
             dependencies: Vec::new(),
@@ -427,7 +427,7 @@ impl MarketplaceClient {
                 reputation_score: 4.5,
                 items_published: 0,
                 total_downloads: 0,
-                member_since: Utc::now(),
+                member_since: UtcTimestamp::now(),
                 verified: false,
             });
         }
@@ -725,8 +725,8 @@ mod tests {
             tags: vec!["test".to_string()],
             rating: 4.5,
             downloads: 100,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             price: None,
             license: "MIT".to_string(),
             dependencies: vec![],
