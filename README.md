@@ -107,6 +107,8 @@ canvascontract/
 - [Plan](plan.md) — Development plan and milestones
 - [Agents](agents.md) — Quick reference for contributors
 - [Spec](docs/canvascontracts.md) — Original technical specification
+- [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) — Product plan: audit-ready in days, own language, chain order
+- [Language core design](docs/plan/LANGUAGE_CORE_DESIGN.md) — Language rules, Lean 4 proofs, back ends, 12-month milestones
 
 ## Testing
 
