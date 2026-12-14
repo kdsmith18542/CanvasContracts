@@ -17,6 +17,7 @@
 pub mod cbor;
 pub mod differential;
 pub mod interp;
+pub mod lean_checker;
 #[doc(hidden)]
 pub mod serde_decimal;
 

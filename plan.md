@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness (`src/core/differential.rs` + `core_cli`) agrees on 46 calls across Token, Escrow, linear-rule and Toolbox scenarios; per-build Lean checker, graph lowering and CCL text syntax not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR (`tests/lean_checker_tests.rs`); not yet wired into `artifact build`; graph lowering and CCL text syntax not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
@@ -38,9 +38,10 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 251 tests passing
+cargo test --jobs 2                 # 255 tests passing
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
+CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
 cd frontend && npm run build        # tsc + vite build
 cd frontend && npm run tauri dev    # desktop app
 cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
@@ -124,9 +125,23 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    Lean outcomes over 46 calls (Token, Escrow, linear-use rules, and a Toolbox
    contract covering every `CoreType`, every expression form, all abort
    reasons, `u128`/`i128` edge cases and bytes/text/bool/int keys); they skip
-   when no Lean runner exists unless `CANVAS_REQUIRE_LEAN=1`. Next: per-build
-   Lean checker over the canonical CBOR, graph → CoreIR lowering and the CCL
-   text syntax, keeping all existing test graphs green through the new core.
+   when no Lean runner exists unless `CANVAS_REQUIRE_LEAN=1`.
+
+   The per-build Lean checker over canonical CBOR landed: `CanvasCore.Cbor`
+   decodes the deterministic CBOR subset and refuses non-minimal arguments,
+   indefinite lengths, unsorted/duplicate map keys, invalid UTF-8, tags,
+   trailing bytes and truncation; `CanvasCore.Checker` decodes `CoreContract`
+   and checks roles/capabilities, declared assets, storage maps and `uses`
+   effects (`read`/`write`/`send`/`emit`), states and initial state, parameter
+   bounds, bound-once values and exactly-once linear use, unique names and the
+   schema. `core_cli check <core.cbor>` prints a JSON report (exit 0 accepted,
+   1 refused) and `core::lean_checker::run_lean_checker` wraps it for Rust.
+   `tests/lean_checker_tests.rs` accepts Token, Escrow and an `AllTypes`
+   contract, refuses 21 corrupted core forms with expected codes and refuses
+   non-canonical CBOR. Still to do: call the checker from `artifact build`
+   once CoreIR is produced by the compiler; graph → CoreIR lowering and CCL
+   text syntax come next, keeping all existing test graphs green through the
+   new core.
 8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
    instead of placeholder UI data; keep AI pre-audit opt-in and outside the
    signed pass/fail per the product plan.

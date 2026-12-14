@@ -987,6 +987,7 @@ mod tests {
                 uses: vec![
                     Effect::Write("held".to_string()),
                     Effect::Send("native".to_string()),
+                    Effect::Emit("Released".to_string()),
                 ],
                 in_state: Some("Open".to_string()),
                 next_state: Some("Released".to_string()),

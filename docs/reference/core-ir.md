@@ -9,10 +9,12 @@ it, and every back end translates it. The Rust implementation lives in
 > **Status (Phase 2):** the CoreIR data model, canonical CBOR encoding and hash,
 > the executable Rust reference interpreter (`src/core/`), the Lean 4 reference
 > semantics with Token/Escrow scenarios (`lean/`, Lean 4.36.0, `lake build`),
-> and the Rust ↔ Lean differential harness (`src/core/differential.rs` +
-> `lean/CanvasCore/Differential.lean`) are implemented and tested. Still to
-> come: the per-build Lean checker over canonical CBOR, graph → CoreIR lowering
-> and the CCL text syntax.
+> the Rust ↔ Lean differential harness (`src/core/differential.rs` +
+> `lean/CanvasCore/Differential.lean`), and the per-build Lean checker over
+> canonical CBOR (`lean/CanvasCore/Cbor.lean`, `Checker.lean`,
+> `core_cli check`) are implemented and tested. Still to come: wiring the
+> checker into `artifact build` once the compiler emits CoreIR, graph → CoreIR
+> lowering and the CCL text syntax.
 
 ## Data model
 
@@ -136,8 +138,43 @@ JSON for:
   encodings for bytes/text/bool/int keys (31 calls).
 
 The tests skip with a printed line when no Lean runner is built; set
-`CANVAS_REQUIRE_LEAN=1` to make a missing runner fail. The next step is the
-per-build Lean checker (re-checking the canonical CBOR emitted by Rust).
+`CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
+
+## Per-build Lean checker
+
+Translation validation: the Rust front end emits canonical CBOR, and a small
+Lean program re-checks the core form before a build is accepted.
+
+- `lean/CanvasCore/Cbor.lean` decodes the deterministic CBOR subset emitted by
+  `src/core/cbor.rs` and **refuses non-canonical input**: non-minimal integer
+  arguments, indefinite lengths, map keys not strictly ascending by encoded
+  bytes (including duplicates), invalid UTF-8, tags, undefined simple values,
+  trailing bytes and truncation.
+- `lean/CanvasCore/Checker.lean` maps the CBOR to `CoreContract` and checks:
+  - `by role` names a declared role; only that role's capability is in scope,
+    and `assetMint … cap` must use a capability in scope;
+  - every asset referenced by handlers, storage types and sends is declared;
+  - storage operations target declared `Map` fields with matching `uses`
+    effects (`StorageGet`/`StorageTake` need `read(m)` or `write(m)`;
+    `PutStorage` needs `write(m)`);
+  - every `emit`/`send` has its `Emit(event)`/`Send(route)` effect;
+  - `in_state`, `next_state`, `setState` and `initial_state` name declared
+    states;
+  - parameters are in range, value IDs are bound before use and only once,
+    and every linear value is consumed exactly once;
+  - handler and storage-field names are unique and the schema is
+    `canvas.core.v1`.
+- `core_cli check <core.cbor>` (Lean `Main.lean`) prints
+  `{"ok": bool, "violations": [{"code", "handler", "detail"}], "error": string|null}`
+  and exits `0` when accepted, `1` when refused. The Rust client is
+  `core::lean_checker::run_lean_checker(cli, cbor) -> CheckerRun`.
+- `tests/lean_checker_tests.rs` accepts valid Token, Escrow and `AllTypes`
+  contracts (the latter uses every `CoreType`, `Literal`, `Effect` and
+  expression form), refuses 21 deliberately corrupted core forms with the
+  expected violation codes, and refuses non-canonical/truncated CBOR.
+
+Wiring the checker into `artifact build` happens when the compiler emits
+CoreIR; today the build pipeline still lowers graphs directly to WASM.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};
