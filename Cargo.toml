@@ -33,7 +33,7 @@ dirs = "5.0"
 clap = { version = "4.0", features = ["derive"] }
 
 # WASM runtime
-wasmtime = "43.0.1"
+wasmtime = "51.0.1"
 
 # WASM code generation
 wasm-encoder = "0.38"
@@ -42,7 +42,7 @@ wasmprinter = "0.220"
 
 # Cryptographic signing
 sha2 = "0.10"
-ed25519-dalek = "2.0"
+ed25519-dalek = "3.0"
 fips204 = "0.5"
 hex = "0.4"
 zeroize = { version = "1.8", features = ["derive"] }
