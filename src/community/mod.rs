@@ -6,7 +6,7 @@ use crate::{
     types::Graph,
 };
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -39,8 +39,8 @@ pub struct CommunityUser {
     pub role: UserRole,
     pub permissions: UserPermissions,
     pub profile: UserProfile,
-    pub created_at: DateTime<Utc>,
-    pub last_active: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub last_active: UtcTimestamp,
     pub reputation: f64,
     pub badges: Vec<Badge>,
     pub following: Vec<String>, // User IDs
@@ -54,7 +54,7 @@ pub struct Badge {
     pub name: String,
     pub description: String,
     pub icon_url: String,
-    pub earned_at: DateTime<Utc>,
+    pub earned_at: UtcTimestamp,
     pub rarity: BadgeRarity,
 }
 
@@ -79,8 +79,8 @@ pub struct Project {
     pub graph: Graph,
     pub visibility: ProjectVisibility,
     pub tags: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub version: String,
     pub status: ProjectStatus,
 }
@@ -90,7 +90,7 @@ pub struct Project {
 pub struct ProjectCollaborator {
     pub user_id: String,
     pub role: CollaboratorRole,
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: UtcTimestamp,
     pub permissions: CollaboratorPermissions,
 }
 
@@ -137,8 +137,8 @@ pub struct Comment {
     pub author_id: String,
     pub content: String,
     pub parent_id: Option<String>, // For replies
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub likes: u32,
     pub dislikes: u32,
     pub is_edited: bool,
@@ -154,8 +154,8 @@ pub struct ForumPost {
     pub author_id: String,
     pub category: String,
     pub tags: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub views: u32,
     pub likes: u32,
     pub replies: u32,
@@ -184,8 +184,8 @@ pub struct Tutorial {
     pub duration_minutes: u32,
     pub prerequisites: Vec<String>,
     pub tags: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub views: u32,
     pub rating: f64,
     pub status: TutorialStatus,
@@ -265,7 +265,7 @@ impl CommunityManager {
         }
 
         let user_id = format!("user_{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         let user = CommunityUser {
             id: user_id.clone(),
@@ -345,7 +345,7 @@ impl CommunityManager {
         }
 
         let project_id = format!("project_{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         let project = Project {
             id: project_id.clone(),
@@ -408,7 +408,7 @@ impl CommunityManager {
                 project.graph = graph;
             }
 
-            project.updated_at = Utc::now();
+            project.updated_at = UtcTimestamp::now();
             Ok(())
         } else {
             Err(CanvasError::NotFound(format!(
@@ -467,7 +467,7 @@ impl CommunityManager {
             let collaborator = ProjectCollaborator {
                 user_id: collaborator_id.to_string(),
                 role,
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 permissions,
             };
 
@@ -496,7 +496,7 @@ impl CommunityManager {
         }
 
         let comment_id = format!("comment_{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         let comment = Comment {
             id: comment_id.clone(),
@@ -540,7 +540,7 @@ impl CommunityManager {
         }
 
         let post_id = format!("post_{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         let post = ForumPost {
             id: post_id.clone(),
@@ -585,7 +585,7 @@ impl CommunityManager {
         }
 
         let tutorial_id = format!("tutorial_{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         let tutorial = Tutorial {
             id: tutorial_id.clone(),

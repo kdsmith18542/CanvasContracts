@@ -14,6 +14,7 @@ pub mod config;
 pub mod debugger;
 pub mod error;
 pub mod nodes;
+pub mod timestamp;
 pub mod types;
 pub mod wasm;
 

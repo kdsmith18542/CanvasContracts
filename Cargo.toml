@@ -51,7 +51,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 
 # Time handling (for marketplace, community modules)
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "canvas-contracts"

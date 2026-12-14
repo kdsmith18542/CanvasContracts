@@ -9,7 +9,7 @@ pub use signing::{
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use crate::timestamp::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
@@ -258,7 +258,7 @@ pub fn build_artifact_bundle(
         name: graph.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         target: TARGET_PROFILE_BAALS_WASM_V1.to_string(),
-        created_at: Utc::now().to_rfc3339(),
+        created_at: UtcTimestamp::now().to_rfc3339(),
         compiler: default_compiler_section(),
         source: SourceSection {
             graph_hash,
