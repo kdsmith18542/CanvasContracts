@@ -19,6 +19,8 @@ Welcome to the Canvas Contracts documentation!
 ### Development
 - [API Reference](api/README.md) — Library API documentation
 - [Plan](../plan.md) — Current development plan and milestone status
+- [CanvasContracts plan](plan/CANVASCONTRACTS_PLAN.md) — Product plan: audit-ready in days, own language, chain order
+- [Language core design](plan/LANGUAGE_CORE_DESIGN.md) — Language rules, Lean 4 proofs, back ends, 12-month milestones
 - [Agent Context](../agents.md) — Quick reference for contributors
 
 ### Deployment
