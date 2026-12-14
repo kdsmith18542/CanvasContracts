@@ -6,11 +6,12 @@ front end (canvas or text) is meant to lower to it, every safety check runs on
 it, and every back end translates it. The Rust implementation lives in
 [`src/core/`](../../src/core).
 
-> **Status (Phase 2 kickoff):** the CoreIR data model, canonical CBOR encoding
-> and hash, and an executable Rust reference interpreter are implemented and
-> tested. The Lean 4 semantics, reference interpreter and per-build checker are
-> not started yet (no Lean toolchain is checked into the repo); graph lowering
-> and the CCL text syntax come next.
+> **Status (Phase 2):** the CoreIR data model, canonical CBOR encoding and hash,
+> the executable Rust reference interpreter (`src/core/`) and the Lean 4
+> reference semantics with Token/Escrow scenarios (`lean/`, Lean 4.36.0,
+> `lake build`) are implemented and tested. Still to come: the per-build Lean
+> checker, the differential Rust/Lean harness, graph → CoreIR lowering and the
+> CCL text syntax.
 
 ## Data model
 
@@ -87,6 +88,27 @@ The tests build the design document's `Token` and `Escrow` examples in CoreIR
 and cover conservation on mint/transfer, insufficient-balance atomicity,
 minter-role checks, overflow/underflow/division by zero, dropped and reused
 linear coins, actor guards, typestate transitions and queued sends.
+
+## Lean 4 reference semantics
+
+[`lean/`](../../lean) holds the Lean 4 model of the same CoreIR (`CanvasCore.Types`)
+and an executable reference interpreter (`CanvasCore.Semantics`) that mirrors
+the Rust rules: guards, checked 128-bit arithmetic (signed division truncated
+toward zero), linear-value use counting, storage maps keyed by tagged
+big-endian/UTF-8 bytes, capability-gated minting, typestate and atomic queued
+sends. `CanvasCore.Examples` defines the same `Token` and `Escrow` contracts in
+Lean and checks their scenarios at compile time with `#guard`; a few small
+facts are proved (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`call_keeps_contract`).
+
+```bash
+cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain
+```
+
+Run `lake build` in `lean/` alongside `cargo test`; a failing `#guard` or
+theorem fails the build. The per-build checker (re-checking the CBOR emitted
+by Rust) and a differential harness that runs identical contracts and calls
+through both interpreters are the next Phase 2 steps.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};

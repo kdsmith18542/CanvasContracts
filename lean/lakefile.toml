@@ -1,0 +1,6 @@
+name = "canvas_core"
+version = "0.1.0"
+defaultTargets = ["CanvasCore"]
+
+[[lean_lib]]
+name = "CanvasCore"

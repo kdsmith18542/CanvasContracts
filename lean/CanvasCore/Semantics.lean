@@ -1,0 +1,583 @@
+import CanvasCore.Types
+
+/-!
+# CoreIR reference semantics (Lean 4)
+
+Executable reference interpreter for `canvas.core.v1`, mirroring
+`src/core/interp.rs`:
+
+- guards: caller (`by`), typestate (`in_state`) and argument arity;
+- checked 128-bit unsigned/signed arithmetic (overflow, underflow and division
+  by zero abort the whole call);
+- linear values (`bind ... linear`) must be consumed exactly once;
+- storage `take`/`put` with insufficient-balance aborts;
+- `assetMint` requires the capability role granted by `by role`;
+- outgoing messages are queued and returned only after the state change is
+  saved; any abort leaves storage and typestate untouched.
+
+The Rust and Lean interpreters are meant to be run on the same CoreIR
+contracts and transaction histories (differential testing); any disagreement
+is a bug in one of them.
+-/
+
+namespace CanvasCore
+
+inductive Value where
+  | unit
+  | bool (value : Bool)
+  | uint (value : Nat)
+  | int (value : Int)
+  | text (value : String)
+  | bytes (value : List UInt8)
+  deriving Repr, DecidableEq
+
+def Value.typeName : Value → String
+  | .unit => "unit"
+  | .bool _ => "bool"
+  | .uint _ => "uint"
+  | .int _ => "int"
+  | .text _ => "text"
+  | .bytes _ => "bytes"
+
+inductive AbortReason where
+  | unknownHandler (name : String)
+  | wrongState (handler expected actual : String)
+  | unauthorized (handler : String)
+  | missingCapability (cap : String)
+  | arityMismatch (handler : String) (expected actual : Nat)
+  | insufficientBalance (map : String) (available requested : Nat)
+  | overflow
+  | underflow
+  | divideByZero
+  | typeMismatch (expected found : String)
+  | missingValue (id : Nat)
+  | linearUsedTwice (id : Nat)
+  | linearDropped (id : Nat)
+  | duplicateValue (id : Nat)
+  | invalidStorageKey (id : Nat)
+  | unknownStorageMap (map : String)
+  | unknownState (state : String)
+  | paramOutOfRange (index : Nat)
+  deriving Repr, DecidableEq
+
+structure Caller where
+  address : Option String := none
+  roles : List String := []
+  actors : List (String × String) := []
+  deriving Repr, DecidableEq
+
+structure OutgoingMessage where
+  route : String
+  recipient : Value
+  asset : Option String := none
+  amount : Option Nat := none
+  deriving Repr, DecidableEq
+
+structure EmittedEvent where
+  event : String
+  data : List Value
+  deriving Repr, DecidableEq
+
+structure HandlerOutcome where
+  sends : List OutgoingMessage := []
+  events : List EmittedEvent := []
+  state : Option String := none
+  deriving Repr, DecidableEq
+
+abbrev Run (α : Type) := Except AbortReason α
+
+/-! ## Checked 128-bit arithmetic -/
+
+def maxU128 : Nat := 2 ^ 128 - 1
+def minInt128 : Int := -(2 ^ 127)
+def maxInt128 : Int := 2 ^ 127 - 1
+
+def checkedAddU (a b : Nat) : Run Nat :=
+  let r := a + b
+  if r ≤ maxU128 then .ok r else .error .overflow
+
+def checkedSubU (a b : Nat) : Run Nat :=
+  if b ≤ a then .ok (a - b) else .error .underflow
+
+def checkedMulU (a b : Nat) : Run Nat :=
+  let r := a * b
+  if r ≤ maxU128 then .ok r else .error .overflow
+
+def checkedDivU (a b : Nat) : Run Nat :=
+  if b == 0 then .error .divideByZero else .ok (a / b)
+
+def checkedRemU (a b : Nat) : Run Nat :=
+  if b == 0 then .error .divideByZero else .ok (a % b)
+
+/-- Signed division truncated toward zero, as in Rust. -/
+def truncDiv (a b : Int) : Int :=
+  let q : Int := Int.ofNat (a.natAbs / b.natAbs)
+  if (a < 0 ∧ b > 0) ∨ (a > 0 ∧ b < 0) then -q else q
+
+def truncRem (a b : Int) : Int := a - b * truncDiv a b
+
+def checkedAddI (a b : Int) : Run Int :=
+  let r := a + b
+  if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .overflow
+
+def checkedSubI (a b : Int) : Run Int :=
+  let r := a - b
+  if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .underflow
+
+def checkedMulI (a b : Int) : Run Int :=
+  let r := a * b
+  if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .overflow
+
+def checkedDivI (a b : Int) : Run Int :=
+  if b == 0 then
+    .error .divideByZero
+  else
+    let r := truncDiv a b
+    if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .overflow
+
+def checkedRemI (a b : Int) : Run Int :=
+  if b == 0 then
+    .error .divideByZero
+  else
+    let r := truncRem a b
+    if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .overflow
+
+def evalBinOp (op : BinaryOp) (left right : Value) : Run Value :=
+  match left, right with
+  | .uint a, .uint b =>
+      match op with
+      | .add => match checkedAddU a b with | .ok v => .ok (.uint v) | .error e => .error e
+      | .sub => match checkedSubU a b with | .ok v => .ok (.uint v) | .error e => .error e
+      | .mul => match checkedMulU a b with | .ok v => .ok (.uint v) | .error e => .error e
+      | .div => match checkedDivU a b with | .ok v => .ok (.uint v) | .error e => .error e
+      | .rem => match checkedRemU a b with | .ok v => .ok (.uint v) | .error e => .error e
+  | .int a, .int b =>
+      match op with
+      | .add => match checkedAddI a b with | .ok v => .ok (.int v) | .error e => .error e
+      | .sub => match checkedSubI a b with | .ok v => .ok (.int v) | .error e => .error e
+      | .mul => match checkedMulI a b with | .ok v => .ok (.int v) | .error e => .error e
+      | .div => match checkedDivI a b with | .ok v => .ok (.int v) | .error e => .error e
+      | .rem => match checkedRemI a b with | .ok v => .ok (.int v) | .error e => .error e
+  | .uint _, _ => .error (.typeMismatch "two integers of the same signedness" right.typeName)
+  | .int _, _ => .error (.typeMismatch "two integers of the same signedness" right.typeName)
+  | _, _ => .error (.typeMismatch "two integers of the same signedness" left.typeName)
+
+def evalCompare (op : CompareOp) (left right : Value) : Run Value :=
+  let ordering : Option Ordering :=
+    match left, right with
+    | .uint a, .uint b => some (compare a b)
+    | .int a, .int b => some (compare a b)
+    | .text a, .text b => some (compare a b)
+    | _, _ => none
+  let mismatch : Run Value := .error (.typeMismatch "matching comparable values" right.typeName)
+  match op with
+  | .eq => .ok (.bool (left == right))
+  | .ne => .ok (.bool (left != right))
+  | .lt =>
+      match ordering with
+      | some o => .ok (.bool (o == .lt))
+      | none => mismatch
+  | .le =>
+      match ordering with
+      | some o => .ok (.bool (o != .gt))
+      | none => mismatch
+  | .gt =>
+      match ordering with
+      | some o => .ok (.bool (o == .gt))
+      | none => mismatch
+  | .ge =>
+      match ordering with
+      | some o => .ok (.bool (o != .lt))
+      | none => mismatch
+
+/-! ## Storage keys -/
+
+/-- Fixed-width big-endian bytes of a natural number. -/
+def natToBytes (n : Nat) (width : Nat) : List UInt8 :=
+  (List.range width).map (fun i =>
+    UInt8.ofNat ((n / 256 ^ (width - 1 - i)) % 256))
+
+/-- Two's complement `mod 2^128` for signed keys. -/
+def intToTwosComplement (value : Int) : Nat :=
+  (value % (2 ^ 128)).toNat
+
+/-- Deterministic storage key encoding; same tags as `storage_key_bytes` in Rust. -/
+def storageKeyBytes : Value → Option (List UInt8)
+  | .uint number => some (0x00 :: natToBytes number 16)
+  | .int number => some (0x01 :: natToBytes (intToTwosComplement number) 16)
+  | .text text => some (0x02 :: text.toUTF8.toList)
+  | .bytes raw => some (0x03 :: raw)
+  | .bool flag => some [0x04, if flag then 1 else 0]
+  | .unit => none
+
+def literalValue : Literal → Value
+  | .unit => .unit
+  | .bool value => .bool value
+  | .uint value => .uint value
+  | .int value => .int value
+  | .text value => .text value
+  | .bytes value => .bytes value
+
+def keyBytesOrError (value : Value) : Run (List UInt8) :=
+  match storageKeyBytes value with
+  | some bytes => .ok bytes
+  | none => .error (.invalidStorageKey 0)
+
+/-! ## Storage maps -/
+
+abbrev BalanceMap := List (List UInt8 × Nat)
+abbrev Storage := List (String × BalanceMap)
+
+def getMapEntries (storage : Storage) (map : String) : BalanceMap :=
+  match storage.find? (fun entry => entry.1 == map) with
+  | some (_, entries) => entries
+  | none => []
+
+def setMapEntries (storage : Storage) (map : String) (entries : BalanceMap) : Storage :=
+  if storage.any (fun entry => entry.1 == map) then
+    storage.map (fun entry => if entry.1 == map then (map, entries) else entry)
+  else
+    storage ++ [(map, entries)]
+
+def getBalance (entries : BalanceMap) (key : List UInt8) : Nat :=
+  match entries.find? (fun entry => entry.1 == key) with
+  | some (_, amount) => amount
+  | none => 0
+
+def putBalance (entries : BalanceMap) (key : List UInt8) (amount : Nat) : BalanceMap :=
+  if entries.any (fun entry => entry.1 == key) then
+    entries.map (fun entry => if entry.1 == key then (key, amount) else entry)
+  else
+    entries ++ [(key, amount)]
+
+def removeBalance (entries : BalanceMap) (key : List UInt8) : BalanceMap :=
+  entries.filter (fun entry => entry.1 != key)
+
+def ensureMap (contract : CoreContract) (map : String) : Run Unit :=
+  if contract.storage.any (fun field =>
+      field.name == map && match field.ty with | .map _ _ _ => true | _ => false) then
+    .ok ()
+  else
+    .error (.unknownStorageMap map)
+
+/-! ## Handler execution -/
+
+structure Frame where
+  contract : CoreContract
+  handler : Handler
+  caller : Caller
+  args : List Value
+  capabilities : List String
+  env : List (Nat × Value) := []
+  linearLive : List Nat := []
+  linearConsumed : List Nat := []
+  storage : Storage := []
+  state : Option String := none
+  sends : List OutgoingMessage := []
+  events : List EmittedEvent := []
+
+def lookupEnv (env : List (Nat × Value)) (id : Nat) : Option Value :=
+  match env.find? (fun entry => entry.1 == id) with
+  | some (_, value) => some value
+  | none => none
+
+def evalOperand (frame : Frame) (operand : Operand) : Run (Value × Frame) :=
+  match operand with
+  | .lit literal => .ok (literalValue literal, frame)
+  | .param index =>
+      match frame.args[index]? with
+      | some value => .ok (value, frame)
+      | none => .error (.paramOutOfRange index)
+  | .var id =>
+      if frame.linearLive.contains id then
+        let frame1 := { frame with
+          linearLive := frame.linearLive.filter (fun x => x != id)
+          linearConsumed := id :: frame.linearConsumed }
+        match lookupEnv frame.env id with
+        | some value => .ok (value, frame1)
+        | none => .error (.missingValue id)
+      else if frame.linearConsumed.contains id then
+        .error (.linearUsedTwice id)
+      else
+        match lookupEnv frame.env id with
+        | some value => .ok (value, frame)
+        | none => .error (.missingValue id)
+
+def evalOperands (frame : Frame) (operands : List Operand) : Run (List Value × Frame) :=
+  match operands with
+  | [] => .ok ([], frame)
+  | operand :: rest => do
+      let (value, frame1) ← evalOperand frame operand
+      let (values, frame2) ← evalOperands frame1 rest
+      pure (value :: values, frame2)
+
+def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
+  match expr with
+  | .const value => .ok (literalValue value, frame)
+  | .param index =>
+      match frame.args[index]? with
+      | some value => .ok (value, frame)
+      | none => .error (.paramOutOfRange index)
+  | .callerAddress =>
+      match frame.caller.address with
+      | some address => .ok (.text address, frame)
+      | none => .error (.unauthorized frame.handler.name)
+  | .checkedBinOp op left right => do
+      let (leftValue, frame1) ← evalOperand frame left
+      let (rightValue, frame2) ← evalOperand frame1 right
+      let result ← evalBinOp op leftValue rightValue
+      pure (result, frame2)
+  | .compare op left right => do
+      let (leftValue, frame1) ← evalOperand frame left
+      let (rightValue, frame2) ← evalOperand frame1 right
+      let result ← evalCompare op leftValue rightValue
+      pure (result, frame2)
+  | .not operand => do
+      let (value, frame1) ← evalOperand frame operand
+      match value with
+      | .bool flag => pure (.bool (!flag), frame1)
+      | other => .error (.typeMismatch "bool" other.typeName)
+  | .storageGet map key => do
+      ensureMap frame.contract map
+      let (keyValue, frame1) ← evalOperand frame key
+      let keyBytes ← keyBytesOrError keyValue
+      let amount := getBalance (getMapEntries frame1.storage map) keyBytes
+      pure (.uint amount, frame1)
+  | .storageTake map key amount => do
+      ensureMap frame.contract map
+      let (keyValue, frame1) ← evalOperand frame key
+      let keyBytes ← keyBytesOrError keyValue
+      let (amountValue, frame2) ← evalOperand frame1 amount
+      match amountValue with
+      | .uint requested =>
+          let entries := getMapEntries frame2.storage map
+          let available := getBalance entries keyBytes
+          if available < requested then
+            .error (.insufficientBalance map available requested)
+          else
+            let remaining := available - requested
+            let entries' :=
+              if remaining == 0 then removeBalance entries keyBytes
+              else putBalance entries keyBytes remaining
+            pure (.uint requested, { frame2 with storage := setMapEntries frame2.storage map entries' })
+      | other => .error (.typeMismatch "uint" other.typeName)
+  | .assetMint asset cap amount =>
+      if !(frame.contract.assets.any (fun declaration => declaration.name == asset)) then
+        .error (.typeMismatch "declared asset" "undeclared asset")
+      else if !(frame.capabilities.contains cap) then
+        .error (.missingCapability cap)
+      else do
+        let (amountValue, frame1) ← evalOperand frame amount
+        match amountValue with
+        | .uint value => pure (.uint value, frame1)
+        | other => .error (.typeMismatch "uint" other.typeName)
+  | .assetMerge asset left right =>
+      if !(frame.contract.assets.any (fun declaration => declaration.name == asset)) then
+        .error (.typeMismatch "declared asset" "undeclared asset")
+      else do
+        let (leftValue, frame1) ← evalOperand frame left
+        let (rightValue, frame2) ← evalOperand frame1 right
+        match leftValue, rightValue with
+        | .uint a, .uint b =>
+            match checkedAddU a b with
+            | .ok sum => pure (.uint sum, frame2)
+            | .error e => .error e
+        | .uint _, other => .error (.typeMismatch "uint" other.typeName)
+        | other, _ => .error (.typeMismatch "uint" other.typeName)
+
+def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
+  match stmt with
+  | .bind result linear expr =>
+      if frame.env.any (fun entry => entry.1 == result) then
+        .error (.duplicateValue result)
+      else
+        match evalExpr frame expr with
+        | .error e => .error e
+        | .ok (value, frame1) =>
+            let env' := (result, value) :: frame1.env
+            let live' := if linear then result :: frame1.linearLive else frame1.linearLive
+            .ok { frame1 with env := env', linearLive := live' }
+  | .putStorage map key value => do
+      ensureMap frame.contract map
+      let (keyValue, frame1) ← evalOperand frame key
+      let keyBytes ← keyBytesOrError keyValue
+      let (valueValue, frame2) ← evalOperand frame1 value
+      match valueValue with
+      | .uint amount =>
+          let entries := getMapEntries frame2.storage map
+          let current := getBalance entries keyBytes
+          let next ← checkedAddU current amount
+          let entries' := putBalance entries keyBytes next
+          pure { frame2 with storage := setMapEntries frame2.storage map entries' }
+      | other => .error (.typeMismatch "uint" other.typeName)
+  | .setState state =>
+      if frame.contract.states.contains state then
+        .ok { frame with state := some state }
+      else
+        .error (.unknownState state)
+  | .emit event data => do
+      let (values, frame1) ← evalOperands frame data
+      pure { frame1 with events := frame1.events ++ [{ event := event, data := values }] }
+
+def execStatements (frame : Frame) (statements : List Stmt) : Run Frame :=
+  match statements with
+  | [] => .ok frame
+  | stmt :: rest => do
+      let frame1 ← execStmt frame stmt
+      execStatements frame1 rest
+
+def execSend (frame : Frame) (send : SendMessage) : Run Frame := do
+  let (recipient, frame1) ← evalOperand frame send.recipient
+  match send.value with
+  | none =>
+      pure { frame1 with sends := frame1.sends ++
+        [{ route := send.route, recipient := recipient, asset := none, amount := none }] }
+  | some transfer => do
+      let (amountValue, frame2) ← evalOperand frame1 transfer.amount
+      match amountValue with
+      | .uint amount =>
+          pure { frame2 with sends := frame2.sends ++
+            [{ route := send.route, recipient := recipient,
+               asset := some transfer.asset, amount := some amount }] }
+      | other => .error (.typeMismatch "uint" other.typeName)
+
+def execSends (frame : Frame) (sends : List SendMessage) : Run Frame :=
+  match sends with
+  | [] => .ok frame
+  | send :: rest => do
+      let frame1 ← execSend frame send
+      execSends frame1 rest
+
+def authorize (handler : Handler) (caller : Caller) : Run (List String) :=
+  match handler.«by» with
+  | .anyone => .ok []
+  | .role role =>
+      if caller.roles.contains role then .ok [role]
+      else .error (.unauthorized handler.name)
+  | .actor actor =>
+      match caller.address, caller.actors.lookup actor with
+      | some address, some expected =>
+          if address == expected then .ok [] else .error (.unauthorized handler.name)
+      | _, _ => .error (.unauthorized handler.name)
+
+/-- Runs the guard, body, sends and linear check against a working copy. Pure. -/
+def runHandlerBody (contract : CoreContract) (handler : Handler) (args : List Value)
+    (caller : Caller) (storage : Storage) (state : Option String) :
+    Run (HandlerOutcome × Storage × Option String) :=
+  match authorize handler caller with
+  | .error e => .error e
+  | .ok capabilities =>
+      if args.length != handler.params.length then
+        .error (.arityMismatch handler.name handler.params.length args.length)
+      else
+        let frame : Frame := {
+          contract := contract
+          handler := handler
+          caller := caller
+          args := args
+          capabilities := capabilities
+          storage := storage
+          state := state
+        }
+        match execStatements frame handler.body with
+        | .error e => .error e
+        | .ok frame1 =>
+            match execSends frame1 handler.sends with
+            | .error e => .error e
+            | .ok frame2 =>
+                match frame2.linearLive with
+                | id :: _ => .error (.linearDropped id)
+                | [] =>
+                    match handler.nextState with
+                    | some next =>
+                        if contract.states.contains next then
+                          let outcome : HandlerOutcome := {
+                            sends := frame2.sends
+                            events := frame2.events
+                            state := some next
+                          }
+                          .ok (outcome, frame2.storage, some next)
+                        else
+                          .error (.unknownState next)
+                    | none =>
+                        let outcome : HandlerOutcome := {
+                          sends := frame2.sends
+                          events := frame2.events
+                          state := frame2.state
+                        }
+                        .ok (outcome, frame2.storage, frame2.state)
+
+/-- Runs the handler body against a working copy. Pure: no interpreter is mutated. -/
+def runCall (contract : CoreContract) (handler : Handler) (args : List Value)
+    (caller : Caller) (storage : Storage) (state : Option String) :
+    Run (HandlerOutcome × Storage × Option String) :=
+  match handler.inState with
+  | some expected =>
+      if state != some expected then
+        .error (.wrongState handler.name expected (state.getD "none"))
+      else runHandlerBody contract handler args caller storage state
+  | none => runHandlerBody contract handler args caller storage state
+
+/-- State of one interpreter instance: contract, storage and typestate. -/
+structure Interpreter where
+  contract : CoreContract
+  storage : Storage := []
+  state : Option String := none
+  deriving Repr
+
+def Interpreter.initial (contract : CoreContract) : Interpreter :=
+  { contract := contract
+    state := contract.initialState <|> contract.states.head? }
+
+def Interpreter.balance (interpreter : Interpreter) (map : String) (key : Value) : Option Nat := do
+  let keyBytes ← storageKeyBytes key
+  pure (getBalance (getMapEntries interpreter.storage map) keyBytes)
+
+def Interpreter.setState (interpreter : Interpreter) (state : Option String) : Interpreter :=
+  { interpreter with state := state }
+
+def Interpreter.setBalance (interpreter : Interpreter) (map : String) (key : Value)
+    (amount : Nat) : Run Interpreter := do
+  let keyBytes ← keyBytesOrError key
+  let entries := getMapEntries interpreter.storage map
+  pure { interpreter with storage := setMapEntries interpreter.storage map (putBalance entries keyBytes amount) }
+
+/-- Runs one handler call atomically: on error the interpreter is unchanged. -/
+def Interpreter.call (interpreter : Interpreter) (handlerName : String) (args : List Value)
+    (caller : Caller) : Run (HandlerOutcome × Interpreter) :=
+  match interpreter.contract.handler handlerName with
+  | none => .error (.unknownHandler handlerName)
+  | some handler =>
+      match runCall interpreter.contract handler args caller interpreter.storage interpreter.state with
+      | .error e => .error e
+      | .ok (outcome, storage, state) =>
+          .ok (outcome, { interpreter with storage := storage, state := state })
+
+/-! ## Small checked facts about the semantics -/
+
+theorem maxU128_add_one_overflows : checkedAddU maxU128 1 = .error .overflow := by
+  unfold checkedAddU
+  have h : ¬ (maxU128 + 1 ≤ maxU128) := by
+    unfold maxU128
+    decide
+  simp [h]
+
+theorem checkedSubU_underflow (a b : Nat) (h : a < b) : checkedSubU a b = .error .underflow := by
+  unfold checkedSubU
+  have hnot : ¬ b ≤ a := Nat.not_le.mpr h
+  simp [hnot]
+
+/-- Any successful call returns an interpreter whose contract is unchanged. -/
+theorem call_keeps_contract (interpreter : Interpreter) (handlerName : String)
+    (args : List Value) (caller : Caller) (outcome : HandlerOutcome) (next : Interpreter)
+    (h : interpreter.call handlerName args caller = .ok (outcome, next)) :
+    next.contract = interpreter.contract := by
+  unfold Interpreter.call at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · cases h
+      rfl
+
+end CanvasCore

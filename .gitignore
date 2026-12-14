@@ -17,6 +17,10 @@ frontend/.yarn-integrity
 .pnp.*
 frontend/.pnp.*
 
+# Lean 4
+lean/.lake/
+lean/lake-manifest.json
+
 # Environment variables
 .env
 .env.local
