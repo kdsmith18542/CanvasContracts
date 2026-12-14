@@ -24,6 +24,17 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   scenarios on the Rust interpreter and asserts both JSON outcomes are equal
   (Token, Escrow, linear-use rules, and a 31-call Toolbox contract covering
   every `CoreType`, every expression form and all abort reasons).
+- `CanvasCore/Cbor.lean` — canonical CBOR decoder for CoreIR: shortest-form
+  arguments only, definite lengths, map keys strictly ascending by encoded
+  bytes, valid UTF-8, no tags/indefinite items/trailing bytes.
+- `CanvasCore/Checker.lean` — per-build CoreIR checker: decodes canonical CBOR
+  into `CoreContract` and checks caller roles/capabilities, declared assets,
+  declared storage maps with `uses` effects (`read`/`write`/`send`/`emit`),
+  declared states and initial state, parameter bounds, bound-once value IDs
+  and exactly-once linear value use, unique handler/storage names and the
+  `canvas.core.v1` schema. `core_cli check <core.cbor>` prints a JSON report
+  `{"ok": bool, "violations": [{code, handler, detail}], "error": string|null}`
+  and exits `0` when accepted, `1` when refused.
 
 ## Build
 
@@ -52,12 +63,33 @@ The tests look for `CANVAS_LEAN_CORE_CLI`, then
 `LAKE_BIN` or `lake` on `PATH`. Without a Lean toolchain they print a skip
 line and pass unless `CANVAS_REQUIRE_LEAN=1`.
 
+The per-build checker uses the same runner:
+
+```bash
+cargo test --test lean_checker_tests -- --nocapture
+# or directly on canonical bytes:
+lean/.lake/build/bin/core_cli check core.cbor
+```
+
+`tests/lean_checker_tests.rs` checks that valid Token, Escrow and an
+`AllTypes` contract (every `CoreType`, `Literal`, `Effect` and expression form)
+are accepted, that 21 deliberately corrupted core forms are refused with the
+expected violation codes (`linear_dropped`, `linear_used_twice`,
+`missing_effect`, `undeclared_storage_map`, `capability_not_granted`,
+`unknown_role`, `undeclared_asset`, `undeclared_storage_asset`,
+`param_out_of_range`, `missing_value`, `duplicate_binding`,
+`duplicate_handler`, `duplicate_storage_field`, `undeclared_state`,
+`undeclared_initial_state`, `unsupported_schema`), and that non-canonical or
+truncated CBOR is refused before checking.
+
 ## Not yet done
 
-- Per-build checker: parse the canonical CBOR emitted by Rust and re-check the
-  core rules (translation validation).
-- Proofs of the six core rules (asset conservation, honest effects, no write
-  after send, capabilities, typestate, bounded execution); the current
-  theorems only cover arithmetic overflow/underflow and contract preservation.
+- Wiring `core_cli check` into `artifact build` once the compiler emits CoreIR
+  (the build pipeline still goes graph → AST → WASM directly); the Rust client
+  is `core::lean_checker::run_lean_checker`.
+- Proofs of the six core rules and of the checker itself (asset conservation,
+  honest effects, no write after send, capabilities, typestate, bounded
+  execution); the current theorems only cover arithmetic overflow/underflow
+  and contract preservation, and the checker is executable and tested.
 - A CI `lean` job: the workflow file needs an edit with a token that has
   `workflow` scope (see `plan.md`).

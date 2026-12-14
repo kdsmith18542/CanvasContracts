@@ -1,4 +1,5 @@
 import CanvasCore.Semantics
+import CanvasCore.Checker
 
 /-!
 # CoreIR examples run by the Lean reference interpreter
@@ -60,7 +61,7 @@ def escrowContract : CoreContract := {
       ] },
     { name := "release"
       «by» := .role "Arbiter"
-      uses := [.write "held", .send "native"]
+      uses := [.write "held", .send "native", .emit "Released"]
       inState := some "Open"
       nextState := some "Released"
       params := [addressParam "to", amountParam "amount"]
@@ -156,5 +157,9 @@ def escrowAbortIsAtomic : Bool :=
 #guard mintRequiresRole
 #guard escrowFlow
 #guard escrowAbortIsAtomic
+
+-- Both design-document contracts pass the static CoreIR checker.
+#guard (Checker.checkContract tokenContract).isEmpty
+#guard (Checker.checkContract escrowContract).isEmpty
 
 end CanvasCore.Examples

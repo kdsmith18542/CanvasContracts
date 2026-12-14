@@ -58,6 +58,10 @@ lake build               # also builds .lake/build/bin/core_cli
 # Rust ↔ Lean differential tests (run after lake build; skip without a Lean
 # runner unless CANVAS_REQUIRE_LEAN=1)
 cargo test --test lean_differential_tests -- --nocapture
+
+# Per-build Lean checker over canonical CoreIR CBOR
+cargo test --test lean_checker_tests -- --nocapture
+lean/.lake/build/bin/core_cli check core.cbor   # JSON report; exit 0/1
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
