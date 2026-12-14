@@ -65,9 +65,7 @@ pub fn format_contract(contract: &Contract) -> String {
         let uses: Vec<String> = handler.uses.iter().map(format_effect).collect();
         let _ = writeln!(out, "    uses {}", uses.join(", "));
         let _ = writeln!(out, "  {{");
-        for stmt in &handler.body {
-            let _ = writeln!(out, "    {}", format_stmt(stmt));
-        }
+        write_statements(&mut out, &handler.body, 4);
         let _ = writeln!(out, "  }}");
     }
     out.push_str("}\n");
@@ -192,6 +190,28 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
     }
 }
 
+fn write_statements(out: &mut String, statements: &[Stmt], indent: usize) {
+    let pad = " ".repeat(indent);
+    for stmt in statements {
+        match stmt {
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{pad}if {} {{", format_expr(condition, 0));
+                write_statements(out, then_body, indent + 2);
+                let _ = writeln!(out, "{pad}}} else {{");
+                write_statements(out, else_body, indent + 2);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            other => {
+                let _ = writeln!(out, "{pad}{}", format_stmt(other));
+            }
+        }
+    }
+}
+
 pub fn format_stmt(stmt: &Stmt) -> String {
     match stmt {
         Stmt::Let { name, expr } => format!("let {name} = {}", format_expr(expr, 0)),
@@ -215,6 +235,11 @@ pub fn format_stmt(stmt: &Stmt) -> String {
                 other => format_expr(other, 0),
             };
             format!("send {route} to {recipient} <- {}", format_expr(value, 0))
+        }
+        Stmt::If { .. } => {
+            let mut out = String::new();
+            write_statements(&mut out, std::slice::from_ref(stmt), 0);
+            out.trim_end().to_string()
         }
     }
 }

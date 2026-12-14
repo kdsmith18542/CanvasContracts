@@ -514,9 +514,164 @@ fn dynamic_if_condition_is_refused() {
 
     let error = lowering_error(&graph);
     assert!(
-        error.contains("run-time branching") && error.contains("straight-line"),
+        error.contains("If expects a boolean condition") && error.contains("u128"),
         "{error}"
     );
+}
+
+fn dynamic_if_graph(flag: bool) -> VisualGraph {
+    let mut graph = VisualGraph::new("Dynamic Branch");
+    let start = Uuid::new_v4();
+    let write_flag = Uuid::new_v4();
+    let read_flag = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let true_write = Uuid::new_v4();
+    let false_write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    let write_node = |id: Uuid, key: &str, value: serde_json::Value| {
+        flow_node(id, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!(key))
+            .with_property("value", value)
+    };
+    graph.add_node(write_node(write_flag, "flag", serde_json::json!(flag)));
+    graph.add_node(
+        flow_node(read_flag, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("flag")),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    graph.add_node(write_node(true_write, "ticket", serde_json::json!(true)));
+    graph.add_node(write_node(false_write, "ticket", serde_json::json!(false)));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_flag, "flow_in");
+    connect(&mut graph, write_flag, "flow_out", read_flag, "flow_in");
+    connect(&mut graph, read_flag, "flow_out", branch, "flow_in");
+    connect(&mut graph, read_flag, "value", branch, "condition");
+    connect(&mut graph, branch, "true_flow", true_write, "flow_in");
+    connect(&mut graph, branch, "false_flow", false_write, "flow_in");
+    connect(&mut graph, true_write, "flow_out", end, "flow_in");
+    connect(&mut graph, false_write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn dynamic_if_on_boolean_storage_condition_lowers_and_matches_graph_executor() {
+    for flag in [true, false] {
+        let graph = dynamic_if_graph(flag);
+        let name = if flag {
+            "dynamic_if_true"
+        } else {
+            "dynamic_if_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        assert_eq!(
+            lowered.contract.storage[0].ty,
+            CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Bool),
+                max_entries: None,
+            }
+        );
+        let handler = &lowered.contract.handlers[0];
+        let if_stmt = handler
+            .body
+            .iter()
+            .find(|stmt| matches!(stmt, Stmt::If { .. }))
+            .unwrap_or_else(|| panic!("{name}: expected runtime If in body"));
+        match if_stmt {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                assert_eq!(then_body.len(), 1);
+                assert_eq!(else_body.len(), 1);
+                assert!(matches!(
+                    &then_body[0],
+                    Stmt::PutStorage { key, value, .. }
+                        if *key == Operand::Lit(Literal::Text("ticket".to_string()))
+                            && *value == Operand::Lit(Literal::Bool(true))
+                ));
+                assert!(matches!(
+                    &else_body[0],
+                    Stmt::PutStorage { key, value, .. }
+                        if *key == Operand::Lit(Literal::Text("ticket".to_string()))
+                            && *value == Operand::Lit(Literal::Bool(false))
+                ));
+            }
+            _ => unreachable!(),
+        }
+        assert!(lowered
+            .notes
+            .iter()
+            .any(|note| note.contains("run-time conditional") && note.contains("both branches")));
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        let outcome = interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        assert_eq!(outcome.events[0].data, vec![Value::Bool(flag)]);
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text("flag".to_string()))
+                .unwrap(),
+            Value::Bool(flag)
+        );
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text("ticket".to_string()))
+                .unwrap(),
+            Value::Bool(flag)
+        );
+
+        // CCL migration prints the runtime branch and round-trips it.
+        let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+        assert!(migrated.text.contains("if v0 {"), "{}", migrated.text);
+        assert!(migrated.text.contains("} else {"), "{}", migrated.text);
+        let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+        assert_eq!(tree.canonical_text(), migrated.text);
+        assert_eq!(tree.to_core().unwrap(), migrated.contract);
+        assert_eq!(
+            migrated.contract.handlers[0].body,
+            lowered.contract.handlers[0].body
+        );
+    }
 }
 
 fn single_write_graph(key: &str, value: serde_json::Value) -> VisualGraph {

@@ -556,6 +556,83 @@ impl HandlerConverter<'_> {
         Ok(())
     }
 
+    fn lower_statements(&mut self, statements: &[CoreStmt]) -> Result<(), CoreToTextError> {
+        for stmt in statements {
+            match stmt {
+                CoreStmt::Bind {
+                    result,
+                    linear,
+                    expr,
+                } => self.lower_bind(*result, *linear, expr)?,
+                CoreStmt::PutStorage { map, key, value } => self.lower_put(map, key, value)?,
+                CoreStmt::SetState { .. } => {
+                    return self.error(
+                        "explicit `SetState` statements are not representable in CCL text; declare the state transition on the handler (`in State -> NextState`)",
+                    )
+                }
+                CoreStmt::Emit { event, data } => self.lower_emit(event, data)?,
+                CoreStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => self.lower_if(condition, then_body, else_body)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_if(
+        &mut self,
+        condition: &Operand,
+        then_body: &[CoreStmt],
+        else_body: &[CoreStmt],
+    ) -> Result<(), CoreToTextError> {
+        let condition_expr = self.operand_expr(condition)?;
+        self.consume_operand(condition, "`if` condition")?;
+        let outer_statements = std::mem::take(&mut self.statements);
+        let outer_bind_names = self.bind_names.clone();
+        let outer_linear = self.linear_bindings.clone();
+        let outer_consumed = self.consumed_linear.clone();
+
+        self.bind_names = outer_bind_names.clone();
+        self.linear_bindings = outer_linear.clone();
+        self.consumed_linear = outer_consumed.clone();
+        let then_result = self.lower_statements(then_body);
+        let then_ast = if then_result.is_ok() {
+            std::mem::take(&mut self.statements)
+        } else {
+            Vec::new()
+        };
+
+        self.bind_names = outer_bind_names.clone();
+        self.linear_bindings = outer_linear.clone();
+        self.consumed_linear = outer_consumed.clone();
+        self.statements.clear();
+        let else_result = if then_result.is_ok() {
+            self.lower_statements(else_body)
+        } else {
+            Ok(())
+        };
+        let else_ast = if else_result.is_ok() {
+            std::mem::take(&mut self.statements)
+        } else {
+            Vec::new()
+        };
+
+        self.statements = outer_statements;
+        self.bind_names = outer_bind_names;
+        self.linear_bindings = outer_linear;
+        self.consumed_linear = outer_consumed;
+        then_result?;
+        else_result?;
+        self.statements.push(Stmt::If {
+            condition: condition_expr,
+            then_body: then_ast,
+            else_body: else_ast,
+        });
+        Ok(())
+    }
+
     fn lower_sends(&mut self) -> Result<(), CoreToTextError> {
         for send in &self.handler.sends {
             ensure_identifier("route", &send.route)?;
@@ -665,24 +742,7 @@ fn handler_to_contract(
         next_expected: 0,
         statements: Vec::new(),
     };
-    for stmt in &handler.body {
-        match stmt {
-            CoreStmt::Bind {
-                result,
-                linear,
-                expr,
-            } => converter.lower_bind(*result, *linear, expr)?,
-            CoreStmt::PutStorage { map, key, value } => {
-                converter.lower_put(map, key, value)?;
-            }
-            CoreStmt::SetState { .. } => {
-                return converter.error(
-                    "explicit `SetState` statements are not representable in CCL text; declare the state transition on the handler (`in State -> NextState`)",
-                )
-            }
-            CoreStmt::Emit { event, data } => converter.lower_emit(event, data)?,
-        }
-    }
+    converter.lower_statements(&handler.body)?;
     converter.lower_sends()?;
     Ok(Handler {
         name: handler.name.clone(),

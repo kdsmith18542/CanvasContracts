@@ -244,7 +244,7 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       pure (.assetMerge asset left right)
   | other => throw s!"unknown expression kind '{other}'"
 
-def decodeStmt (j : Json) : Decode Stmt := do
+partial def decodeStmt (j : Json) : Decode Stmt := do
   let kind ← fieldStr j "kind"
   match kind with
   | "bind" => do
@@ -263,6 +263,13 @@ def decodeStmt (j : Json) : Decode Stmt := do
       let dataJson ← fieldArr j "data"
       let data ← dataJson.mapM (fun item => decodeOperand item)
       pure (.emit event data)
+  | "if" => do
+      let condition ← decodeOperand (← field j "condition")
+      let thenJson ← fieldArr j "then_body"
+      let thenBody ← thenJson.mapM (fun item => decodeStmt item)
+      let elseJson ← fieldArr j "else_body"
+      let elseBody ← elseJson.mapM (fun item => decodeStmt item)
+      pure (.ite condition thenBody elseBody)
   | other => throw s!"unknown statement kind '{other}'"
 
 def decodeSendMessage (j : Json) : Decode SendMessage := do

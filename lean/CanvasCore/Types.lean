@@ -111,7 +111,8 @@ inductive Stmt where
   | putStorage (map : String) (key value : Operand)
   | setState (state : String)
   | emit (event : String) (data : List Operand)
-  deriving Repr, DecidableEq
+  | ite (condition : Operand) (thenBody elseBody : List Stmt)
+  deriving Repr
 
 structure AssetTransfer where
   asset : String
@@ -133,7 +134,7 @@ structure Handler where
   params : List Param := []
   body : List Stmt := []
   sends : List SendMessage := []
-  deriving Repr, DecidableEq
+  deriving Repr
 
 structure CoreContract where
   schema : String := "canvas.core.v1"
@@ -144,7 +145,7 @@ structure CoreContract where
   initialState : Option String := none
   storage : List StorageField := []
   handlers : List Handler := []
-  deriving Repr, DecidableEq
+  deriving Repr
 
 def CoreContract.handler (contract : CoreContract) (name : String) : Option Handler :=
   contract.handlers.find? (fun handler => handler.name == name)

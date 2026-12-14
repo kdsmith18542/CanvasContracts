@@ -85,7 +85,13 @@ contract <Name> {
   - `send <route> to <recipient> <- <asset-expr>` — queues an outgoing
     message carrying a linear asset value; no statement may follow a `send`
     (messages leave after the handler body), though several `send`s may follow
-    each other.
+    each other;
+  - `if <expr> { <statements> } else { <statements> }` — run-time conditional
+    lowered to `Stmt::If`; both blocks are mandatory, branches are printed
+    with two-space nested indentation, `send` inside a branch is refused
+    (CoreIR sends are handler-level), branch-local names are scoped to the
+    branch, and outer linear values cannot be consumed inside a branch (a
+    branch-local linear value must be consumed inside its branch).
 - **Expressions**: unsigned and negative integer literals (`1_000_000`
   allowed), `true`/`false`, `"strings"` with `\" \\ \n \t \r \0` escapes,
   `b"<hex>"` bytes, identifiers (parameters or locals), `sender` (the caller
@@ -199,18 +205,21 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (10 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (12 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
 expression form, a `StorageValues` contract with `Map<text, text>` and
 `Map<text, bool>` maps (defaults, overwrite semantics, atomic type-mismatch
-abort), and CoreIR → CCL text → CoreIR round-trips that preserve the exact
-CoreIR hash and pass the Lean checker (plus refusal cases for non-representable
-forms). It also checks source-level refusals for dropped/reused/copied linear
-values, missing capabilities, undeclared names/types/maps/states/roles, missing
-effects, statements after `send`, non-linear sends, duplicate handlers and
-unsupported clauses.
+abort), a `Branch` contract with `if`/`else` (canonical nested printing,
+branch-local binds with sequential value IDs, runtime branching, both
+outcomes, non-bool condition abort, send/linear branch refusals), and CoreIR →
+CCL text → CoreIR round-trips that preserve the exact CoreIR hash and pass the
+Lean checker (plus refusal cases for non-representable forms). It also checks
+source-level refusals for dropped/reused/copied linear values, missing
+capabilities, undeclared names/types/maps/states/roles, missing effects,
+statements after `send`, non-linear sends, duplicate handlers and unsupported
+clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and

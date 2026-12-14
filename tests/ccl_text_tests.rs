@@ -253,6 +253,29 @@ contract StorageValues {
 }
 "#;
 
+const BRANCH_CCL: &str = r#"
+contract Branch {
+  storage {
+    state: Map<text, bool>
+  }
+
+  handler run(flag: bool, amount: u128)
+    by anyone
+    uses write(state), emit(Ran)
+  {
+    if flag {
+      let x = amount + 1
+      state.put("flag", true)
+      emit Ran(x)
+    } else {
+      let y = amount - 1
+      state.put("flag", false)
+      emit Ran(y)
+    }
+  }
+}
+"#;
+
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -1143,6 +1166,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("AllTypes", ALL_TYPES_CCL),
         ("Precedence", PRECEDENCE_CCL),
         ("StorageValues", STORAGE_VALUES_CCL),
+        ("Branch", BRANCH_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1286,6 +1310,185 @@ fn text_and_bool_storage_records_roundtrip_and_overwrite() {
             .storage_value("labels", &Value::Text("greeting".into()))
             .unwrap(),
         Value::Text("world".into())
+    );
+}
+
+#[test]
+fn if_statements_parse_print_lower_and_branch_at_runtime() {
+    let contract = parse_contract(BRANCH_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    assert!(
+        canonical.contains("    if flag {\n      let x = amount + 1"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("    } else {\n      let y = amount - 1"),
+        "{canonical}"
+    );
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    let run = core.handler("run").unwrap();
+    assert_eq!(run.body.len(), 1);
+    match &run.body[0] {
+        Stmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            assert_eq!(condition, &Operand::Param(0));
+            assert_eq!(then_body.len(), 3);
+            assert_eq!(else_body.len(), 3);
+            assert!(matches!(
+                &then_body[0],
+                Stmt::Bind {
+                    result: ValueId(0),
+                    expr: ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &else_body[0],
+                Stmt::Bind {
+                    result: ValueId(1),
+                    expr: ExprKind::CheckedBinOp {
+                        op: BinaryOp::Sub,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected if statement, got {other:?}"),
+    }
+    assert_lean_accepts("Branch", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    let taken = interpreter
+        .call("run", &[Value::Bool(true), Value::UInt(5)], &anyone)
+        .unwrap();
+    assert_eq!(taken.events[0].event, "Ran");
+    assert_eq!(taken.events[0].data, vec![Value::UInt(6)]);
+    assert_eq!(
+        interpreter
+            .storage_value("state", &Value::Text("flag".into()))
+            .unwrap(),
+        Value::Bool(true)
+    );
+    let not_taken = interpreter
+        .call("run", &[Value::Bool(false), Value::UInt(5)], &anyone)
+        .unwrap();
+    assert_eq!(not_taken.events[0].data, vec![Value::UInt(4)]);
+    assert_eq!(
+        interpreter
+            .storage_value("state", &Value::Text("flag".into()))
+            .unwrap(),
+        Value::Bool(false)
+    );
+    let bad_condition = interpreter
+        .call("run", &[Value::UInt(1), Value::UInt(5)], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        bad_condition,
+        AbortReason::TypeMismatch {
+            expected: "bool",
+            found: "uint"
+        }
+    );
+}
+
+#[test]
+fn if_source_rules_refuse_sends_after_send_and_linear_branch_abuse() {
+    let without_else = BRANCH_CCL.replace("} else {\n      let y = amount - 1\n      state.put(\"flag\", false)\n      emit Ran(y)\n    }", "}");
+    let error = parse_contract(&without_else).unwrap_err().to_string();
+    assert!(error.contains("expected `else"), "{error}");
+
+    let send_inside = r#"
+contract BadSend {
+  handler go(flag: bool, amount: u128)
+    by anyone
+    uses send(native)
+  {
+    if flag {
+      send native to sender <- amount
+    } else {
+    }
+  }
+}
+"#;
+    let error = parse_contract(send_inside)
+        .unwrap()
+        .to_core()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`send` inside an `if` branch"), "{error}");
+
+    let outer_linear = r#"
+contract OuterLinear {
+  asset Coin: u128
+  storage {
+    balances: Map<Address, Coin>
+  }
+  handler spend(flag: bool, to: Address, amount: u128)
+    by anyone
+    uses write(balances)
+  {
+    let c = balances.take(sender, amount)
+    if flag {
+      balances.put(to, c)
+    } else {
+      balances.put(to, c)
+    }
+  }
+}
+"#;
+    let error = parse_contract(outer_linear)
+        .unwrap()
+        .to_core()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("outer linear value `c` cannot be consumed inside an `if` branch"),
+        "{error}"
+    );
+
+    let dropped_local = r#"
+contract DroppedLocal {
+  asset Coin: u128
+  storage {
+    balances: Map<Address, Coin>
+  }
+  handler take(flag: bool, amount: u128)
+    by anyone
+    uses write(balances)
+  {
+    if flag {
+      let c = balances.take(sender, amount)
+    } else {
+    }
+  }
+}
+"#;
+    let error = parse_contract(dropped_local)
+        .unwrap()
+        .to_core()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("never used (dropped) inside an `if` branch"),
+        "{error}"
     );
 }
 

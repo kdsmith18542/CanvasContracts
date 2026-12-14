@@ -568,6 +568,16 @@ pub enum Stmt {
         event: String,
         data: Vec<Operand>,
     },
+    /// Conditional statement: evaluates `condition` (a bool) and executes one
+    /// branch. Branch bodies are scoped: bindings inside a branch are not
+    /// visible after the `If`.
+    If {
+        condition: Operand,
+        #[serde(default)]
+        then_body: Vec<Stmt>,
+        #[serde(default)]
+        else_body: Vec<Stmt>,
+    },
 }
 
 impl Stmt {
@@ -599,6 +609,22 @@ impl Stmt {
                 (
                     "data",
                     Cbor::Array(data.iter().map(Operand::to_cbor).collect()),
+                ),
+            ]),
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => Cbor::text_map(vec![
+                ("kind", Cbor::Text("if".to_string())),
+                ("condition", condition.to_cbor()),
+                (
+                    "then_body",
+                    Cbor::Array(then_body.iter().map(Stmt::to_cbor).collect()),
+                ),
+                (
+                    "else_body",
+                    Cbor::Array(else_body.iter().map(Stmt::to_cbor).collect()),
                 ),
             ]),
         }

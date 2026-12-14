@@ -95,6 +95,11 @@ pub enum Stmt {
         recipient: Expr,
         value: Expr,
     },
+    If {
+        condition: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

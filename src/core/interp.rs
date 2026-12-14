@@ -549,6 +549,24 @@ impl Frame<'_> {
                 });
                 Ok(())
             }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let condition = self.operand(condition)?;
+                let Value::Bool(taken) = condition else {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "bool",
+                        found: condition.type_name(),
+                    });
+                };
+                let body = if taken { then_body } else { else_body };
+                for statement in body {
+                    self.exec_stmt(statement)?;
+                }
+                Ok(())
+            }
         }
     }
 

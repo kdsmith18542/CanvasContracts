@@ -256,7 +256,7 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
       pure (.assetMerge asset (← decodeOperand left) (← decodeOperand right))
   | _ => throw "invalid ExprKind CBOR"
 
-def decodeStmt (item : Cbor) : Decode Stmt := do
+partial def decodeStmt (item : Cbor) : Decode Stmt := do
   let entries ← asMap item
   let kind ← fieldText entries "kind"
   match kind with
@@ -276,6 +276,13 @@ def decodeStmt (item : Cbor) : Decode Stmt := do
       let dataJson ← fieldArray entries "data"
       let data ← dataJson.mapM (fun operand => decodeOperand operand)
       pure (.emit event data)
+  | "if" =>
+      let condition ← decodeOperand (← requireField entries "condition")
+      let thenJson ← fieldArray entries "then_body"
+      let thenBody ← thenJson.mapM (fun stmt => decodeStmt stmt)
+      let elseJson ← fieldArray entries "else_body"
+      let elseBody ← elseJson.mapM (fun stmt => decodeStmt stmt)
+      pure (.ite condition thenBody elseBody)
   | other => throw s!"unknown statement kind '{other}'"
 
 def decodeAssetTransfer (item : Cbor) : Decode AssetTransfer := do
@@ -353,6 +360,7 @@ inductive Violation where
   | linearUsedTwice (handler : String) (id : Nat)
   | linearDropped (handler : String) (id : Nat)
   | duplicateBinding (handler : String) (id : Nat)
+  | unbalancedBranchLinear (handler branch : String)
   deriving Repr, DecidableEq
 
 def optStrJson : Option String → Json
@@ -399,6 +407,9 @@ def violationToJson : Violation → Json
       violationJson "linear_dropped" (some handler) (toString id)
   | .duplicateBinding handler id =>
       violationJson "duplicate_binding" (some handler) (toString id)
+  | .unbalancedBranchLinear handler branch =>
+      violationJson "unbalanced_branch_linear" (some handler)
+        s!"{branch} branch changes outer linear state"
 
 /-! ## Static rule checks -/
 
@@ -508,7 +519,24 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
         else addViolation state (.undeclaredAsset state.handler.name asset)
       useOperand (useOperand state1 left) right
 
-def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
+def listEqNat (left right : List Nat) : Bool :=
+  left.length == right.length &&
+    left.all (fun value => right.contains value) &&
+    right.all (fun value => left.contains value)
+
+def duplicateNatIds (ids : List Nat) : List Nat :=
+  (ids.foldl (fun (seenAndDups : List Nat × List Nat) id =>
+    let (seen, dups) := seenAndDups
+    if seen.contains id then (seen, id :: dups) else (id :: seen, dups)) ([], [])).2.reverse
+
+partial def stmtBindIds : Stmt → List Nat
+  | .bind result _ _ => [result]
+  | .ite _ thenBody elseBody =>
+      thenBody.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [] ++
+      elseBody.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []
+  | _ => []
+
+partial def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
   match stmt with
   | .bind result linear expr =>
       let state1 := checkExpr state expr
@@ -534,6 +562,33 @@ def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
         if usesEmit state.handler event then state
         else addViolation state (.missingEffect state.handler.name s!"emit({event})")
       data.foldl useOperand state1
+  | .ite condition thenBody elseBody =>
+      let state1 := useOperand state condition
+      let thenState := thenBody.foldl checkStmt state1
+      let elseState := elseBody.foldl checkStmt state1
+      let outerIds : List Nat := state1.bound.map (fun entry => entry.1)
+      let branchExtra (branch : HandlerCheck) (label : String) : List Violation :=
+        let newViolations :=
+          branch.violations.filter (fun violation => !state1.violations.contains violation)
+        let localIds : List Nat :=
+          (branch.bound.filter (fun entry => !outerIds.contains entry.1)).map
+            (fun entry => entry.1)
+        let dropped : List Violation :=
+          (localIds.filter (fun id => branch.linearLive.contains id)).map
+            (fun id => Violation.linearDropped state.handler.name id)
+        let outerLive := branch.linearLive.filter (fun id => outerIds.contains id)
+        let outerConsumed := branch.linearConsumed.filter (fun id => outerIds.contains id)
+        let imbalance : List Violation :=
+          if listEqNat outerLive state1.linearLive &&
+              listEqNat outerConsumed state1.linearConsumed then []
+          else [.unbalancedBranchLinear state.handler.name label]
+        newViolations.reverse ++ dropped ++ imbalance
+      let thenExtra := branchExtra thenState "then"
+      let elseExtra := branchExtra elseState "else"
+      -- Branch-local bindings are scoped to the branch; outer bindings and
+      -- linear state are restored for statements after the `if`.
+      { state1 with
+        violations := (elseExtra ++ thenExtra).reverse ++ state1.violations }
 
 def checkSend (state : HandlerCheck) (send : SendMessage) : HandlerCheck :=
   let state1 :=
@@ -579,7 +634,15 @@ def checkHandler (contract : CoreContract) (handler : Handler) : List Violation 
   let afterLinear := afterSends.linearLive.foldl
     (fun state id => addViolation state (.linearDropped handler.name id))
     afterSends
-  afterLinear.violations.reverse
+  -- Bind ids must be unique across all nested branch bodies too.
+  let allBindIds :=
+    handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []
+  let duplicates := duplicateNatIds allBindIds
+  let withBranchDuplicates :=
+    duplicates.foldl
+      (fun state id => addViolation state (.duplicateBinding handler.name id))
+      afterLinear
+  withBranchDuplicates.violations.reverse
 
 partial def checkCoreType (contract : CoreContract) (field : String) (ty : CoreType) :
     List Violation :=

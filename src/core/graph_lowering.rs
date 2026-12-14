@@ -6,8 +6,9 @@
 //! instead of silently changing it.
 //!
 //! Supported nodes: `Start`, `End`, `Add`, `Subtract`, `Multiply`, `Divide`,
-//! `If` (constant conditions only, folded while converting flow), `ReadStorage`
-//! and `WriteStorage`. The whole graph becomes one handler `main` with
+//! `If` (constant conditions are folded while converting flow; a connected
+//! boolean condition lowers to a run-time `Stmt::If`), `ReadStorage` and
+//! `WriteStorage`. The whole graph becomes one handler `main` with
 //! `by anyone`, no parameters and no sends:
 //!
 //! - arithmetic lowers to checked u128 `CheckedBinOp` statements (legacy i64
@@ -25,10 +26,13 @@
 //!   event so the handler's output is observable and can be compared with the
 //!   `GraphExecutor` trace.
 //!
-//! Anything else (mixed storage value types, run-time `If` conditions,
-//! negative integers, crypto/ChronoNode/Resurgence/runtime nodes, repeated
-//! amount writes to one key, reads of unwritten keys) is refused with a
-//! message naming the node and the reason.
+//! Dynamic `If` conditions must be boolean values; both branches are lowered
+//! as `Stmt::If` branch bodies, branches may only merge at a shared `End`, and
+//! branch nodes that produce values are refused. Anything else (mixed storage
+//! value types, non-boolean conditions, negative integers,
+//! crypto/ChronoNode/Resurgence/runtime nodes, repeated amount writes to one
+//! key, reads of unwritten keys) is refused with a message naming the node and
+//! the reason.
 
 use super::{
     BinaryOp, CallerSpec, CoreContract, CoreType, Effect, ExprKind, Handler, Literal, Operand,
@@ -37,7 +41,7 @@ use super::{
 use crate::compiler::graph_ir::{GraphIR, GraphIRConnection, GraphIRNode};
 use crate::types::{NodeId, VisualGraph};
 use petgraph::algo::toposort;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// CoreIR map name used for all legacy storage nodes.
@@ -113,9 +117,12 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
     let ir = GraphIR::from_visual_graph(graph);
     let order = toposort(&ir.graph, None)
         .map_err(|_| GraphLoweringError::new(format!("graph `{}` contains a cycle", graph.name)))?;
+    let topo_order: Vec<NodeId> = order.iter().map(|index| ir.graph[*index]).collect();
 
     let mut lowerer = Lowerer {
         ir: &ir,
+        topo_order: topo_order.clone(),
+        handled_nodes: HashSet::new(),
         statements: Vec::new(),
         next_id: 0,
         uses: Vec::new(),
@@ -129,8 +136,10 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         notes: Vec::new(),
     };
 
-    for node_index in order {
-        let node_id = ir.graph[node_index];
+    for node_id in topo_order {
+        if lowerer.handled_nodes.contains(&node_id) {
+            continue;
+        }
         let node = ir
             .nodes
             .get(&node_id)
@@ -146,6 +155,8 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
 
 struct Lowerer<'a> {
     ir: &'a GraphIR,
+    topo_order: Vec<NodeId>,
+    handled_nodes: HashSet<NodeId>,
     statements: Vec<Stmt>,
     next_id: u32,
     uses: Vec<Effect>,
@@ -205,6 +216,130 @@ impl Lowerer<'_> {
         }
     }
 
+    fn flow_successors(&self, node_id: NodeId, port: &str) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        for conn in &self.ir.connections {
+            if conn.source == node_id
+                && conn.source_port == port
+                && conn.target_port == "flow_in"
+                && !targets.contains(&conn.target)
+            {
+                targets.push(conn.target);
+            }
+        }
+        targets
+    }
+
+    fn branch_region(&self, if_id: NodeId, port: &str) -> Vec<NodeId> {
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut stack = self.flow_successors(if_id, port);
+        while let Some(node_id) = stack.pop() {
+            if !visited.insert(node_id) {
+                continue;
+            }
+            let mut next = self.flow_successors(node_id, "flow_out");
+            stack.append(&mut next);
+        }
+        let mut nodes: Vec<NodeId> = visited.into_iter().collect();
+        nodes.sort_by_key(|node_id| {
+            self.topo_order
+                .iter()
+                .position(|id| id == node_id)
+                .unwrap_or(usize::MAX)
+        });
+        nodes
+    }
+
+    fn lower_branch_nodes(
+        &mut self,
+        if_id: NodeId,
+        port: &str,
+        branch_nodes: &[NodeId],
+        label: &str,
+        branch_name: &str,
+    ) -> Result<Vec<Stmt>, GraphLoweringError> {
+        self.flow
+            .insert((if_id, "true_flow".to_string()), port == "true_flow");
+        self.flow
+            .insert((if_id, "false_flow".to_string()), port == "false_flow");
+        let outer_statements = std::mem::take(&mut self.statements);
+        let outer_last = self.last_value.clone();
+        let result = (|| -> Result<Vec<Stmt>, GraphLoweringError> {
+            for node_id in branch_nodes {
+                if self.handled_nodes.contains(node_id) {
+                    continue;
+                }
+                self.handled_nodes.insert(*node_id);
+                let node = self
+                    .ir
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| GraphLoweringError::new("graph IR is missing a node"))?
+                    .clone();
+                if !self.is_active(*node_id) {
+                    continue;
+                }
+                self.lower_node(&node)?;
+            }
+            if self.last_value != outer_last {
+                return Err(GraphLoweringError::new(format!(
+                    "{label}: branch `{branch_name}` contains a value-producing node; dynamic branches with result values are not lowered yet"
+                )));
+            }
+            Ok(std::mem::take(&mut self.statements))
+        })();
+        self.statements = outer_statements;
+        self.last_value = outer_last;
+        result
+    }
+
+    fn lower_dynamic_if(
+        &mut self,
+        node: &GraphIRNode,
+        condition: Operand,
+        label: &str,
+    ) -> Result<(), GraphLoweringError> {
+        let mut then_nodes = self.branch_region(node.id, "true_flow");
+        let false_nodes_all = self.branch_region(node.id, "false_flow");
+        let shared: Vec<NodeId> = then_nodes
+            .iter()
+            .filter(|id| false_nodes_all.contains(id))
+            .cloned()
+            .collect();
+        for shared_id in &shared {
+            let node_type = self
+                .ir
+                .nodes
+                .get(shared_id)
+                .map(|shared| shared.node_type.as_str())
+                .unwrap_or("?");
+            if node_type != "End" {
+                return Err(GraphLoweringError::new(format!(
+                    "{label}: true and false branches merge at {node_type} node `{shared_id}`; dynamic branch merges are not lowered yet"
+                )));
+            }
+            self.handled_nodes.insert(*shared_id);
+        }
+        then_nodes.retain(|id| !shared.contains(id));
+        let mut else_nodes = false_nodes_all;
+        else_nodes.retain(|id| !shared.contains(id));
+
+        let then_body =
+            self.lower_branch_nodes(node.id, "true_flow", &then_nodes, label, "then")?;
+        let else_body =
+            self.lower_branch_nodes(node.id, "false_flow", &else_nodes, label, "else")?;
+        self.statements.push(Stmt::If {
+            condition,
+            then_body,
+            else_body,
+        });
+        self.notes.push(format!(
+            "If node `{}` lowered as a run-time conditional on a boolean value; both branches are emitted",
+            node.id
+        ));
+        Ok(())
+    }
+
     fn lower_node(&mut self, node: &GraphIRNode) -> Result<(), GraphLoweringError> {
         let label = format!("{} node `{}`", node.node_type, node.id);
         match node.node_type.as_str() {
@@ -237,42 +372,66 @@ impl Lowerer<'_> {
                 ));
             }
             "If" => {
-                if let Some(conn) = self.incoming(node.id, "condition") {
-                    return Err(GraphLoweringError::new(format!(
-                        "{}: `condition` is connected to node `{}` output `{}`; CoreIR v1 handlers are straight-line and cannot lower run-time branching",
-                        label, conn.source, conn.source_port
-                    )));
-                }
-                let condition = match node.properties.get("condition") {
-                    Some(serde_json::Value::Bool(flag)) => *flag,
-                    Some(serde_json::Value::String(text)) if text.eq_ignore_ascii_case("true") => {
-                        true
-                    }
-                    Some(serde_json::Value::String(text)) if text.eq_ignore_ascii_case("false") => {
-                        false
-                    }
-                    Some(other) => {
+                if let Some(conn) = self.incoming(node.id, "condition").cloned() {
+                    let key = (conn.source, conn.source_port.clone());
+                    let condition = self.values.get(&key).cloned().ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: `condition` is connected to node `{}` output `{}`, which produces no value",
+                            label, conn.source, conn.source_port
+                        ))
+                    })?;
+                    let condition_type = self.value_types.get(&key).cloned().ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: `condition` from node `{}` output `{}` has no known CoreIR type",
+                            label, conn.source, conn.source_port
+                        ))
+                    })?;
+                    if !matches!(condition_type, CoreType::Bool) {
                         return Err(GraphLoweringError::new(format!(
-                            "{}: `condition` must be a boolean or \"true\"/\"false\", found {}",
+                            "{}: `condition` is connected to node `{}` output `{}` of type {}; If expects a boolean condition",
                             label,
-                            json_kind(other)
+                            conn.source,
+                            conn.source_port,
+                            core_type_label(&condition_type)
                         )));
                     }
-                    None => {
-                        return Err(GraphLoweringError::new(format!(
-                            "{}: missing `condition` property or connection",
-                            label
-                        )));
-                    }
-                };
-                self.flow
-                    .insert((node.id, "true_flow".to_string()), condition);
-                self.flow
-                    .insert((node.id, "false_flow".to_string()), !condition);
-                self.notes.push(format!(
-                    "If node `{}` folded as constant {condition}; the inactive branch was not lowered",
-                    node.id
-                ));
+                    self.lower_dynamic_if(node, condition, &label)?;
+                } else {
+                    let condition = match node.properties.get("condition") {
+                        Some(serde_json::Value::Bool(flag)) => *flag,
+                        Some(serde_json::Value::String(text))
+                            if text.eq_ignore_ascii_case("true") =>
+                        {
+                            true
+                        }
+                        Some(serde_json::Value::String(text))
+                            if text.eq_ignore_ascii_case("false") =>
+                        {
+                            false
+                        }
+                        Some(other) => {
+                            return Err(GraphLoweringError::new(format!(
+                                "{}: `condition` must be a boolean or \"true\"/\"false\", found {}",
+                                label,
+                                json_kind(other)
+                            )));
+                        }
+                        None => {
+                            return Err(GraphLoweringError::new(format!(
+                                "{}: missing `condition` property or connection",
+                                label
+                            )));
+                        }
+                    };
+                    self.flow
+                        .insert((node.id, "true_flow".to_string()), condition);
+                    self.flow
+                        .insert((node.id, "false_flow".to_string()), !condition);
+                    self.notes.push(format!(
+                        "If node `{}` folded as constant {condition}; the inactive branch was not lowered",
+                        node.id
+                    ));
+                }
             }
             "ReadStorage" => {
                 let key = self.constant_key(node, &label)?;
@@ -548,10 +707,21 @@ fn is_amount_map_type(ty: &CoreType) -> bool {
 
 fn core_type_label(ty: &CoreType) -> &'static str {
     match ty {
-        CoreType::UInt { .. } => "u128",
-        CoreType::Text => "text",
+        CoreType::Unit => "unit",
         CoreType::Bool => "bool",
-        _ => "unsupported",
+        CoreType::UInt { .. } => "u128",
+        CoreType::Int { .. } => "int",
+        CoreType::Decimal { .. } => "decimal",
+        CoreType::Bytes => "bytes",
+        CoreType::Text => "text",
+        CoreType::Address { .. } => "address",
+        CoreType::Asset(_) => "asset",
+        CoreType::Vault(_) => "vault",
+        CoreType::Cap(_) => "cap",
+        CoreType::Map { .. } => "map",
+        CoreType::BoundedVec { .. } => "bounded_vec",
+        CoreType::Option(_) => "option",
+        CoreType::Result(_, _) => "result",
     }
 }
 

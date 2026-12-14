@@ -463,6 +463,96 @@ fn linear_rules_scenario() -> Scenario {
     }
 }
 
+/// Contract exercising run-time `Stmt::If` branches: branch-local binds and
+/// effects, both outcomes, and a non-boolean condition abort.
+fn conditional_scenario() -> Scenario {
+    let contract = CoreContract::new("Conditional")
+        .with_storage(vec![StorageField {
+            name: "out".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Text),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "choose".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Write("out".to_string()),
+                Effect::Emit("Chosen".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![
+                    bind(
+                        0,
+                        false,
+                        ExprKind::Const {
+                            value: Literal::Text("yes".to_string()),
+                        },
+                    ),
+                    Stmt::Emit {
+                        event: "Chosen".to_string(),
+                        data: vec![var(0)],
+                    },
+                    Stmt::PutStorage {
+                        map: "out".to_string(),
+                        key: lit(Literal::Text("branch".to_string())),
+                        value: var(0),
+                    },
+                ],
+                else_body: vec![
+                    bind(
+                        1,
+                        false,
+                        ExprKind::Const {
+                            value: Literal::Text("no".to_string()),
+                        },
+                    ),
+                    Stmt::Emit {
+                        event: "Chosen".to_string(),
+                        data: vec![var(1)],
+                    },
+                    Stmt::PutStorage {
+                        map: "out".to_string(),
+                        key: lit(Literal::Text("branch".to_string())),
+                        value: var(1),
+                    },
+                ],
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "wrong_condition".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![],
+                else_body: vec![],
+            }],
+            sends: vec![],
+        });
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("choose", vec![Value::Bool(true)], anyone()),
+            call("choose", vec![Value::Bool(false)], anyone()),
+            call("choose", vec![Value::Bool(true)], anyone()),
+            call("wrong_condition", vec![Value::UInt(7)], anyone()),
+        ],
+    }
+}
+
 /// Contract with typed scalar storage maps (`Map<text, text>` and
 /// `Map<text, bool>`): overwrite/read/default semantics and type-mismatch
 /// aborts must agree between Rust and Lean.
@@ -1210,6 +1300,30 @@ fn escrow_scenario_agrees_between_rust_and_lean() {
 #[test]
 fn linear_use_rules_agree_between_rust_and_lean() {
     assert_matches_lean("linear_rules", &linear_rules_scenario());
+}
+
+#[test]
+fn conditional_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("conditional", &conditional_scenario());
+}
+
+#[test]
+fn conditional_semantics_branches_on_bool_and_rejects_non_bool() {
+    let outcome = run_scenario(&conditional_scenario()).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(outcome.results[0].events[0].data, vec![text("yes")]);
+    assert!(outcome.results[1].ok);
+    assert_eq!(outcome.results[1].events[0].data, vec![text("no")]);
+    assert!(outcome.results[2].ok);
+    assert_eq!(outcome.results[2].events[0].data, vec![text("yes")]);
+    assert!(!outcome.results[3].ok);
+    let error = serde_json::to_value(outcome.results[3].error.as_ref().unwrap()).unwrap();
+    assert_eq!(error["kind"], "type_mismatch");
+    assert_eq!(outcome.storage.len(), 1);
+    assert_eq!(outcome.storage[0].map, "out");
+    assert_eq!(outcome.storage[0].entries.len(), 1);
+    assert_eq!(outcome.storage[0].entries[0].key_hex, "026272616e6368");
+    assert_eq!(outcome.storage[0].entries[0].value, text("yes"));
 }
 
 #[test]

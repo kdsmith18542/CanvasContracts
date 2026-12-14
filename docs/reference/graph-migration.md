@@ -71,7 +71,7 @@ decisions for the safety report / human reviewer.
 |------------|-----------------|
 | `Start`, `End` | flow bookkeeping only |
 | `Add`, `Subtract`, `Multiply`, `Divide` | `CheckedBinOp` statements on `u128` values (inputs from connections or non-negative integer properties) |
-| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note |
+| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch nodes must not merge except at a shared `End`, and branch nodes with result values are refused |
 | `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
 
@@ -100,8 +100,10 @@ decisions for the safety report / human reviewer.
   nodes, etc. (the `dormancy_oracle` fixture is refused listing `DecodeProof`
   and `VerifySignature`). They need CoreIR operations that do not exist yet
   (crypto/proof/system access, messages, value transfer, boolean connectives).
-- **Run-time `If` conditions** (a connected `condition` input): CoreIR v1
-  handlers are straight-line and cannot lower dynamic branching.
+- **Non-boolean run-time `If` conditions** (a connected `condition` whose
+  CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
+  (a non-`End` node reachable by both branches), and **value-producing nodes
+  inside a dynamic branch**.
 - **Mixed storage value types**: one graph uses one `storage` map with one
   value type; writing both a text and a `u128` value (or another mix) is
   refused, and `null`/arrays/objects have no CoreIR storage value.
@@ -132,10 +134,11 @@ Covered fixtures: `simple_arithmetic` (value 30), `multi_arithmetic` (6),
 `storage_rw` (value 42, `stored_value = 42`), `branching_true` /
 `branching_false` (string storage `branch_result = "true_path"` /
 `"false_path"` through constant `If` folding), plus synthetic graphs for
-constant `If` branches (only the active branch is lowered), boolean/string
-scalar writes, repeated scalar overwrite, mixed-type refusal, a read → add
-arithmetic flow (`42 + 8 = 50`), an empty `Start → End` no-op, and refusal
-cases for every limitation above.
+constant `If` branches (only the active branch is lowered), dynamic `If` on a
+stored boolean flag (both true/false outcomes, shared `End`, nested CCL
+`if` migration), boolean/string scalar writes, repeated scalar overwrite,
+mixed-type refusal, a read → add arithmetic flow (`42 + 8 = 50`), an empty
+`Start → End` no-op, and refusal cases for every limitation above.
 
 ## Tests for the CCL conversion
 
@@ -157,6 +160,6 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
 - Converting the remaining nodes (crypto/proof/system access, messages, value
-  transfer, logic nodes and dynamic branching — CoreIR handlers are still
-  straight-line) comes with the back-end and library work; those graphs are
-  refused by both `lower_graph` and `graph_to_ccl` with reasons.
+  transfer, logic nodes `And`/`Or`/`Not`, and merging/value-producing dynamic
+  branches) comes with the back-end and library work; those graphs are refused
+  by both `lower_graph` and `graph_to_ccl` with reasons.

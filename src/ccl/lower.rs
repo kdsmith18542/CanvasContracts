@@ -222,6 +222,7 @@ fn resolve_type(ty: &TypeExpr, assets: &[String], roles: &[String]) -> Result<Co
     }
 }
 
+#[derive(Clone)]
 struct LinearEntry {
     name: String,
     asset: String,
@@ -240,6 +241,7 @@ struct LowerCtx<'a> {
     statements: Vec<CoreStmt>,
     sends: Vec<SendMessage>,
     seen_send: bool,
+    branch_depth: usize,
 }
 
 impl LowerCtx<'_> {
@@ -444,11 +446,33 @@ impl LowerCtx<'_> {
                 });
                 Ok(())
             }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let condition_operand = self.lower_expr(condition)?;
+                self.consume(&condition_operand)?;
+                let then_body = self.lower_branch_body(then_body)?;
+                let else_body = self.lower_branch_body(else_body)?;
+                self.statements.push(CoreStmt::If {
+                    condition: condition_operand,
+                    then_body,
+                    else_body,
+                });
+                Ok(())
+            }
             Stmt::Send {
                 route,
                 recipient,
                 value,
             } => {
+                if self.branch_depth > 0 {
+                    return self.error(format!(
+                        "handler `{}`: `send` inside an `if` branch is not supported (CoreIR sends run after the handler body)",
+                        self.handler.name
+                    ));
+                }
                 self.require_send(route)?;
                 self.seen_send = true;
                 let recipient_operand = self.lower_expr(recipient)?;
@@ -485,6 +509,47 @@ impl LowerCtx<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn lower_branch_body(&mut self, body: &[Stmt]) -> Result<Vec<CoreStmt>, CclError> {
+        let saved_locals = self.locals.clone();
+        let saved_live = self.linear_live.clone();
+        let saved_consumed = self.linear_consumed.clone();
+        let saved_statements = std::mem::take(&mut self.statements);
+        let saved_seen_send = self.seen_send;
+        let saved_sends_len = self.sends.len();
+        self.branch_depth += 1;
+        self.seen_send = false;
+        let result = (|| -> Result<Vec<CoreStmt>, CclError> {
+            for stmt in body {
+                self.lower_stmt(stmt)?;
+            }
+            for (id, entry) in &self.linear_live {
+                if !saved_live.contains_key(id) {
+                    return self.error(format!(
+                        "handler `{}`: linear value `{}` is never used (dropped) inside an `if` branch; store it, send it or merge it",
+                        self.handler.name, entry.name
+                    ));
+                }
+            }
+            for (id, entry) in &saved_live {
+                if !self.linear_live.contains_key(id) {
+                    return self.error(format!(
+                        "handler `{}`: outer linear value `{}` cannot be consumed inside an `if` branch",
+                        self.handler.name, entry.name
+                    ));
+                }
+            }
+            Ok(std::mem::take(&mut self.statements))
+        })();
+        self.branch_depth -= 1;
+        self.locals = saved_locals;
+        self.linear_live = saved_live;
+        self.linear_consumed = saved_consumed;
+        self.statements = saved_statements;
+        self.seen_send = saved_seen_send;
+        self.sends.truncate(saved_sends_len);
+        result
     }
 
     fn lower_expr(&mut self, expr: &Expr) -> Result<Operand, CclError> {
@@ -833,6 +898,7 @@ fn lower_handler(
         statements: Vec::new(),
         sends: Vec::new(),
         seen_send: false,
+        branch_depth: 0,
     };
     for stmt in &handler.body {
         ctx.lower_stmt(stmt)?;

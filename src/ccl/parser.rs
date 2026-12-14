@@ -261,24 +261,7 @@ impl Parser {
             return self.error(format!("handler `{name}` is missing a `uses` clause"));
         };
 
-        self.expect(TokenKind::LBrace, "`{`")?;
-        let mut body = Vec::new();
-        while !matches!(self.peek_kind(), TokenKind::RBrace) {
-            if matches!(self.peek_kind(), TokenKind::Eof) {
-                return self.error(format!(
-                    "unexpected end of file: missing `}}` for handler `{name}`"
-                ));
-            }
-            if matches!(self.peek_kind(), TokenKind::Semi) {
-                self.bump();
-                continue;
-            }
-            body.push(self.parse_stmt()?);
-            if matches!(self.peek_kind(), TokenKind::Semi) {
-                self.bump();
-            }
-        }
-        self.expect(TokenKind::RBrace, "`}`")?;
+        let body = self.parse_block()?;
 
         Ok(Handler {
             name,
@@ -376,6 +359,26 @@ impl Parser {
         Ok(TypeExpr::Named(name))
     }
 
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, CclError> {
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut body = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace) {
+            if matches!(self.peek_kind(), TokenKind::Eof) {
+                return self.error("unexpected end of file: missing `}`");
+            }
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+                continue;
+            }
+            body.push(self.parse_stmt()?);
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+            }
+        }
+        self.expect(TokenKind::RBrace, "`}`")?;
+        Ok(body)
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, CclError> {
         let token = self.peek().clone();
         let TokenKind::Ident(head) = token.kind.clone() else {
@@ -402,6 +405,21 @@ impl Parser {
                 self.expect(TokenKind::LParen, "`(`")?;
                 let args = self.parse_args()?;
                 Ok(Stmt::Emit { event, args })
+            }
+            "if" => {
+                self.bump();
+                let condition = self.parse_expr()?;
+                let then_body = self.parse_block()?;
+                if !self.is_ident("else") {
+                    return self.error("expected `else { ... }` after `if` block");
+                }
+                self.bump();
+                let else_body = self.parse_block()?;
+                Ok(Stmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                })
             }
             "send" => {
                 self.bump();

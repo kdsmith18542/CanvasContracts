@@ -28,7 +28,7 @@ it, and every back end translates it. The Rust implementation lives in
 |------|---------|
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
-| `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }` |
+| `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
 | `ExprKind` | `Const`, `Param`, `CallerAddress`, `CheckedBinOp`, `Compare`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
@@ -88,6 +88,10 @@ rules that the Lean semantics will define:
   (`text`, `bool`, `bytes`, `int`, `unit`, `address`) overwrite on
   `PutStorage`, return typed defaults when missing (`false`, `""`, empty
   bytes, `0`) and abort with a type mismatch on wrong-typed puts or `take`.
+- **Conditionals:** `Stmt::If { condition, then_body, else_body }` evaluates a
+  boolean operand and executes one branch with the same frame (storage,
+  typestate, events, env); a non-boolean condition aborts with `type_mismatch`.
+  Branch-local bindings are scoped to their branch.
 - **Storage amounts:** `StorageTake { map, key, amount }` removes an amount and aborts
   with `InsufficientBalance { map, available, requested }` if the balance is
   too small; `PutStorage` adds a `uint` into the map entry with a checked add.
@@ -152,6 +156,8 @@ JSON for:
   encodings for bytes/text/bool/int keys (31 calls).
 - **typed_storage** — `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
+- **conditional** — `Stmt::If` true/false branch execution with branch-local
+  binds/events/storage, non-boolean condition abort (4 calls).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -176,8 +182,13 @@ Lean program re-checks the core form before a build is accepted.
   - every `emit`/`send` has its `Emit(event)`/`Send(route)` effect;
   - `in_state`, `next_state`, `setState` and `initial_state` name declared
     states;
-  - parameters are in range, value IDs are bound before use and only once,
-    and every linear value is consumed exactly once;
+  - parameters are in range, value IDs are bound before use and only once
+    (including across `If` branches), and every linear value is consumed
+    exactly once;
+  - inside `If`, branch-local linear values must be consumed inside their
+    branch, outer linear state must be unchanged by either branch
+    (`unbalanced_branch_linear`), and same-named effects/storage rules apply
+    to both branch bodies;
   - handler and storage-field names are unique and the schema is
     `canvas.core.v1`.
 - `core_cli check <core.cbor>` (Lean `Main.lean`) prints

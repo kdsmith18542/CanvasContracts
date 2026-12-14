@@ -561,6 +561,55 @@ fn expect_valid(cli: &Path, name: &str, contract: &CoreContract) {
     );
 }
 
+fn if_contract() -> CoreContract {
+    CoreContract::new("IfContract")
+        .with_storage(vec![StorageField {
+            name: "flags".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Bool),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "choose".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Write("flags".to_string()),
+                Effect::Emit("Chosen".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![
+                    Stmt::PutStorage {
+                        map: "flags".to_string(),
+                        key: lit(Literal::Text("pick".to_string())),
+                        value: lit(Literal::Bool(true)),
+                    },
+                    Stmt::Emit {
+                        event: "Chosen".to_string(),
+                        data: vec![lit(Literal::Text("yes".to_string()))],
+                    },
+                ],
+                else_body: vec![
+                    Stmt::PutStorage {
+                        map: "flags".to_string(),
+                        key: lit(Literal::Text("pick".to_string())),
+                        value: lit(Literal::Bool(false)),
+                    },
+                    Stmt::Emit {
+                        event: "Chosen".to_string(),
+                        data: vec![lit(Literal::Text("no".to_string()))],
+                    },
+                ],
+            }],
+            sends: vec![],
+        })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -569,6 +618,137 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "Token", &token_contract());
     expect_valid(&cli, "Escrow", &escrow_contract());
     expect_valid(&cli, "AllTypes", &valid_types_contract());
+    expect_valid(&cli, "IfContract", &if_contract());
+}
+
+#[test]
+fn if_branch_forms_are_checked_for_effects_linear_state_and_duplicates() {
+    let Some(cli) =
+        require_cli("if_branch_forms_are_checked_for_effects_linear_state_and_duplicates")
+    else {
+        return;
+    };
+
+    let mut missing_branch_effect = if_contract();
+    missing_branch_effect.handlers[0]
+        .uses
+        .retain(|effect| !matches!(effect, Effect::Write(_)));
+    expect_violation(
+        &cli,
+        "if_missing_branch_effect",
+        &missing_branch_effect,
+        ExpectedViolation {
+            code: "missing_effect",
+            handler: Some("choose"),
+            detail_contains: "write(flags)",
+        },
+    );
+
+    let dropped_local = CoreContract::new("DroppedBranchLinear").with_handler(Handler {
+        name: "choose".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![param("flag", CoreType::Bool)],
+        body: vec![Stmt::If {
+            condition: param_op(0),
+            then_body: vec![bind(
+                0,
+                true,
+                ExprKind::Const {
+                    value: Literal::UInt(1),
+                },
+            )],
+            else_body: vec![],
+        }],
+        sends: vec![],
+    });
+    expect_violation(
+        &cli,
+        "if_branch_linear_dropped",
+        &dropped_local,
+        ExpectedViolation {
+            code: "linear_dropped",
+            handler: Some("choose"),
+            detail_contains: "0",
+        },
+    );
+
+    let unbalanced = CoreContract::new("UnbalancedBranchLinear").with_handler(Handler {
+        name: "choose".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Emit("Used".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("flag", CoreType::Bool)],
+        body: vec![
+            bind(
+                0,
+                true,
+                ExprKind::Const {
+                    value: Literal::UInt(1),
+                },
+            ),
+            Stmt::If {
+                condition: param_op(0),
+                then_body: vec![Stmt::Emit {
+                    event: "Used".to_string(),
+                    data: vec![var(0)],
+                }],
+                else_body: vec![],
+            },
+        ],
+        sends: vec![],
+    });
+    expect_violation(
+        &cli,
+        "if_unbalanced_outer_linear",
+        &unbalanced,
+        ExpectedViolation {
+            code: "unbalanced_branch_linear",
+            handler: Some("choose"),
+            detail_contains: "then branch changes outer linear state",
+        },
+    );
+
+    let duplicate_across_branches =
+        CoreContract::new("DuplicateAcrossBranches").with_handler(Handler {
+            name: "choose".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![bind(
+                    0,
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(1),
+                    },
+                )],
+                else_body: vec![bind(
+                    0,
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(2),
+                    },
+                )],
+            }],
+            sends: vec![],
+        });
+    expect_violation(
+        &cli,
+        "if_duplicate_binding_across_branches",
+        &duplicate_across_branches,
+        ExpectedViolation {
+            code: "duplicate_binding",
+            handler: Some("choose"),
+            detail_contains: "0",
+        },
+    );
 }
 
 #[derive(Debug, Clone, Copy)]

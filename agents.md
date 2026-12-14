@@ -17,7 +17,8 @@ src/
   release.rs            canvas.release.v1 signed release manifests + verify/trust
   fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
-  core/                 CoreIR v1: typed contract/handler model, deterministic CBOR
+  core/                 CoreIR v1: typed contract/handler model (incl. typed
+                        storage maps and run-time Stmt::If), deterministic CBOR
                         + SHA-256 hash, executable Rust reference interpreter,
                         differential harness + Lean checker client, graph→CoreIR
                         lowering (docs/reference/graph-migration.md)
@@ -182,6 +183,17 @@ signatures never satisfy `--trusted-signers`.
   differential snapshots (`EntrySnapshot { key_hex, value }`) in lockstep.
   Graph lowering picks one `storage: Map<text, V>` value type per graph
   (`u128`/`text`/`bool`) and refuses mixed types.
+- **Conditionals**: `Stmt::If { condition, then_body, else_body }` evaluates a
+  bool operand (non-bool aborts `type_mismatch`); branch-local binds/names are
+  scoped to the branch and value IDs stay sequential across then/else in both
+  direction (Rust interp, Lean `Semantics.execStmt`, CCL lower/from_core). The
+  Lean checker requires branch-local linear values consumed inside their
+  branch and outer linear state unchanged (`unbalanced_branch_linear`), and
+  checks duplicate bind IDs across branches. CCL syntax is
+  `if <expr> { ... } else { ... }`; sends inside branches are refused. Graph
+  lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; branch
+  merges are only allowed at a shared `End` and value-producing branch nodes
+  are refused.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
   deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
   unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
@@ -230,9 +242,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (arithmetic, constant `If`, `Map<text, u128 | text | bool>` storage), records
   `not_lowerable` otherwise, and a release binary does not yet bundle
   `core_cli` (set `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to enforce).
-- Dynamic run-time `If` (connected boolean condition) and the remaining graph
-  node families (crypto/proof, system access, messages, value transfer) are
-  still refused by graph lowering; CoreIR handlers are straight-line.
+- Remaining graph node families (crypto/proof, system access, messages, value
+  transfer, logic nodes `And`/`Or`/`Not`) and dynamic branches that merge at a
+  non-`End` node or produce result values are still refused by graph lowering.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

@@ -10,6 +10,8 @@ Executable reference interpreter for `canvas.core.v1`, mirroring
 - checked 128-bit unsigned/signed arithmetic (overflow, underflow and division
   by zero abort the whole call);
 - linear values (`bind ... linear`) must be consumed exactly once;
+- run-time conditionals (`Stmt.ite`) evaluate a boolean operand and execute
+  one branch body (non-boolean conditions abort with `type_mismatch`);
 - storage maps are typed: `uint`/`asset` amount maps add on `put` (checked)
   and subtract on `take` (insufficient-balance abort), while scalar `text`,
   `bool`, `bytes`, ... maps overwrite on `put` and return typed defaults on
@@ -453,7 +455,8 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
         | .uint _, other => .error (.typeMismatch "uint" other.typeName)
         | other, _ => .error (.typeMismatch "uint" other.typeName)
 
-def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
+mutual
+partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
   match stmt with
   | .bind result linear expr =>
       if frame.env.any (fun entry => entry.1 == result) then
@@ -495,13 +498,20 @@ def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
   | .emit event data => do
       let (values, frame1) ← evalOperands frame data
       pure { frame1 with events := frame1.events ++ [{ event := event, data := values }] }
+  | .ite condition thenBody elseBody => do
+      let (conditionValue, frame1) ← evalOperand frame condition
+      match conditionValue with
+      | .bool taken =>
+          execStatements frame1 (if taken then thenBody else elseBody)
+      | other => .error (.typeMismatch "bool" other.typeName)
 
-def execStatements (frame : Frame) (statements : List Stmt) : Run Frame :=
+partial def execStatements (frame : Frame) (statements : List Stmt) : Run Frame :=
   match statements with
   | [] => .ok frame
   | stmt :: rest => do
       let frame1 ← execStmt frame stmt
       execStatements frame1 rest
+end
 
 def execSend (frame : Frame) (send : SendMessage) : Run Frame := do
   let (recipient, frame1) ← evalOperand frame send.recipient
