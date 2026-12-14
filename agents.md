@@ -1,8 +1,10 @@
 # Contributor & Agent Quick Reference
 
 Short, current orientation for working in this repository. For product status
-see [`plan.md`](plan.md); for user-facing commands see
-[`docs/reference/cli.md`](docs/reference/cli.md).
+see [`plan.md`](plan.md); for direction see the
+[CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) and
+[language core design](docs/plan/LANGUAGE_CORE_DESIGN.md); for user-facing
+commands see [`docs/reference/cli.md`](docs/reference/cli.md).
 
 ## Repository Map
 

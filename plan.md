@@ -1,8 +1,12 @@
 # Canvas Contracts — Development Plan & Status
 
-> Last updated: 2026-12-14. This file is the single source of truth for current
-> capabilities and milestone tracking. Product specs remain under
-> [`docs/`](docs/) and are historical design documents unless they match this file.
+> Last updated: 2026-12-14. This file tracks current capabilities and delivery
+> status. Product direction lives in
+> [`docs/plan/CANVASCONTRACTS_PLAN.md`](docs/plan/CANVASCONTRACTS_PLAN.md)
+> (audit-ready in days, own language, chain order) and
+> [`docs/plan/LANGUAGE_CORE_DESIGN.md`](docs/plan/LANGUAGE_CORE_DESIGN.md)
+> (CCL language core, Lean 4 meaning, back ends, milestones). Product specs
+> under [`docs/`](docs/) are historical design documents unless they match this file.
 
 ## Current State
 
@@ -63,23 +67,34 @@ cd frontend && npm run tauri dev    # desktop app
 
 ## Near-Term Next Steps
 
-1. **Ecosystem endpoints & live testnet docs** — document `https://resurge.cc`,
-   `baals.resurge.cc`, `chrono.resurge.cc` and the local BaaLS port (18080); see
-   [`docs/reference/ecosystem-endpoints.md`](docs/reference/ecosystem-endpoints.md).
-2. **ChronoNode API key support** — send `X-API-Key` from `CHRONONODE_API_KEY`
-   on `archive submit` when configured; add an integration test against the live
-   ChronoNode endpoint.
-3. **DormancyOracle on BaaLS** — add byte-array host import lowering for
+These follow Phase 1 ("Finish the base", gate: DormancyOracle deploys to a
+local BaaLS node) of the [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md):
+
+1. **DormancyOracle on BaaLS** — add byte-array host import lowering for
    `VerifySignature`, DecodeProof, ChronoNode and Resurgence nodes, then allow
-   `artifact build` for the DormancyOracle fixture (currently refused with a
-   clear error).
-4. **Live BaaLS deploy test** — run the deploy → invoke → finality flow against
+   `artifact build` for the DormancyOracle fixture and deploy it to a local
+   BaaLS node (gate for Phase 1).
+2. **Post-quantum connections** — switch the reqwest/rustls provider to
+   `aws-lc-rs` so HTTPS to BaaLS/ChronoNode prefers hybrid X25519MLKEM768.
+3. **Sign safety reports** — sign `safety-report.json` / the safety report
+   digest with the same Ed25519 + ML-DSA-65 manifest keys.
+4. **Desktop hardening** — tighten the Tauri allowlist/CSP file access and keep
+   deploy keys out of frontend state.
+5. **ChronoNode API key support** — send `X-API-Key` from `CHRONONODE_API_KEY`
+   on `archive submit` when configured; add an integration test.
+6. **Live BaaLS deploy test** — run the deploy → invoke → finality flow against
    `baals.resurge.cc` or a local `baalsd` on port 18080 and record a receipt.
-5. **Wire the AI assistant panel** — expose `analyze_patterns` (and supporting
-   commands) in the Tauri app instead of placeholder UI data.
-6. **Hardening** — property/fuzz tests for graph JSON and proof JSON parsers,
-   malicious WASM corpus, signed release artifacts.
-7. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
+7. **Language core kickoff (Phase 2)** — start the shared CoreIR / text syntax
+   and Lean 4 reference interpreter described in
+   [`LANGUAGE_CORE_DESIGN.md`](docs/plan/LANGUAGE_CORE_DESIGN.md), keeping all
+   existing test graphs green through the new core.
+8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
+   instead of placeholder UI data; keep AI pre-audit opt-in and outside the
+   signed pass/fail per the product plan.
+9. **Hardening** — property/fuzz tests for graph JSON and proof JSON parsers,
+   malicious WASM corpus, signed release artifacts; every change through a
+   reviewed PR.
+10. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
 
