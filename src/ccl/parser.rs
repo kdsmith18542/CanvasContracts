@@ -1,0 +1,652 @@
+//! Recursive-descent parser for the CCL text syntax.
+
+use super::ast::*;
+use super::lexer::{lex, Token, TokenKind};
+use super::CclError;
+
+/// Parses CCL source text into a [`Contract`] syntax tree.
+pub fn parse(source: &str) -> Result<Contract, CclError> {
+    let tokens = lex(source)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let contract = parser.parse_contract()?;
+    if !matches!(parser.peek_kind(), TokenKind::Eof) {
+        let token = parser.peek();
+        return Err(CclError::new(
+            token.line,
+            token.col,
+            format!("unexpected text after contract: {}", token.kind.describe()),
+        ));
+    }
+    Ok(contract)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.peek().kind
+    }
+
+    fn bump(&mut self) -> Token {
+        let token = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> Result<T, CclError> {
+        let token = self.peek();
+        Err(CclError::new(token.line, token.col, message))
+    }
+
+    fn is_ident(&self, name: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(word) if word == name)
+    }
+
+    fn expect(&mut self, expected: TokenKind, label: &str) -> Result<(), CclError> {
+        let token = self.bump();
+        if token.kind == expected {
+            Ok(())
+        } else {
+            Err(CclError::new(
+                token.line,
+                token.col,
+                format!("expected {label}, found {}", token.kind.describe()),
+            ))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, CclError> {
+        let token = self.bump();
+        match token.kind {
+            TokenKind::Ident(name) => Ok(name),
+            other => Err(CclError::new(
+                token.line,
+                token.col,
+                format!("expected identifier, found {}", other.describe()),
+            )),
+        }
+    }
+
+    fn parse_contract(&mut self) -> Result<Contract, CclError> {
+        let start = self.bump();
+        if !matches!(&start.kind, TokenKind::Ident(word) if word == "contract") {
+            return Err(CclError::new(
+                start.line,
+                start.col,
+                format!("expected `contract`, found {}", start.kind.describe()),
+            ));
+        }
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut contract = Contract {
+            name,
+            assets: Vec::new(),
+            roles: Vec::new(),
+            states: Vec::new(),
+            initial_state: None,
+            storage: Vec::new(),
+            handlers: Vec::new(),
+        };
+        while !matches!(self.peek_kind(), TokenKind::RBrace) {
+            if matches!(self.peek_kind(), TokenKind::Eof) {
+                return self.error("unexpected end of file: missing `}` for contract");
+            }
+            let item_token = self.peek().clone();
+            let keyword = self.expect_ident().map_err(|_| {
+                CclError::new(
+                    item_token.line,
+                    item_token.col,
+                    format!(
+                        "expected contract item (asset, role, states, initial, storage, handler), found {}",
+                        item_token.kind.describe()
+                    ),
+                )
+            })?;
+            match keyword.as_str() {
+                "asset" => {
+                    let asset_name = self.expect_ident()?;
+                    self.expect(TokenKind::Colon, "`:`")?;
+                    let unit = self.parse_type()?;
+                    contract.assets.push(AssetDecl {
+                        name: asset_name,
+                        unit,
+                    });
+                }
+                "role" => {
+                    contract.roles.push(self.expect_ident()?);
+                    while matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        contract.roles.push(self.expect_ident()?);
+                    }
+                }
+                "states" => {
+                    contract.states.push(self.expect_ident()?);
+                    while matches!(self.peek_kind(), TokenKind::Pipe) {
+                        self.bump();
+                        contract.states.push(self.expect_ident()?);
+                    }
+                }
+                "initial" => {
+                    if contract.initial_state.is_some() {
+                        return self.error("duplicate `initial` state declaration");
+                    }
+                    contract.initial_state = Some(self.expect_ident()?);
+                }
+                "storage" => {
+                    self.expect(TokenKind::LBrace, "`{`")?;
+                    while !matches!(self.peek_kind(), TokenKind::RBrace) {
+                        if matches!(self.peek_kind(), TokenKind::Eof) {
+                            return self.error("unexpected end of file: missing `}` for storage");
+                        }
+                        let field = self.expect_ident()?;
+                        self.expect(TokenKind::Colon, "`:`")?;
+                        let ty = self.parse_type()?;
+                        contract.storage.push(StorageDecl { name: field, ty });
+                        if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Semi) {
+                            self.bump();
+                        }
+                    }
+                    self.expect(TokenKind::RBrace, "`}`")?;
+                }
+                "handler" => {
+                    contract.handlers.push(self.parse_handler()?);
+                }
+                other => {
+                    return Err(CclError::new(
+                        item_token.line,
+                        item_token.col,
+                        format!(
+                            "unknown contract item `{other}` (expected asset, role, states, initial, storage or handler)"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.expect(TokenKind::RBrace, "`}`")?;
+        Ok(contract)
+    }
+
+    fn parse_handler(&mut self) -> Result<Handler, CclError> {
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                let param_name = self.expect_ident()?;
+                self.expect(TokenKind::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                params.push(Param {
+                    name: param_name,
+                    ty,
+                });
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "`)`")?;
+
+        let mut in_state = None;
+        let mut next_state = None;
+        if self.is_ident("in") {
+            self.bump();
+            in_state = Some(self.expect_ident()?);
+            if matches!(self.peek_kind(), TokenKind::Arrow) {
+                self.bump();
+                next_state = Some(self.expect_ident()?);
+            }
+        }
+
+        let mut by: Option<CallerClause> = None;
+        let mut uses: Option<Vec<EffectClause>> = None;
+        while self.is_ident("by") || self.is_ident("uses") {
+            if self.is_ident("by") {
+                if by.is_some() {
+                    return self.error(format!("handler `{name}` has more than one `by` clause"));
+                }
+                self.bump();
+                if self.is_ident("anyone") {
+                    self.bump();
+                    by = Some(CallerClause::Anyone);
+                } else if self.is_ident("role") {
+                    self.bump();
+                    by = Some(CallerClause::Role(self.expect_ident()?));
+                } else if self.is_ident("actor") {
+                    self.bump();
+                    by = Some(CallerClause::Actor(self.expect_ident()?));
+                } else {
+                    return self
+                        .error("expected `anyone`, `role <Name>` or `actor <name>` after `by`");
+                }
+            } else {
+                if uses.is_some() {
+                    return self.error(format!("handler `{name}` has more than one `uses` clause"));
+                }
+                self.bump();
+                let mut effects = vec![self.parse_effect()?];
+                while matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    effects.push(self.parse_effect()?);
+                }
+                uses = Some(effects);
+            }
+        }
+
+        for unsupported in ["when", "ensures", "requires", "invariant", "limit"] {
+            if self.is_ident(unsupported) {
+                return self.error(format!(
+                    "`{unsupported}` clauses are not part of CoreIR v1 yet"
+                ));
+            }
+        }
+
+        let Some(by) = by else {
+            return self.error(format!("handler `{name}` is missing a `by` clause"));
+        };
+        let Some(uses) = uses else {
+            return self.error(format!("handler `{name}` is missing a `uses` clause"));
+        };
+
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut body = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace) {
+            if matches!(self.peek_kind(), TokenKind::Eof) {
+                return self.error(format!(
+                    "unexpected end of file: missing `}}` for handler `{name}`"
+                ));
+            }
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+                continue;
+            }
+            body.push(self.parse_stmt()?);
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+            }
+        }
+        self.expect(TokenKind::RBrace, "`}`")?;
+
+        Ok(Handler {
+            name,
+            params,
+            in_state,
+            next_state,
+            by,
+            uses,
+            body,
+        })
+    }
+
+    fn parse_effect(&mut self) -> Result<EffectClause, CclError> {
+        let token = self.bump();
+        let TokenKind::Ident(word) = token.kind else {
+            return Err(CclError::new(
+                token.line,
+                token.col,
+                format!(
+                    "expected effect (read(x), write(x), send(route), emit(Event) or now), found {}",
+                    token.kind.describe()
+                ),
+            ));
+        };
+        match word.as_str() {
+            "now" => Ok(EffectClause::Now),
+            "read" | "write" | "send" | "emit" => {
+                self.expect(TokenKind::LParen, "`(`")?;
+                let name = self.expect_ident()?;
+                self.expect(TokenKind::RParen, "`)`")?;
+                Ok(match word.as_str() {
+                    "read" => EffectClause::Read(name),
+                    "write" => EffectClause::Write(name),
+                    "send" => EffectClause::Send(name),
+                    _ => EffectClause::Emit(name),
+                })
+            }
+            other => Err(CclError::new(
+                token.line,
+                token.col,
+                format!(
+                    "unknown effect `{other}` (expected read(x), write(x), send(route), emit(Event) or now)"
+                ),
+            )),
+        }
+    }
+
+    fn parse_type(&mut self) -> Result<TypeExpr, CclError> {
+        let token = self.bump();
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(CclError::new(
+                token.line,
+                token.col,
+                format!("expected type name, found {}", token.kind.describe()),
+            ));
+        };
+        if name == "Address" {
+            if matches!(self.peek_kind(), TokenKind::At) {
+                self.bump();
+                return Ok(TypeExpr::Address {
+                    chain: Some(self.expect_ident()?),
+                });
+            }
+            return Ok(TypeExpr::Address { chain: None });
+        }
+        if matches!(self.peek_kind(), TokenKind::Lt) {
+            self.bump();
+            let mut args = Vec::new();
+            loop {
+                if matches!(self.peek_kind(), TokenKind::Number(_)) {
+                    let number_token = self.bump();
+                    let TokenKind::Number(value) = number_token.kind else {
+                        unreachable!()
+                    };
+                    let value = u32::try_from(value).map_err(|_| {
+                        CclError::new(
+                            number_token.line,
+                            number_token.col,
+                            "type argument does not fit in u32",
+                        )
+                    })?;
+                    args.push(TypeArg::Nat(value));
+                } else {
+                    args.push(TypeArg::Type(self.parse_type()?));
+                }
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
+            self.expect(TokenKind::Gt, "`>`")?;
+            return Ok(TypeExpr::Generic { name, args });
+        }
+        Ok(TypeExpr::Named(name))
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, CclError> {
+        let token = self.peek().clone();
+        let TokenKind::Ident(head) = token.kind.clone() else {
+            return Err(CclError::new(
+                token.line,
+                token.col,
+                format!(
+                    "expected statement (`let`, `map.put`, `emit` or `send`), found {}",
+                    token.kind.describe()
+                ),
+            ));
+        };
+        match head.as_str() {
+            "let" => {
+                self.bump();
+                let name = self.expect_ident()?;
+                self.expect(TokenKind::Eq, "`=`")?;
+                let expr = self.parse_expr()?;
+                Ok(Stmt::Let { name, expr })
+            }
+            "emit" => {
+                self.bump();
+                let event = self.expect_ident()?;
+                self.expect(TokenKind::LParen, "`(`")?;
+                let args = self.parse_args()?;
+                Ok(Stmt::Emit { event, args })
+            }
+            "send" => {
+                self.bump();
+                let route = self.expect_ident()?;
+                if !self.is_ident("to") {
+                    return self.error(
+                        "expected `to` in `send <route> to <recipient> <- <asset expression>`",
+                    );
+                }
+                self.bump();
+                let recipient = if self.is_ident("sender") {
+                    self.bump();
+                    Expr::Sender
+                } else {
+                    Expr::Ident(self.expect_ident()?)
+                };
+                self.expect(TokenKind::LeftArrow, "`<-`")?;
+                let value = self.parse_expr()?;
+                Ok(Stmt::Send {
+                    route,
+                    recipient,
+                    value,
+                })
+            }
+            _ => {
+                let map = self.expect_ident()?;
+                self.expect(TokenKind::Dot, "`.`")?;
+                let method = self.expect_ident()?;
+                if method != "put" {
+                    return Err(CclError::new(
+                        token.line,
+                        token.col,
+                        format!(
+                            "unknown statement `{map}.{method}(...)`; only `map.put(key, value)` can be used as a statement"
+                        ),
+                    ));
+                }
+                self.expect(TokenKind::LParen, "`(`")?;
+                let args = self.parse_args()?;
+                if args.len() != 2 {
+                    return Err(CclError::new(
+                        token.line,
+                        token.col,
+                        format!("`{map}.put` expects 2 arguments (key, value)"),
+                    ));
+                }
+                let mut args = args.into_iter();
+                let key = args.next().unwrap();
+                let value = args.next().unwrap();
+                Ok(Stmt::Put { map, key, value })
+            }
+        }
+    }
+
+    fn parse_args(&mut self) -> Result<Vec<Expr>, CclError> {
+        let mut args = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::RParen) {
+            self.bump();
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_expr()?);
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(args)
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, CclError> {
+        let expr = self.parse_comparison()?;
+        if matches!(self.peek_kind(), TokenKind::AndAnd | TokenKind::OrOr) {
+            return self.error("logical `&&` / `||` are not part of CoreIR v1 yet");
+        }
+        Ok(expr)
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, CclError> {
+        let left = self.parse_additive()?;
+        let op = match self.peek_kind() {
+            TokenKind::EqEq => Some(CmpOp::Eq),
+            TokenKind::NotEq => Some(CmpOp::Ne),
+            TokenKind::Lt => Some(CmpOp::Lt),
+            TokenKind::Le => Some(CmpOp::Le),
+            TokenKind::Gt => Some(CmpOp::Gt),
+            TokenKind::Ge => Some(CmpOp::Ge),
+            _ => None,
+        };
+        let Some(op) = op else {
+            return Ok(left);
+        };
+        self.bump();
+        let right = self.parse_additive()?;
+        if matches!(
+            self.peek_kind(),
+            TokenKind::EqEq
+                | TokenKind::NotEq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+        ) {
+            return self.error("comparison operators cannot be chained");
+        }
+        Ok(Expr::Compare {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, CclError> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Plus => BinOp::Add,
+                TokenKind::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, CclError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, CclError> {
+        match self.peek_kind() {
+            TokenKind::Bang => {
+                self.bump();
+                let operand = self.parse_unary()?;
+                Ok(Expr::Not(Box::new(operand)))
+            }
+            TokenKind::Minus => {
+                let minus = self.bump();
+                let number_token = self.bump();
+                let TokenKind::Number(value) = number_token.kind else {
+                    return Err(CclError::new(
+                        minus.line,
+                        minus.col,
+                        "unary `-` is only supported on integer literals",
+                    ));
+                };
+                if value == 0 {
+                    return Err(CclError::new(
+                        minus.line,
+                        minus.col,
+                        "negative zero is not a valid literal",
+                    ));
+                }
+                let signed = if value == (1u128 << 127) {
+                    i128::MIN
+                } else if value <= i128::MAX as u128 {
+                    -(value as i128)
+                } else {
+                    return Err(CclError::new(
+                        minus.line,
+                        minus.col,
+                        "negative integer literal does not fit in i128",
+                    ));
+                };
+                Ok(Expr::Int(signed))
+            }
+            TokenKind::AndAnd | TokenKind::OrOr => {
+                self.error("logical `&&` / `||` are not part of CoreIR v1 yet")
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, CclError> {
+        let token = self.bump();
+        match token.kind {
+            TokenKind::Number(value) => Ok(Expr::UInt(value)),
+            TokenKind::Str(text) => Ok(Expr::Text(text)),
+            TokenKind::Bytes(bytes) => Ok(Expr::Bytes(bytes)),
+            TokenKind::LParen => {
+                let expr = self.parse_expr()?;
+                self.expect(TokenKind::RParen, "`)`")?;
+                Ok(expr)
+            }
+            TokenKind::Ident(name) => {
+                if name == "true" {
+                    return Ok(Expr::Bool(true));
+                }
+                if name == "false" {
+                    return Ok(Expr::Bool(false));
+                }
+                if name == "sender" {
+                    return Ok(Expr::Sender);
+                }
+                if matches!(self.peek_kind(), TokenKind::Dot) {
+                    self.bump();
+                    let method = self.expect_ident()?;
+                    self.expect(TokenKind::LParen, "`(`")?;
+                    let args = self.parse_args()?;
+                    return Ok(Expr::Call {
+                        target: name,
+                        method,
+                        args,
+                    });
+                }
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    return Err(CclError::new(
+                        token.line,
+                        token.col,
+                        format!(
+                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)`"
+                        ),
+                    ));
+                }
+                Ok(Expr::Ident(name))
+            }
+            other => Err(CclError::new(
+                token.line,
+                token.col,
+                format!("expected expression, found {}", other.describe()),
+            )),
+        }
+    }
+}

@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR (`tests/lean_checker_tests.rs`); not yet wired into `artifact build`; graph lowering and CCL text syntax not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; checker not yet wired into `artifact build`; specs/limits/`when` guards, graph → CoreIR lowering and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
@@ -38,7 +38,7 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 255 tests passing
+cargo test --jobs 2                 # 265 tests passing
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
@@ -138,10 +138,25 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    1 refused) and `core::lean_checker::run_lean_checker` wraps it for Rust.
    `tests/lean_checker_tests.rs` accepts Token, Escrow and an `AllTypes`
    contract, refuses 21 corrupted core forms with expected codes and refuses
-   non-canonical CBOR. Still to do: call the checker from `artifact build`
-   once CoreIR is produced by the compiler; graph → CoreIR lowering and CCL
-   text syntax come next, keeping all existing test graphs green through the
-   new core.
+   non-canonical CBOR.
+
+   The first CCL text front end landed in `src/ccl/` (documented in
+   `docs/reference/ccl-text.md`): a lexer with line/column errors, a
+   recursive-descent parser for contracts/assets/roles/states/initial/storage/
+   handlers/`by`/`uses`/bodies, a canonical formatter whose `text_hash()` is
+   stable across comments and whitespace, and lowering to CoreIR with
+   source-level refusals for dropped/reused/copied linear assets, missing role
+   capabilities, undeclared assets/types/maps/states/roles, missing effects,
+   statements after `send` and non-linear sends. `tests/ccl_text_tests.rs`
+   parses Token and Escrow from the design doc to the same CoreIR as the
+   hand-written fixtures, runs them on the interpreter, and has the Lean
+   checker accept their canonical CBOR (plus an `AllTypes` contract covering
+   every type, literal and expression form). Specs (`ensures`/`requires`/
+   `invariant`), `limit`, `when`, `payment` and `take_all` are not in CoreIR
+   v1 yet and are refused as unsupported. Still to do: call the checker from
+   `artifact build` once CoreIR is produced by the compiler, graph → CoreIR
+   lowering, remaining text rules/type checker, keeping all existing test
+   graphs green through the new core.
 8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
    instead of placeholder UI data; keep AI pre-audit opt-in and outside the
    signed pass/fail per the product plan.

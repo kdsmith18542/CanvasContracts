@@ -1,0 +1,217 @@
+//! Canonical formatter for the CCL text syntax.
+//!
+//! Exactly one style per tree: two-space indentation, no comments or blank
+//! noise, canonical type and expression spacing, decimal integers without
+//! separators and lowercase hex bytes. Parsing the printed text yields the
+//! same AST, so `text_hash()` is stable across formatting passes.
+
+use super::ast::*;
+use std::fmt::Write;
+
+/// Prints the contract in canonical CCL style.
+pub fn format_contract(contract: &Contract) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "contract {} {{", contract.name);
+    for asset in &contract.assets {
+        let _ = writeln!(out, "  asset {}: {}", asset.name, format_type(&asset.unit));
+    }
+    if !contract.roles.is_empty() {
+        let _ = writeln!(out, "  role {}", contract.roles.join(", "));
+    }
+    if !contract.states.is_empty() {
+        let _ = writeln!(out, "  states {}", contract.states.join(" | "));
+    }
+    if let Some(initial) = &contract.initial_state {
+        let _ = writeln!(out, "  initial {initial}");
+    }
+    let has_declarations = !contract.assets.is_empty()
+        || !contract.roles.is_empty()
+        || !contract.states.is_empty()
+        || contract.initial_state.is_some();
+    if !contract.storage.is_empty() {
+        if has_declarations {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "  storage {{");
+        for field in &contract.storage {
+            let _ = writeln!(out, "    {}: {}", field.name, format_type(&field.ty));
+        }
+        let _ = writeln!(out, "  }}");
+    }
+    for handler in &contract.handlers {
+        out.push('\n');
+        let params: Vec<String> = handler
+            .params
+            .iter()
+            .map(|param| format!("{}: {}", param.name, format_type(&param.ty)))
+            .collect();
+        let mut header = format!("  handler {}({})", handler.name, params.join(", "));
+        if let Some(in_state) = &handler.in_state {
+            let _ = write!(header, " in {in_state}");
+            if let Some(next_state) = &handler.next_state {
+                let _ = write!(header, " -> {next_state}");
+            }
+        }
+        let _ = writeln!(out, "{header}");
+        let by = match &handler.by {
+            CallerClause::Anyone => "anyone".to_string(),
+            CallerClause::Role(role) => format!("role {role}"),
+            CallerClause::Actor(actor) => format!("actor {actor}"),
+        };
+        let _ = writeln!(out, "    by {by}");
+        let uses: Vec<String> = handler.uses.iter().map(format_effect).collect();
+        let _ = writeln!(out, "    uses {}", uses.join(", "));
+        let _ = writeln!(out, "  {{");
+        for stmt in &handler.body {
+            let _ = writeln!(out, "    {}", format_stmt(stmt));
+        }
+        let _ = writeln!(out, "  }}");
+    }
+    out.push_str("}\n");
+    out
+}
+
+pub fn format_type(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(name) => name.clone(),
+        TypeExpr::Address { chain: None } => "Address".to_string(),
+        TypeExpr::Address { chain: Some(chain) } => format!("Address@{chain}"),
+        TypeExpr::Generic { name, args } => {
+            let args: Vec<String> = args
+                .iter()
+                .map(|arg| match arg {
+                    TypeArg::Type(inner) => format_type(inner),
+                    TypeArg::Nat(value) => value.to_string(),
+                })
+                .collect();
+            format!("{name}<{}>", args.join(", "))
+        }
+    }
+}
+
+fn format_effect(effect: &EffectClause) -> String {
+    match effect {
+        EffectClause::Read(name) => format!("read({name})"),
+        EffectClause::Write(name) => format!("write({name})"),
+        EffectClause::Send(route) => format!("send({route})"),
+        EffectClause::Emit(event) => format!("emit({event})"),
+        EffectClause::Now => "now".to_string(),
+    }
+}
+
+fn format_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn expr_precedence(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Compare { .. } => 1,
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            ..
+        } => 2,
+        Expr::Binary { .. } => 3,
+        Expr::Not(_) => 4,
+        _ => 5,
+    }
+}
+
+/// Formats an expression; `context` is the minimum precedence that does not
+/// need parentheses (higher binds tighter).
+pub fn format_expr(expr: &Expr, context: u8) -> String {
+    let precedence = expr_precedence(expr);
+    let text = match expr {
+        Expr::UInt(value) => value.to_string(),
+        Expr::Int(value) => value.to_string(),
+        Expr::Bool(value) => value.to_string(),
+        Expr::Text(text) => format_string(text),
+        Expr::Bytes(bytes) => format!("b\"{}\"", hex::encode(bytes)),
+        Expr::Sender => "sender".to_string(),
+        Expr::Ident(name) => name.clone(),
+        Expr::Call {
+            target,
+            method,
+            args,
+        } => {
+            let args: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
+            format!("{target}.{method}({})", args.join(", "))
+        }
+        Expr::Binary { op, left, right } => {
+            let symbol = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+            };
+            format!(
+                "{} {} {}",
+                format_expr(left, precedence),
+                symbol,
+                format_expr(right, precedence + 1)
+            )
+        }
+        Expr::Compare { op, left, right } => {
+            let symbol = match op {
+                CmpOp::Eq => "==",
+                CmpOp::Ne => "!=",
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+            };
+            format!(
+                "{} {} {}",
+                format_expr(left, 2),
+                symbol,
+                format_expr(right, 2)
+            )
+        }
+        Expr::Not(operand) => format!("!{}", format_expr(operand, 4)),
+    };
+    if precedence < context {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+pub fn format_stmt(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Let { name, expr } => format!("let {name} = {}", format_expr(expr, 0)),
+        Stmt::Put { map, key, value } => format!(
+            "{map}.put({}, {})",
+            format_expr(key, 0),
+            format_expr(value, 0)
+        ),
+        Stmt::Emit { event, args } => {
+            let args: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
+            format!("emit {event}({})", args.join(", "))
+        }
+        Stmt::Send {
+            route,
+            recipient,
+            value,
+        } => {
+            let recipient = match recipient {
+                Expr::Sender => "sender".to_string(),
+                Expr::Ident(name) => name.clone(),
+                other => format_expr(other, 0),
+            };
+            format!("send {route} to {recipient} <- {}", format_expr(value, 0))
+        }
+    }
+}

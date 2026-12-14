@@ -1,0 +1,927 @@
+//! Lowers a CCL syntax tree to CoreIR v1.
+//!
+//! This is the source-level rule enforcement: before the Lean per-build checker
+//! sees the canonical CoreIR, the text front end refuses dropped or reused
+//! linear assets, copied linear values, missing role capabilities, undeclared
+//! storage maps/states/roles, effect-free storage or message operations and
+//! unknown names, with messages that name the handler and the rule.
+
+use super::ast::*;
+use super::CclError;
+use crate::core::{
+    AssetDecl as CoreAssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp,
+    CoreContract, CoreType, Effect, ExprKind, Handler as CoreHandler, Literal, Operand,
+    Param as CoreParam, SendMessage, Stmt as CoreStmt, StorageField, ValueId, CORE_IR_SCHEMA,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
+    Err(CclError::new(0, 0, message))
+}
+
+/// Lowers a parsed CCL contract to CoreIR.
+pub fn lower(contract: &Contract) -> Result<CoreContract, CclError> {
+    let mut asset_names = Vec::new();
+    let mut assets = Vec::new();
+    for asset in &contract.assets {
+        if asset_names.contains(&asset.name) {
+            return semantic(format!("asset `{}` is declared more than once", asset.name));
+        }
+        let unit = resolve_type(&asset.unit, &[], &contract.roles)?;
+        if !matches!(unit, CoreType::UInt { bits: 128 }) {
+            return semantic(format!(
+                "asset `{}` must declare unit type `u128` (CoreIR v1 asset amounts are u128)",
+                asset.name
+            ));
+        }
+        asset_names.push(asset.name.clone());
+        assets.push(CoreAssetDecl {
+            name: asset.name.clone(),
+            kind: AssetKind::Coin,
+        });
+    }
+
+    let mut seen_roles = BTreeSet::new();
+    for role in &contract.roles {
+        if !seen_roles.insert(role.as_str()) {
+            return semantic(format!("role `{role}` is declared more than once"));
+        }
+    }
+    let mut seen_states = BTreeSet::new();
+    for state in &contract.states {
+        if !seen_states.insert(state.as_str()) {
+            return semantic(format!("state `{state}` is declared more than once"));
+        }
+    }
+    if let Some(initial) = &contract.initial_state {
+        if !seen_states.contains(initial.as_str()) {
+            return semantic(format!(
+                "initial state `{initial}` is not declared in `states`"
+            ));
+        }
+    }
+
+    let mut storage = Vec::new();
+    let mut storage_types: BTreeMap<String, CoreType> = BTreeMap::new();
+    for field in &contract.storage {
+        if storage_types.contains_key(&field.name) {
+            return semantic(format!(
+                "storage field `{}` is declared more than once",
+                field.name
+            ));
+        }
+        let ty = resolve_type(&field.ty, &asset_names, &contract.roles)?;
+        storage_types.insert(field.name.clone(), ty.clone());
+        storage.push(StorageField {
+            name: field.name.clone(),
+            ty,
+        });
+    }
+
+    let mut handlers = Vec::new();
+    let mut seen_handlers = BTreeSet::new();
+    for handler in &contract.handlers {
+        if !seen_handlers.insert(handler.name.as_str()) {
+            return semantic(format!(
+                "handler `{}` is declared more than once",
+                handler.name
+            ));
+        }
+        handlers.push(lower_handler(
+            handler,
+            &contract.roles,
+            &contract.states,
+            &asset_names,
+            &storage_types,
+        )?);
+    }
+
+    Ok(CoreContract {
+        schema: CORE_IR_SCHEMA.to_string(),
+        name: contract.name.clone(),
+        assets,
+        roles: contract.roles.clone(),
+        states: contract.states.clone(),
+        initial_state: contract.initial_state.clone(),
+        storage,
+        handlers,
+    })
+}
+
+fn builtin_int_type(name: &str) -> Option<Result<CoreType, CclError>> {
+    for (prefix, signed) in [('u', false), ('i', true)] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()) {
+                let Ok(bits) = rest.parse::<u16>() else {
+                    return Some(semantic(format!("invalid integer width in type `{name}`")));
+                };
+                if !matches!(bits, 8 | 16 | 32 | 64 | 128 | 256) {
+                    return Some(semantic(format!(
+                        "integer type `{name}` must use 8, 16, 32, 64, 128 or 256 bits"
+                    )));
+                }
+                return Some(Ok(if signed {
+                    CoreType::Int { bits }
+                } else {
+                    CoreType::UInt { bits }
+                }));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_type(ty: &TypeExpr, assets: &[String], roles: &[String]) -> Result<CoreType, CclError> {
+    match ty {
+        TypeExpr::Address { chain } => Ok(CoreType::Address {
+            chain: chain.clone(),
+        }),
+        TypeExpr::Named(name) => {
+            if let Some(result) = builtin_int_type(name) {
+                return result;
+            }
+            match name.as_str() {
+                "unit" => Ok(CoreType::Unit),
+                "bool" => Ok(CoreType::Bool),
+                "bytes" => Ok(CoreType::Bytes),
+                "text" => Ok(CoreType::Text),
+                _ if assets.iter().any(|asset| asset == name) => Ok(CoreType::Asset(name.clone())),
+                other => semantic(format!(
+                    "unknown type `{other}` (expected a builtin type such as `u128`, `i64`, `bool`, `bytes`, `text`, `Address`, `Map<K, V>`, `Vault<T>`, `Cap<Role>`, `BoundedVec<T, N>`, `Option<T>`, `Result<T, E>`, `Decimal<D>`, or a declared asset)"
+                )),
+            }
+        }
+        TypeExpr::Generic { name, args } => match name.as_str() {
+            "Map" => {
+                let [TypeArg::Type(key), TypeArg::Type(value)] = args.as_slice() else {
+                    return semantic("`Map` expects two type arguments: `Map<Key, Value>`");
+                };
+                Ok(CoreType::Map {
+                    key: Box::new(resolve_type(key, assets, roles)?),
+                    value: Box::new(resolve_type(value, assets, roles)?),
+                    max_entries: None,
+                })
+            }
+            "Vault" => {
+                let [TypeArg::Type(inner)] = args.as_slice() else {
+                    return semantic("`Vault` expects one type argument: `Vault<T>`");
+                };
+                Ok(CoreType::Vault(Box::new(resolve_type(inner, assets, roles)?)))
+            }
+            "Option" => {
+                let [TypeArg::Type(inner)] = args.as_slice() else {
+                    return semantic("`Option` expects one type argument: `Option<T>`");
+                };
+                Ok(CoreType::Option(Box::new(resolve_type(
+                    inner, assets, roles,
+                )?)))
+            }
+            "Result" => {
+                let [TypeArg::Type(ok), TypeArg::Type(err)] = args.as_slice() else {
+                    return semantic(
+                        "`Result` expects two type arguments: `Result<Ok, Err>`",
+                    );
+                };
+                Ok(CoreType::Result(
+                    Box::new(resolve_type(ok, assets, roles)?),
+                    Box::new(resolve_type(err, assets, roles)?),
+                ))
+            }
+            "Cap" => {
+                let [TypeArg::Type(TypeExpr::Named(role))] = args.as_slice() else {
+                    return semantic("`Cap` expects one role name: `Cap<Role>`");
+                };
+                if !roles.iter().any(|declared| declared == role) {
+                    return semantic(format!("unknown role `{role}` in `Cap<{role}>`"));
+                }
+                Ok(CoreType::Cap(role.clone()))
+            }
+            "BoundedVec" => {
+                let [TypeArg::Type(element), TypeArg::Nat(max_len)] = args.as_slice() else {
+                    return semantic(
+                        "`BoundedVec` expects `BoundedVec<Element, MaxLen>`",
+                    );
+                };
+                Ok(CoreType::BoundedVec {
+                    element: Box::new(resolve_type(element, assets, roles)?),
+                    max_len: *max_len,
+                })
+            }
+            "Decimal" => {
+                let [TypeArg::Nat(digits)] = args.as_slice() else {
+                    return semantic("`Decimal` expects one digit count: `Decimal<D>`");
+                };
+                let digits = u8::try_from(*digits)
+                    .map_err(|_| CclError::new(0, 0, "`Decimal` digits must fit in u8"))?;
+                Ok(CoreType::Decimal { digits })
+            }
+            other => semantic(format!(
+                "unknown generic type `{other}` (expected Map, Vault, Option, Result, Cap, BoundedVec or Decimal)"
+            )),
+        },
+    }
+}
+
+struct LinearEntry {
+    name: String,
+    asset: String,
+}
+
+struct LowerCtx<'a> {
+    handler: &'a Handler,
+    asset_names: &'a [String],
+    storage_types: &'a BTreeMap<String, CoreType>,
+    params: BTreeMap<String, u32>,
+    locals: BTreeMap<String, Operand>,
+    linear_live: BTreeMap<ValueId, LinearEntry>,
+    linear_consumed: BTreeMap<ValueId, String>,
+    capabilities: Vec<String>,
+    next_id: u32,
+    statements: Vec<CoreStmt>,
+    sends: Vec<SendMessage>,
+    seen_send: bool,
+}
+
+impl LowerCtx<'_> {
+    fn error<T>(&self, message: impl Into<String>) -> Result<T, CclError> {
+        semantic(message)
+    }
+
+    fn fresh(&mut self) -> ValueId {
+        let id = ValueId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    fn bind(&mut self, linear: bool, expr: ExprKind) -> ValueId {
+        let id = self.fresh();
+        self.statements.push(CoreStmt::Bind {
+            result: id,
+            linear,
+            expr,
+        });
+        id
+    }
+
+    fn consume(&mut self, operand: &Operand) -> Result<(), CclError> {
+        if let Operand::Var(id) = operand {
+            if let Some(entry) = self.linear_live.remove(id) {
+                self.linear_consumed.insert(*id, entry.name);
+            } else if let Some(name) = self.linear_consumed.get(id).cloned() {
+                return self.error(format!(
+                    "handler `{}`: linear value `{name}` is used more than once",
+                    self.handler.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_read_or_write(&self, map: &str) -> Result<(), CclError> {
+        let declared = self.handler.uses.iter().any(|effect| match effect {
+            EffectClause::Read(field) | EffectClause::Write(field) => field == map,
+            _ => false,
+        });
+        if declared {
+            Ok(())
+        } else {
+            self.error(format!(
+                "handler `{}` must declare `read({map})` or `write({map})` in `uses`",
+                self.handler.name
+            ))
+        }
+    }
+
+    fn require_write(&self, map: &str) -> Result<(), CclError> {
+        let declared = self
+            .handler
+            .uses
+            .iter()
+            .any(|effect| matches!(effect, EffectClause::Write(field) if field == map));
+        if declared {
+            Ok(())
+        } else {
+            self.error(format!(
+                "handler `{}` must declare `write({map})` in `uses`",
+                self.handler.name
+            ))
+        }
+    }
+
+    fn require_send(&self, route: &str) -> Result<(), CclError> {
+        let declared = self
+            .handler
+            .uses
+            .iter()
+            .any(|effect| matches!(effect, EffectClause::Send(name) if name == route));
+        if declared {
+            Ok(())
+        } else {
+            self.error(format!(
+                "handler `{}` must declare `send({route})` in `uses`",
+                self.handler.name
+            ))
+        }
+    }
+
+    fn require_emit(&self, event: &str) -> Result<(), CclError> {
+        let declared = self
+            .handler
+            .uses
+            .iter()
+            .any(|effect| matches!(effect, EffectClause::Emit(name) if name == event));
+        if declared {
+            Ok(())
+        } else {
+            self.error(format!(
+                "handler `{}` must declare `emit({event})` in `uses`",
+                self.handler.name
+            ))
+        }
+    }
+
+    fn ensure_map(&self, name: &str) -> Result<(), CclError> {
+        match self.storage_types.get(name) {
+            None => self.error(format!(
+                "handler `{}`: storage map `{name}` is not declared",
+                self.handler.name
+            )),
+            Some(CoreType::Map { .. }) => Ok(()),
+            Some(_) => self.error(format!(
+                "handler `{}`: storage field `{name}` is not a `Map`; only maps support get/take/put",
+                self.handler.name
+            )),
+        }
+    }
+
+    fn map_asset(&self, name: &str) -> Result<String, CclError> {
+        self.ensure_map(name)?;
+        match self.storage_types.get(name) {
+            Some(CoreType::Map { value, .. }) => match value.as_ref() {
+                CoreType::Asset(asset) => Ok(asset.clone()),
+                _ => self.error(format!(
+                    "handler `{}`: `{name}` is not an asset map; `take` needs `Map<K, Asset>`",
+                    self.handler.name
+                )),
+            },
+            _ => unreachable!("ensure_map checked the field"),
+        }
+    }
+
+    fn is_asset(&self, name: &str) -> bool {
+        self.asset_names.iter().any(|asset| asset == name)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CclError> {
+        if self.seen_send && !matches!(stmt, Stmt::Send { .. }) {
+            return self.error(format!(
+                "handler `{}`: statements cannot follow a `send` (messages are queued after the handler body)",
+                self.handler.name
+            ));
+        }
+        match stmt {
+            Stmt::Let { name, expr } => {
+                if self.params.contains_key(name) || self.locals.contains_key(name) {
+                    return self.error(format!(
+                        "handler `{}`: name `{name}` is already defined",
+                        self.handler.name
+                    ));
+                }
+                let live_before: BTreeSet<ValueId> = self.linear_live.keys().copied().collect();
+                let operand = self.lower_expr(expr)?;
+                if let Operand::Var(id) = &operand {
+                    if live_before.contains(id) {
+                        let existing = self
+                            .linear_live
+                            .get(id)
+                            .map(|entry| entry.name.clone())
+                            .unwrap_or_else(|| "linear value".to_string());
+                        return self.error(format!(
+                            "handler `{}`: linear value `{existing}` cannot be copied with `let`; use it directly",
+                            self.handler.name
+                        ));
+                    }
+                    if let Some(existing) = self.linear_consumed.get(id).cloned() {
+                        return self.error(format!(
+                            "handler `{}`: linear value `{existing}` is used more than once",
+                            self.handler.name
+                        ));
+                    }
+                    if let Some(entry) = self.linear_live.get_mut(id) {
+                        entry.name = name.clone();
+                        self.locals.insert(name.clone(), operand);
+                        return Ok(());
+                    }
+                }
+                self.locals.insert(name.clone(), operand);
+                Ok(())
+            }
+            Stmt::Put { map, key, value } => {
+                self.ensure_map(map)?;
+                self.require_write(map)?;
+                let key_operand = self.lower_expr(key)?;
+                self.consume(&key_operand)?;
+                let value_operand = self.lower_expr(value)?;
+                self.consume(&value_operand)?;
+                self.statements.push(CoreStmt::PutStorage {
+                    map: map.clone(),
+                    key: key_operand,
+                    value: value_operand,
+                });
+                Ok(())
+            }
+            Stmt::Emit { event, args } => {
+                self.require_emit(event)?;
+                let mut data = Vec::with_capacity(args.len());
+                for arg in args {
+                    let operand = self.lower_expr(arg)?;
+                    self.consume(&operand)?;
+                    data.push(operand);
+                }
+                self.statements.push(CoreStmt::Emit {
+                    event: event.clone(),
+                    data,
+                });
+                Ok(())
+            }
+            Stmt::Send {
+                route,
+                recipient,
+                value,
+            } => {
+                self.require_send(route)?;
+                self.seen_send = true;
+                let recipient_operand = self.lower_expr(recipient)?;
+                self.consume(&recipient_operand)?;
+                let value_operand = self.lower_expr(value)?;
+                let Operand::Var(id) = &value_operand else {
+                    return self.error(format!(
+                        "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
+                        self.handler.name
+                    ));
+                };
+                let id = *id;
+                let Some(entry) = self.linear_live.remove(&id) else {
+                    if let Some(existing) = self.linear_consumed.get(&id).cloned() {
+                        return self.error(format!(
+                            "handler `{}`: linear value `{existing}` is used more than once",
+                            self.handler.name
+                        ));
+                    }
+                    return self.error(format!(
+                        "handler `{}`: `send` value must be a linear asset value (from `take`, `mint` or `merge`)",
+                        self.handler.name
+                    ));
+                };
+                self.linear_consumed.insert(id, entry.name);
+                self.sends.push(SendMessage {
+                    route: route.clone(),
+                    recipient: recipient_operand,
+                    value: Some(AssetTransfer {
+                        asset: entry.asset,
+                        amount: Operand::Var(id),
+                    }),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &Expr) -> Result<Operand, CclError> {
+        match expr {
+            Expr::UInt(value) => Ok(Operand::Lit(Literal::UInt(*value))),
+            Expr::Int(value) => Ok(Operand::Lit(Literal::Int(*value))),
+            Expr::Bool(value) => Ok(Operand::Lit(Literal::Bool(*value))),
+            Expr::Text(value) => Ok(Operand::Lit(Literal::Text(value.clone()))),
+            Expr::Bytes(value) => Ok(Operand::Lit(Literal::Bytes(value.clone()))),
+            Expr::Sender => {
+                let id = self.bind(false, ExprKind::CallerAddress);
+                Ok(Operand::Var(id))
+            }
+            Expr::Ident(name) => {
+                if let Some(index) = self.params.get(name) {
+                    return Ok(Operand::Param(*index));
+                }
+                if let Some(operand) = self.locals.get(name) {
+                    return Ok(operand.clone());
+                }
+                if name == "cap" {
+                    return self.error(format!(
+                        "handler `{}`: `cap` is only valid as the first argument of `Asset.mint(cap, amount)`",
+                        self.handler.name
+                    ));
+                }
+                self.error(format!(
+                    "handler `{}`: unknown name `{name}`",
+                    self.handler.name
+                ))
+            }
+            Expr::Binary { op, left, right } => {
+                let left_operand = self.lower_expr(left)?;
+                self.consume(&left_operand)?;
+                let right_operand = self.lower_expr(right)?;
+                self.consume(&right_operand)?;
+                let op = match op {
+                    BinOp::Add => BinaryOp::Add,
+                    BinOp::Sub => BinaryOp::Sub,
+                    BinOp::Mul => BinaryOp::Mul,
+                    BinOp::Div => BinaryOp::Div,
+                    BinOp::Rem => BinaryOp::Rem,
+                };
+                let id = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op,
+                        left: left_operand,
+                        right: right_operand,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            Expr::Compare { op, left, right } => {
+                let left_operand = self.lower_expr(left)?;
+                self.consume(&left_operand)?;
+                let right_operand = self.lower_expr(right)?;
+                self.consume(&right_operand)?;
+                let op = match op {
+                    CmpOp::Eq => CompareOp::Eq,
+                    CmpOp::Ne => CompareOp::Ne,
+                    CmpOp::Lt => CompareOp::Lt,
+                    CmpOp::Le => CompareOp::Le,
+                    CmpOp::Gt => CompareOp::Gt,
+                    CmpOp::Ge => CompareOp::Ge,
+                };
+                let id = self.bind(
+                    false,
+                    ExprKind::Compare {
+                        op,
+                        left: left_operand,
+                        right: right_operand,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            Expr::Not(operand) => {
+                let operand = self.lower_expr(operand)?;
+                self.consume(&operand)?;
+                let id = self.bind(false, ExprKind::Not { operand });
+                Ok(Operand::Var(id))
+            }
+            Expr::Call {
+                target,
+                method,
+                args,
+            } => self.lower_call(target, method, args),
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        target: &str,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Operand, CclError> {
+        match method {
+            "get" => {
+                self.ensure_map(target)?;
+                self.require_read_or_write(target)?;
+                if args.len() != 1 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.get` expects 1 argument (key)",
+                        self.handler.name
+                    ));
+                }
+                let key = self.lower_expr(&args[0])?;
+                self.consume(&key)?;
+                let id = self.bind(
+                    false,
+                    ExprKind::StorageGet {
+                        map: target.to_string(),
+                        key,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            "take" => {
+                let asset = self.map_asset(target)?;
+                self.require_read_or_write(target)?;
+                if args.len() != 2 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.take` expects 2 arguments (key, amount)",
+                        self.handler.name
+                    ));
+                }
+                let key = self.lower_expr(&args[0])?;
+                self.consume(&key)?;
+                let amount = self.lower_expr(&args[1])?;
+                self.consume(&amount)?;
+                let id = self.bind(
+                    true,
+                    ExprKind::StorageTake {
+                        map: target.to_string(),
+                        key,
+                        amount,
+                    },
+                );
+                self.linear_live.insert(
+                    id,
+                    LinearEntry {
+                        name: format!("{target}.take(...)"),
+                        asset,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            "mint" => {
+                if !self.is_asset(target) {
+                    return self.error(format!(
+                        "handler `{}`: `{target}` is not a declared asset (cannot call `{target}.mint`)",
+                        self.handler.name
+                    ));
+                }
+                if args.len() != 2 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.mint` expects 2 arguments (`cap`, amount)",
+                        self.handler.name
+                    ));
+                }
+                match &args[0] {
+                    Expr::Ident(name) if name == "cap" => {}
+                    _ => {
+                        return self.error(format!(
+                            "handler `{}`: the first argument to `{target}.mint` must be `cap`",
+                            self.handler.name
+                        ));
+                    }
+                }
+                let Some(cap) = self.capabilities.first().cloned() else {
+                    return self.error(format!(
+                        "handler `{}`: `cap` is not in scope for `{target}.mint(cap, amount)`; declare the handler `by role <Role>`",
+                        self.handler.name
+                    ));
+                };
+                let amount = self.lower_expr(&args[1])?;
+                self.consume(&amount)?;
+                let id = self.bind(
+                    true,
+                    ExprKind::AssetMint {
+                        asset: target.to_string(),
+                        cap,
+                        amount,
+                    },
+                );
+                self.linear_live.insert(
+                    id,
+                    LinearEntry {
+                        name: format!("{target}.mint(...)"),
+                        asset: target.to_string(),
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            "merge" => {
+                if !self.is_asset(target) {
+                    return self.error(format!(
+                        "handler `{}`: `{target}` is not a declared asset (cannot call `{target}.merge`)",
+                        self.handler.name
+                    ));
+                }
+                if args.len() != 2 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.merge` expects 2 arguments (left, right)",
+                        self.handler.name
+                    ));
+                }
+                let left = self.lower_expr(&args[0])?;
+                self.consume(&left)?;
+                let right = self.lower_expr(&args[1])?;
+                self.consume(&right)?;
+                let id = self.bind(
+                    true,
+                    ExprKind::AssetMerge {
+                        asset: target.to_string(),
+                        left,
+                        right,
+                    },
+                );
+                self.linear_live.insert(
+                    id,
+                    LinearEntry {
+                        name: format!("{target}.merge(...)"),
+                        asset: target.to_string(),
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            "put" => self.error(format!(
+                "handler `{}`: `{target}.put` can only be used as a statement",
+                self.handler.name
+            )),
+            other => self.error(format!(
+                "handler `{}`: unknown method `{target}.{other}` (supported: map.get, map.take, Asset.mint, Asset.merge)",
+                self.handler.name
+            )),
+        }
+    }
+}
+
+fn lower_handler(
+    handler: &Handler,
+    roles: &[String],
+    states: &[String],
+    asset_names: &[String],
+    storage_types: &BTreeMap<String, CoreType>,
+) -> Result<CoreHandler, CclError> {
+    let mut params = Vec::new();
+    let mut param_index = BTreeMap::new();
+    for (index, param) in handler.params.iter().enumerate() {
+        if param.name == "sender" || param.name == "cap" {
+            return semantic(format!(
+                "`{}` is reserved and cannot be a parameter name in handler `{}`",
+                param.name, handler.name
+            ));
+        }
+        if param_index
+            .insert(param.name.clone(), index as u32)
+            .is_some()
+        {
+            return semantic(format!(
+                "parameter `{}` is declared more than once in handler `{}`",
+                param.name, handler.name
+            ));
+        }
+        params.push(CoreParam {
+            name: param.name.clone(),
+            ty: resolve_type(&param.ty, asset_names, roles)?,
+        });
+    }
+
+    let by = match &handler.by {
+        CallerClause::Anyone => CallerSpec::Anyone,
+        CallerClause::Role(role) => {
+            if !roles.iter().any(|declared| declared == role) {
+                return semantic(format!(
+                    "handler `{}` is `by role {role}` but role `{role}` is not declared in `role ...`",
+                    handler.name
+                ));
+            }
+            CallerSpec::Role(role.clone())
+        }
+        CallerClause::Actor(actor) => CallerSpec::Actor(actor.clone()),
+    };
+
+    if handler.next_state.is_some() && handler.in_state.is_none() {
+        return semantic(format!(
+            "handler `{}` declares `-> <State>` without `in <State>`",
+            handler.name
+        ));
+    }
+    for state in [&handler.in_state, &handler.next_state]
+        .into_iter()
+        .flatten()
+    {
+        if !states.iter().any(|declared| declared == state) {
+            return semantic(format!(
+                "handler `{}` references state `{state}` which is not declared in `states`",
+                handler.name
+            ));
+        }
+    }
+
+    let mut uses = Vec::new();
+    for effect in &handler.uses {
+        match effect {
+            EffectClause::Read(field) => {
+                if !storage_types.contains_key(field) {
+                    return semantic(format!(
+                        "handler `{}` uses `read({field})` but storage field `{field}` is not declared",
+                        handler.name
+                    ));
+                }
+                uses.push(Effect::Read(field.clone()));
+            }
+            EffectClause::Write(field) => {
+                if !storage_types.contains_key(field) {
+                    return semantic(format!(
+                        "handler `{}` uses `write({field})` but storage field `{field}` is not declared",
+                        handler.name
+                    ));
+                }
+                uses.push(Effect::Write(field.clone()));
+            }
+            EffectClause::Send(route) => uses.push(Effect::Send(route.clone())),
+            EffectClause::Emit(event) => uses.push(Effect::Emit(event.clone())),
+            EffectClause::Now => uses.push(Effect::Now),
+        }
+    }
+
+    let capabilities = match &by {
+        CallerSpec::Role(role) => vec![role.clone()],
+        _ => Vec::new(),
+    };
+
+    let mut ctx = LowerCtx {
+        handler,
+        asset_names,
+        storage_types,
+        params: param_index,
+        locals: BTreeMap::new(),
+        linear_live: BTreeMap::new(),
+        linear_consumed: BTreeMap::new(),
+        capabilities,
+        next_id: 0,
+        statements: Vec::new(),
+        sends: Vec::new(),
+        seen_send: false,
+    };
+    for stmt in &handler.body {
+        ctx.lower_stmt(stmt)?;
+    }
+    if let Some((_, entry)) = ctx.linear_live.iter().next() {
+        return semantic(format!(
+            "handler `{}`: linear value `{}` is never used (dropped); store it, send it or merge it",
+            handler.name, entry.name
+        ));
+    }
+
+    Ok(CoreHandler {
+        name: handler.name.clone(),
+        by,
+        uses,
+        in_state: handler.in_state.clone(),
+        next_state: handler.next_state.clone(),
+        params,
+        body: ctx.statements,
+        sends: ctx.sends,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_core_types() {
+        let assets = vec!["Coin".to_string(), "Native".to_string()];
+        let roles = vec!["Minter".to_string()];
+        let parse_type = |ty: TypeExpr| resolve_type(&ty, &assets, &roles);
+        assert_eq!(
+            parse_type(TypeExpr::Named("u128".to_string())).unwrap(),
+            CoreType::UInt { bits: 128 }
+        );
+        assert_eq!(
+            parse_type(TypeExpr::Named("i64".to_string())).unwrap(),
+            CoreType::Int { bits: 64 }
+        );
+        assert_eq!(
+            parse_type(TypeExpr::Named("Coin".to_string())).unwrap(),
+            CoreType::Asset("Coin".to_string())
+        );
+        assert_eq!(
+            parse_type(TypeExpr::Address {
+                chain: Some("base".to_string())
+            })
+            .unwrap(),
+            CoreType::Address {
+                chain: Some("base".to_string())
+            }
+        );
+        assert_eq!(
+            parse_type(TypeExpr::Generic {
+                name: "Cap".to_string(),
+                args: vec![TypeArg::Type(TypeExpr::Named("Minter".to_string()))],
+            })
+            .unwrap(),
+            CoreType::Cap("Minter".to_string())
+        );
+        assert_eq!(
+            parse_type(TypeExpr::Generic {
+                name: "BoundedVec".to_string(),
+                args: vec![
+                    TypeArg::Type(TypeExpr::Named("u8".to_string())),
+                    TypeArg::Nat(32)
+                ],
+            })
+            .unwrap(),
+            CoreType::BoundedVec {
+                element: Box::new(CoreType::UInt { bits: 8 }),
+                max_len: 32,
+            }
+        );
+        assert!(parse_type(TypeExpr::Named("u7".to_string()))
+            .unwrap_err()
+            .to_string()
+            .contains("must use 8, 16, 32, 64, 128 or 256 bits"));
+        assert!(parse_type(TypeExpr::Named("Unknown".to_string()))
+            .unwrap_err()
+            .to_string()
+            .contains("unknown type `Unknown`"));
+        assert!(parse_type(TypeExpr::Generic {
+            name: "Cap".to_string(),
+            args: vec![TypeArg::Type(TypeExpr::Named("Admin".to_string()))],
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("unknown role `Admin`"));
+    }
+}
