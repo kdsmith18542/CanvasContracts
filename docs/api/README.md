@@ -63,15 +63,22 @@ All fallible APIs return `CanvasResult<T>` = `Result<T, CanvasError>`.
   `GraphExecutor::execute(&VisualGraph, ExecutionContext) -> CanvasResult<(ExecutionTrace, ExecutionContext)>`
   — toposort data-flow simulation used by `simulate --graph`.
 
-Graphs using nodes without a BaaLS host function fail `compile` with a message
-naming the unsupported import; they still execute through `GraphExecutor`.
+`VerifySignature` is lowered to `env.baals_verify_signature`: byte operands are
+i64 descriptors `(ptr << 32) | len` pointing at data segments (static
+properties) or other byte outputs. `DecodeProof` folds its constant
+`proof_json` property into `chain_id`, `address` and `dormant_since_block`
+output expressions. Graphs using nodes without a BaaLS host function
+(ChronoNode, Resurgence, CallContract, TransferValue, dynamic `proof_json`)
+fail `compile` with a message naming the unsupported import; they still
+execute through `GraphExecutor`.
 
 ## WASM Runtime (`canvas_contracts::wasm`)
 
 - `WasmRuntime::new(&Config) -> CanvasResult<WasmRuntime>`
 - `simulate(&self, wasm_bytes, input: serde_json::Value, gas_limit: u64) -> CanvasResult<SimulationResult>`
-  (`output`, `gas_used`, `events`, `execution_time`) — runs the contract with
-  fuel metering and an in-memory BaaLS `env` host implementation.
+  (`output`, `gas_used`, `events`, `execution_time`, `env_storage`) – runs the
+  contract with fuel metering and an in-memory BaaLS `env` host implementation
+  (including `env.baals_verify_signature`).
 - `validate_module(&self, wasm_bytes)` — structural + wasmtime validation.
 - `execute_function(&self, wasm_bytes, name, args)` — call an exported function
   directly in tests/tools.
@@ -97,8 +104,13 @@ naming the unsupported import; they still execute through `GraphExecutor`.
   recompute hashes, validate node-pack lock against the registry, validate WIT
   and WASM profile, verify all signatures and optionally enforce trust.
 - `inspect_artifact_manifest(&Path) -> CanvasResult<ContractManifest>`
-- `sign_artifact_manifest`, `generate_signer`,
-  `manifest_signing_payload` — hybrid Ed25519 + ML-DSA-65 signing.
+- `sign_artifact_bundle(&Path, ed_hex, Option<pq_seed_hex>)` — hybrid signs the
+  manifest and writes `safety-report.sig.json`; `sign_artifact_manifest` and
+  `sign_artifact_safety_report` sign one file each.
+- `verify_safety_report_signatures(&serde_json::Value, &ContractManifest, base_dir, Option<&TrustedSigners>)`
+  — verifies the standalone safety-report signature bound to manifest hashes.
+- `SafetyReportSignatureFile` (`canvas.safety-report.sig.v1`),
+  `safety_report_signing_payload`, `generate_signer`, `manifest_signing_payload`.
 - `hash` module: `canonical_graph_value/json/hash`,
   `canonicalize_json_value`, `hash_bytes_prefixed`, `hash_value_prefixed`
   (`canvas-json-c14n-v1`).
@@ -141,8 +153,10 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
 ## ChronoNode Client (`canvas_contracts::chrononode` & `adapter`)
 
 - `submit_artifact_bundle(bundle_path, chrononode_url) -> CanvasResult<ArchiveSubmitResult>`
-  — `POST {url}/v1/artifacts` with `application/octet-stream`; returns
-  `storage_pointer`, `content_hash`, optional `checkpoint_id`.
+  — `POST {url}/v1/artifacts` with `application/octet-stream`; sends
+  `X-API-Key` from `CHRONONODE_API_KEY` when set; returns `storage_pointer`,
+  `content_hash`, optional `checkpoint_id`. `submit_artifact_bundle_with_api_key`
+  takes the key explicitly.
 - `validate_content_hash_format(&str)` — `sha256:<64 hex>`.
 - `adapter::{LedgerAdapter, BaaLSAdapter, ChronoNodeClient, MockChronoNodeClient,
   HttpChronoNodeClient}` — chain adapter / history query interfaces.
@@ -154,6 +168,13 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
   `step_next`, `continue_execution`, `get_state`, `get_trace`,
   `get_breakpoints`, `get_variables`.
 - `DebuggerUtils::analyze_performance(&[ExecutionStep])`.
+
+## TLS (`canvas_contracts::tls`)
+
+- `ensure_crypto_provider()` — installs rustls' aws-lc-rs provider once per
+  process (TLS 1.3 with hybrid X25519MLKEM768 preferred).
+- `blocking_client()` / `async_client()` — reqwest clients with the provider
+  installed; `canvas_contracts::init()` also installs it.
 
 ## Library-Only Modules
 

@@ -9,6 +9,12 @@ Nodes without a BaaLS host function still **validate**, **simulate**
 (`canvas-contracts simulate --graph`) and appear in the editor palette, but
 `compile` / `artifact build` refuses graphs that use them with a clear message.
 
+Byte-typed values (`VerifySignature` inputs, `DecodeProof` string outputs) are
+passed as `(ptr << 32) | len` descriptors into linear memory; string/hex
+properties become static data segments. `DecodeProof` is folded at compile
+time from its constant `proof_json` property today — runtime proof JSON
+decoding needs a BaaLS host function and is refused at build time.
+
 ## `@canvas/core` (10)
 
 | Node | Category | Gas | BaaLS build | Description |
@@ -35,7 +41,7 @@ Nodes without a BaaLS host function still **validate**, **simulate**
 
 | Node | Category | Gas | BaaLS build | Description |
 |------|----------|-----|-------------|-------------|
-| `VerifySignature` | Crypto | 100 | ❌ (simulate only) | Ed25519 signature verification (pending byte-array compiler support) |
+| `VerifySignature` | Crypto | 100 | ✅ | Ed25519 signature verification (`env.baals_verify_signature`; `message` is UTF-8, `signature`/`public_key` are hex, or wire byte outputs) |
 | `HashSha256` | BaaLS Runtime | 100 | ✅ | SHA-256 hash (`env.baals_hash_sha256`) |
 
 ## `@canvas/baals-runtime` (9)
@@ -56,7 +62,7 @@ Nodes without a BaaLS host function still **validate**, **simulate**
 
 | Node | Category | Gas | BaaLS build | Description |
 |------|----------|-----|-------------|-------------|
-| `DecodeProof` | Crypto | 50 | ❌ (simulate only) | Parses a `DormancyProof` JSON payload |
+| `DecodeProof` | Crypto | 50 | ✅ (constant `proof_json`) | Parses a `DormancyProof` JSON payload; `proof_json` must be a constant property (folded at compile time), dynamic proof JSON is refused |
 
 ## `@canvas/chrononode` (7)
 

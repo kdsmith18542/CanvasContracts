@@ -30,7 +30,9 @@
         { "id": "address", "name": "Address", "value_type": "String", "required": false, "description": null },
         { "id": "dormant_since_block", "name": "Dormant Since Block", "value_type": "Integer", "required": false, "description": null }
       ],
-      "properties": {},
+      "properties": {
+        "proof_json": "{\"version\":\"chrononode:dormancy:v1\",\"chain_id\":\"bitcoin-light\",\"address\":\"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa\",\"dormant_since_block\":800000,\"current_block\":900000,\"threshold_blocks\":100000}"
+      },
       "metadata": {}
     },
     {
@@ -48,7 +50,10 @@
         { "id": "flow_out", "name": "Flow Out", "value_type": "Flow", "required": false, "description": null },
         { "id": "result", "name": "Result", "value_type": "Boolean", "required": false, "description": null }
       ],
-      "properties": {},
+      "properties": {
+        "signature": "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503",
+        "public_key": "9a7d96547c998e805816a8843d88cb9d8ad7da58f1e56eeefd974306a5dab8b1"
+      },
       "metadata": {}
     },
     {
@@ -75,7 +80,7 @@
       "inputs": [
         { "id": "flow_in", "name": "Flow In", "value_type": "Flow", "required": true, "description": null },
         { "id": "key", "name": "Key", "value_type": "String", "required": false, "description": null },
-        { "id": "value", "name": "Value", "value_type": "Bytes", "required": false, "description": null }
+        { "id": "value", "name": "Value", "value_type": "Any", "required": false, "description": null }
       ],
       "outputs": [],
       "properties": { "key": "attestations" },
@@ -141,6 +146,22 @@
       "source_port": "false_flow",
       "target_node": "a0000000-0000-0000-0000-000000000007",
       "target_port": "flow_in",
+      "metadata": {}
+    },
+    {
+      "id": "c0000000-0000-0000-0000-000000000007",
+      "source_node": "a0000000-0000-0000-0000-000000000002",
+      "source_port": "address",
+      "target_node": "a0000000-0000-0000-0000-000000000003",
+      "target_port": "message",
+      "metadata": {}
+    },
+    {
+      "id": "c0000000-0000-0000-0000-000000000008",
+      "source_node": "a0000000-0000-0000-0000-000000000002",
+      "source_port": "dormant_since_block",
+      "target_node": "a0000000-0000-0000-0000-000000000006",
+      "target_port": "value",
       "metadata": {}
     }
   ],

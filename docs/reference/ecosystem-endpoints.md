@@ -36,7 +36,8 @@ and tooling.
   `X-API-Key` when `CHRONONODE_API_KEY` is configured: unset on server → 503,
   wrong key → 401. `GET /v1/chains`, block/proof/checkpoint reads, `POST
   /v1/proofs/verify` and artifact reads are read paths per its API docs.
-  Canvas Contracts does not send `X-API-Key` yet — see
+  `canvas-contracts archive submit` reads `CHRONONODE_API_KEY` and sends it as
+  `X-API-Key` when set — see
   [Deployment](../deployment/README.md#4-archive-with-chrononode).
 - **BaaLS zk v2:** `POST /api/v1/oracle/checkpoint` is loopback-only and signs
   ChronoNode activity-index roots for v2 proofs; checkpoints are persisted and
@@ -51,6 +52,7 @@ and tooling.
 | BaaLS WebSocket | `ws://127.0.0.1:8081` |
 | ChronoNode API (docker compose / README) | `http://localhost:8080` |
 | ChronoNode on shared testnet VPS | `127.0.0.1:18100` behind `chrono.resurge.cc` |
+| ChronoNode API key env var | `CHRONONODE_API_KEY` (sent as `X-API-Key` by `archive submit`) |
 | Canvas Contracts config | `config.toml` `[baals] node_url = "http://localhost:18080"` |
 | Canvas Contracts env override | `CANVAS_BAALS_NODE_URL` |
 | Mock BaaLS (explicit only) | `baals.node_url = "mock"` or `development.mock_baals = true` |

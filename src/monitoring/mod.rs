@@ -345,7 +345,7 @@ impl MetricsExporter for PrometheusExporter {
             }
         }
 
-        let client = reqwest::blocking::Client::new();
+        let client = crate::tls::blocking_client();
         let response = client
             .post(&self.endpoint)
             .header("Content-Type", "text/plain; version=0.0.4")
@@ -436,7 +436,7 @@ impl MetricsExporter for InfluxDbExporter {
             self.url.trim_end_matches('/'),
             self.database
         );
-        let client = reqwest::blocking::Client::new();
+        let client = crate::tls::blocking_client();
         let mut request = client.post(endpoint).body(influx_lines.join("\n"));
         if !self.token.is_empty() {
             request = request.header("Authorization", format!("Token {}", self.token));

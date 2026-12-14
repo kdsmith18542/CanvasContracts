@@ -19,13 +19,13 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 - **Real WASM compilation**: `wasm-encoder` produces valid, input-dependent WASM bytecode; wasmtime-validated
 - **Wasmtime runtime**: Sandboxed execution with fuel-based gas metering; host functions for BaaLS storage
 - **BaaLS integration**: compiled contracts use the BaaLS node's `env` host functions and entry point; HTTP client for the BaaLS REST API (the in-memory mock is used only when `baals.node_url = "mock"` or `development.mock_baals = true`)
-- **Post-quantum signing**: artifact manifests are signed with Ed25519 + ML-DSA-65 (FIPS 204) together; `--trusted-signers` pins who may sign
+- **Post-quantum signing**: artifact manifests and `safety-report.json` (`safety-report.sig.json`) are signed with Ed25519 + ML-DSA-65 (FIPS 204) together; `--trusted-signers` pins who may sign; outbound HTTPS uses rustls + aws-lc-rs with hybrid X25519MLKEM768 key exchange
 - **Artifact pipeline**: `artifact build/verify/sign/inspect`, runtime profile checks, WIT hashing, safety reports
 - **Node-pack registry**: 8 official `canvas.nodepack.v1` packs cover all 39 built-in nodes, validated against compiler categories/gas/host imports; `artifact build` pins the packs a graph uses in `node-pack.lock`, `artifact verify` re-checks it, and `nodepack list/validate/lock` expose the registry
-- **Archive integration**: ChronoNode archive submit + content-hash verification + manifest archive writeback
+- **Archive integration**: ChronoNode archive submit (sends `X-API-Key` from `CHRONONODE_API_KEY` when set) + content-hash verification + manifest archive writeback
 - **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor
 - **Debugger**: Breakpoints, step-through, wired to GraphExecutor
-- **DormancyOracle**: Resurgence Protocol oracle graph validates and simulates with `simulate --graph`. It can't be compiled for BaaLS yet: proof decoding, signature checks, ChronoNode and Resurgence calls have no BaaLS host function the compiler can target
+- **DormancyOracle**: Resurgence Protocol oracle graph validates, simulates and builds a verified `baals-wasm-v1` artifact, and deploys to a local BaaLS node. `VerifySignature` calls `env.baals_verify_signature` with byte descriptors, `DecodeProof` folds its constant `proof_json` property, and `If` guards `WriteStorage`. Runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions and stay simulation-only
 
 ## Quick Start
 

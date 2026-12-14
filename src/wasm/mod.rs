@@ -16,6 +16,8 @@ pub struct SimulationResult {
     pub gas_used: Gas,
     pub events: Vec<Event>,
     pub execution_time: std::time::Duration,
+    /// Contract storage written through the `env.baals_storage_*` host functions.
+    pub env_storage: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 struct HostState {
@@ -175,6 +177,46 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
 
     linker
         .func_wrap("env", "baals_get_block_index", || -> i64 { 1 })
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_verify_signature",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             pubkey_ptr: i32,
+             pubkey_len: i32,
+             msg_ptr: i32,
+             msg_len: i32,
+             sig_ptr: i32,
+             sig_len: i32|
+             -> wasmtime::Result<i32> {
+                // Mirrors the BaaLS node: 1 valid, 0 invalid, wrong key/signature
+                // length or unreadable memory.
+                use ed25519_dalek::Verifier;
+                let Ok(pubkey) = read_guest_bytes(&mut caller, pubkey_ptr, pubkey_len) else {
+                    return Ok(0);
+                };
+                let Ok(message) = read_guest_bytes(&mut caller, msg_ptr, msg_len) else {
+                    return Ok(0);
+                };
+                let Ok(signature) = read_guest_bytes(&mut caller, sig_ptr, sig_len) else {
+                    return Ok(0);
+                };
+                let Ok(pubkey): Result<[u8; 32], _> = pubkey.as_slice().try_into() else {
+                    return Ok(0);
+                };
+                let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
+                    return Ok(0);
+                };
+                let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&pubkey) else {
+                    return Ok(0);
+                };
+                Ok(i32::from(
+                    verifying_key.verify(&message, &signature).is_ok(),
+                ))
+            },
+        )
         .map_err(link_err)?;
 
     linker
@@ -438,6 +480,7 @@ impl WasmRuntime {
             gas_used,
             events,
             execution_time,
+            env_storage: host_state.env_storage.into_iter().collect(),
         })
     }
 
@@ -520,6 +563,7 @@ impl WasmRuntime {
             gas_used,
             events,
             execution_time,
+            env_storage: host_state.env_storage.into_iter().collect(),
         })
     }
 

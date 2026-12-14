@@ -47,8 +47,10 @@ fips204 = "0.5"
 hex = "0.4"
 zeroize = { version = "1.8", features = ["derive"] }
 
-# HTTP client for BaaLS RPC
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+# HTTP client for BaaLS/ChronoNode RPC. rustls uses the aws-lc-rs provider so
+# TLS 1.3 prefers hybrid post-quantum key exchange (X25519MLKEM768).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "blocking"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 
 # Time handling (for marketplace, community modules)
 jiff = { version = "1.1", default-features = false, features = ["std"] }

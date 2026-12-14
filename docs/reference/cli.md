@@ -129,10 +129,19 @@ canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dis
 The WASM targets the `baals-wasm-v1` profile: imports only the BaaLS node's
 `env` host functions, exports `memory` and `main(args_ptr: i32, args_len: i32) -> i32`,
 and writes `main`'s i64 result (8 bytes, little-endian) at offset 0. Storage
-keys and values are 8-byte little-endian integers. Graphs that use nodes with
-no BaaLS host function yet (proof decoding, signature checks, ChronoNode,
-Resurgence, cross-contract calls, value transfer) are refused at build time;
-`simulate --graph` still runs them.
+keys and values are 8-byte little-endian integers.
+
+`VerifySignature` lowers to `env.baals_verify_signature`: byte operands travel
+as `(ptr << 32) | len` descriptors (static `message`/`signature`/`public_key`
+properties become data segments; `message` is UTF-8, `signature` and
+`public_key` are hex) and wired byte outputs (such as `DecodeProof.address`)
+pass their descriptor straight through. `DecodeProof` folds its constant
+`proof_json` property at compile time into `chain_id`, `address` and
+`dormant_since_block`; a connected/dynamic `proof_json` is refused. Graphs
+that use nodes with no BaaLS host function yet (ChronoNode, Resurgence,
+cross-contract calls, value transfer, dynamic proof JSON) are refused at build
+time; `simulate --graph` still runs them. A bundled DormancyOracle example is
+covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
@@ -159,6 +168,12 @@ canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
 Every signature present must verify. Without a trust list, an unsigned or
 signed-but-unpinned bundle passes with a warning, because an embedded public
 key alone doesn't say who signed.
+
+When `safety-report.sig.json` is present, its signatures are verified against
+the safety report and the manifest bindings. With `--trusted-signers`, the
+safety report must be signed by a listed signer too (missing
+`safety-report.sig.json` fails verification); `--classical-only` signatures
+never satisfy trust for either file.
 
 **Example:**
 ```bash
@@ -200,6 +215,13 @@ canvas-contracts artifact sign --manifest <FILE> (--key-env <ENV_VAR> | --key-fi
 The signature covers the build: the manifest minus `signatures`, `deployment`
 and `archive`, so deploy and archive receipts don't invalidate it. Signatures
 made before this format (v1) no longer verify; re-sign those bundles.
+
+`artifact sign` also signs `safety-report.json`: it writes
+`safety-report.sig.json` (`canvas.safety-report.sig.v1`) with a hybrid signature
+over the canonical report bound to the manifest's graph, node-pack, WASM, WIT
+and ABI hashes, target profile and compiler version. Both files use the same
+keys, so a signed report can be verified on its own and cannot be replayed
+against another bundle.
 
 **Examples:**
 ```bash
@@ -320,11 +342,11 @@ canvas-contracts archive submit --bundle <FILE> --chrononode-url <URL>
 
 `POST /v1/artifacts` is a mutating ChronoNode endpoint. If the server has
 `CHRONONODE_API_KEY` configured it requires an `X-API-Key` header (503 when the
-server key is unset, 401 for a wrong key). The Canvas Contracts client does not
-send this header yet, so archive against an unprotected local node until API-key
-support lands. Canonical live endpoint: `https://chrono.resurge.cc` (aliases
-such as `chrono.baals.network` remain live). See
-[Ecosystem Endpoints](ecosystem-endpoints.md).
+server key is unset, 401 for a wrong key). Set the same `CHRONONODE_API_KEY`
+environment variable when running `archive submit` and the client sends it as
+`X-API-Key`; with the variable unset no key header is sent. Canonical live
+endpoint: `https://chrono.resurge.cc` (aliases such as `chrono.baals.network`
+remain live). See [Ecosystem Endpoints](ecosystem-endpoints.md).
 
 **Example:**
 ```bash

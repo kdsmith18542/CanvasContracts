@@ -53,9 +53,17 @@ canvas-contracts artifact verify \
 
 Signatures are hybrid Ed25519 + ML-DSA-65 over the manifest minus `signatures`,
 `deployment` and `archive`, so deploy/archive receipts do not invalidate them.
-Without `--trusted-signers`, verification reports whether a signature is
-trusted but does not pin a signer. `--classical-only` signatures never satisfy a
-trust policy. Keys are hex seed files (mode 600 on Unix); never commit them.
+`artifact sign` also writes `safety-report.sig.json`, a hybrid signature over
+the canonical `safety-report.json` bound to the manifest's graph/WASM/WIT/ABI/
+node-pack hashes, target and compiler version. With `--trusted-signers`,
+verification requires both the manifest and the safety report to be signed by a
+listed signer. Without it, verification reports whether signatures are trusted
+but does not pin a signer. `--classical-only` signatures never satisfy a trust
+policy. Keys are hex seed files (mode 600 on Unix); never commit them.
+
+Outbound HTTPS (BaaLS, ChronoNode, marketplace/monitoring clients) uses rustls
+with the aws-lc-rs provider, which prefers TLS 1.3 hybrid post-quantum key
+exchange (`X25519MLKEM768`).
 
 ## 3. Deploy to BaaLS
 
@@ -97,9 +105,9 @@ the returned `sha256:<hex>` content hash and writes `storage_pointer`,
 
 > **ChronoNode API key:** ChronoNode protects mutating endpoints (including
 > `POST /v1/artifacts`) with `X-API-Key` when `CHRONONODE_API_KEY` is set on the
-> server; unset returns 503, wrong key 401. The Canvas Contracts client does
-> not send this header yet — use an unprotected local node or wait for API-key
-> support before archiving to a protected deployment.
+> server; unset returns 503, wrong key 401. Export the same `CHRONONODE_API_KEY`
+> before running `archive submit` and Canvas Contracts sends it as `X-API-Key`
+> (no header is sent when the variable is unset).
 
 ## Environments
 

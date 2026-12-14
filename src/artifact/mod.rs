@@ -3,8 +3,10 @@ pub mod manifest;
 pub mod signing;
 
 pub use signing::{
-    generate_signer, manifest_signing_payload, sign_artifact_manifest, verify_manifest_signatures,
-    SignatureCheck, SignatureStatus, TrustedSigner, TrustedSigners,
+    generate_signer, manifest_signing_payload, safety_report_signing_payload, sign_artifact_bundle,
+    sign_artifact_manifest, sign_artifact_safety_report, verify_manifest_signatures,
+    verify_safety_report_signatures, SafetyReportSignatureFile, SignatureCheck, SignatureStatus,
+    TrustedSigner, TrustedSigners, SAFETY_REPORT_SIG_FILE, SAFETY_REPORT_SIG_SCHEMA,
 };
 
 use std::path::{Path, PathBuf};
@@ -89,6 +91,7 @@ pub struct ArtifactVerifyOutput {
     pub json_abi_hash: String,
     pub safety_report_hash: String,
     pub signatures: SignatureCheck,
+    pub safety_report_signatures: SignatureCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,6 +439,8 @@ pub fn verify_artifact_manifest_with_trust(
     }
 
     let signatures = verify_manifest_signatures(&manifest, trust)?;
+    let safety_report_signatures =
+        verify_safety_report_signatures(&safety_value, &manifest, base_dir, trust)?;
 
     Ok(ArtifactVerifyOutput {
         manifest_path: manifest_path.to_path_buf(),
@@ -447,6 +452,7 @@ pub fn verify_artifact_manifest_with_trust(
         json_abi_hash,
         safety_report_hash,
         signatures,
+        safety_report_signatures,
     })
 }
 
@@ -722,7 +728,7 @@ mod tests {
         let graph = load_fixture("simple_arithmetic");
         let tmp = tempfile::tempdir().unwrap();
         let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
-        sign_artifact_manifest(&out.manifest_path, ED_SEED, Some(PQ_SEED)).unwrap();
+        sign_artifact_bundle(&out.manifest_path, ED_SEED, Some(PQ_SEED)).unwrap();
         (tmp, out)
     }
 
@@ -754,6 +760,117 @@ mod tests {
             verified.signatures.trusted_signers,
             vec!["release".to_string()]
         );
+        assert_eq!(
+            verified.safety_report_signatures.status,
+            SignatureStatus::Trusted
+        );
+        assert_eq!(
+            verified.safety_report_signatures.trusted_signers,
+            vec!["release".to_string()]
+        );
+        let sidecar = out
+            .safety_report_path
+            .with_file_name(SAFETY_REPORT_SIG_FILE);
+        let file: SafetyReportSignatureFile =
+            serde_json::from_str(&std::fs::read_to_string(sidecar).unwrap()).unwrap();
+        assert_eq!(file.schema, SAFETY_REPORT_SIG_SCHEMA);
+        assert_eq!(file.signatures.len(), 1);
+        assert_eq!(file.signatures[0].algorithm, signing::ALG_HYBRID);
+    }
+
+    #[test]
+    fn safety_report_signature_is_required_by_trust_policy() {
+        let graph = load_fixture("simple_arithmetic");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+        // Manifest signed, but safety report sidecar is missing.
+        sign_artifact_manifest(&out.manifest_path, ED_SEED, Some(PQ_SEED)).unwrap();
+        let trust = trust_for(ED_SEED, PQ_SEED);
+
+        let verified = verify_artifact_manifest(&out.manifest_path).unwrap();
+        assert_eq!(
+            verified.safety_report_signatures.status,
+            SignatureStatus::Unsigned
+        );
+
+        let err = verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Safety report is not signed"), "{}", err);
+    }
+
+    #[test]
+    fn tampered_safety_report_sidecar_is_rejected() {
+        let (_tmp, out) = signed_bundle();
+        let sidecar = out
+            .safety_report_path
+            .with_file_name(SAFETY_REPORT_SIG_FILE);
+        let mut file: SafetyReportSignatureFile =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        file.signatures[0].pq_signature = Some("00".repeat(32));
+        std::fs::write(&sidecar, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+
+        let err = verify_artifact_manifest(&out.manifest_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Safety report signature 0"), "{}", err);
+    }
+
+    #[test]
+    fn safety_report_sidecar_from_other_bundle_is_rejected() {
+        let (_tmp_a, out_a) = signed_bundle();
+        let graph_b = load_fixture("storage_rw");
+        let tmp_b = tempfile::tempdir().unwrap();
+        let out_b = build_artifact_bundle(&graph_b, &Config::default(), tmp_b.path()).unwrap();
+        sign_artifact_bundle(&out_b.manifest_path, ED_SEED, Some(PQ_SEED)).unwrap();
+
+        let sidecar_a = out_a
+            .safety_report_path
+            .with_file_name(SAFETY_REPORT_SIG_FILE);
+        std::fs::copy(
+            &sidecar_a,
+            out_b
+                .safety_report_path
+                .with_file_name(SAFETY_REPORT_SIG_FILE),
+        )
+        .unwrap();
+        let err = verify_artifact_manifest(&out_b.manifest_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different safety report"), "{}", err);
+    }
+
+    #[test]
+    fn editing_the_safety_report_breaks_its_signature_and_manifest_hash() {
+        let (_tmp, out) = signed_bundle();
+        let mut report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out.safety_report_path).unwrap())
+                .unwrap();
+        report["warnings"] = serde_json::json!(["tampered"]);
+        std::fs::write(
+            &out.safety_report_path,
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        let err = verify_artifact_manifest(&out.manifest_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Safety report hash mismatch"), "{}", err);
+    }
+
+    #[test]
+    fn classical_only_safety_report_signature_never_satisfies_trust() {
+        let graph = load_fixture("simple_arithmetic");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+        let (_, report_entry) = sign_artifact_bundle(&out.manifest_path, ED_SEED, None).unwrap();
+        assert_eq!(report_entry.algorithm, signing::ALG_ED25519);
+
+        let trust = trust_for(ED_SEED, PQ_SEED);
+        let err = verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("trusted signer"), "{}", err);
     }
 
     #[test]

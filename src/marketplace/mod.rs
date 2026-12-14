@@ -265,7 +265,7 @@ impl MarketplaceClient {
             return Ok(vec![item]);
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let mut params: Vec<(&str, String)> = vec![
             ("q", query.to_string()),
             ("page", page.to_string()),
@@ -331,7 +331,7 @@ impl MarketplaceClient {
         let item = if self.is_mock_backend() {
             self.sample_item(item_id, "Mock Item")
         } else {
-            let client = reqwest::Client::new();
+            let client = crate::tls::async_client();
             let response = self
                 .send_request(client.get(self.endpoint(&format!("/items/{}", item_id))))
                 .await?;
@@ -355,7 +355,7 @@ impl MarketplaceClient {
             return Ok(vec![0u8; 32]);
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let response = self
             .send_request(client.get(self.endpoint(&format!("/items/{}/download", item_id))))
             .await?;
@@ -382,7 +382,7 @@ impl MarketplaceClient {
             return Ok(format!("mock-upload-{}", item.id));
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let payload = serde_json::json!({
             "metadata": item,
             "content_hex": hex::encode(content),
@@ -432,7 +432,7 @@ impl MarketplaceClient {
             });
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let response = self
             .send_request(client.get(self.endpoint(&format!("/users/{}", username))))
             .await?;
@@ -456,7 +456,7 @@ impl MarketplaceClient {
             return Ok(Vec::new());
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let response = self
             .send_request(
                 client
@@ -488,7 +488,7 @@ impl MarketplaceClient {
         if self.is_mock_backend() {
             return Ok(());
         }
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         self.send_request(
             client
                 .post(self.endpoint(&format!("/items/{}/reviews", review.item_id)))
@@ -507,7 +507,7 @@ impl MarketplaceClient {
                 .collect());
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let response = self
             .send_request(
                 client
@@ -541,7 +541,7 @@ impl MarketplaceClient {
                 .collect());
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::async_client();
         let response = self
             .send_request(
                 client

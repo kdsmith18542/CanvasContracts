@@ -156,6 +156,9 @@ impl ImportSignature {
 /// arguments at offset 0 and reads the result back from offset 0, so the
 /// scratch area lives in the second memory page, clear of both.
 const SCRATCH: u32 = 65_536;
+/// First byte after the scratch area; static byte constants are placed from
+/// here upward in their own data segments.
+const CONST_BASE: u32 = SCRATCH + 512;
 /// Pages the module asks for up front (args page + scratch page).
 const MEMORY_MIN_PAGES: u64 = 2;
 /// Upper bound on memory pages; matches the `baals-wasm-v1` runtime profile.
@@ -177,6 +180,7 @@ pub enum BaalsHostFn {
     EmitEvent,
     Revert,
     HashSha256,
+    VerifySignature,
 }
 
 impl BaalsHostFn {
@@ -191,6 +195,7 @@ impl BaalsHostFn {
             Self::EmitEvent => "baals_emit_event",
             Self::Revert => "baals_revert",
             Self::HashSha256 => "baals_hash_sha256",
+            Self::VerifySignature => "baals_verify_signature",
         }
     }
 
@@ -202,12 +207,14 @@ impl BaalsHostFn {
             Self::GetBlockTimestamp | Self::GetBlockIndex => vec![],
             Self::Revert => vec![I32, I32],
             Self::HashSha256 => vec![I32, I32, I32],
+            // pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len
+            Self::VerifySignature => vec![I32, I32, I32, I32, I32, I32],
         }
     }
 
     fn results(self) -> Vec<ValType> {
         match self {
-            Self::StorageRead | Self::StorageWrite => vec![ValType::I32],
+            Self::StorageRead | Self::StorageWrite | Self::VerifySignature => vec![ValType::I32],
             Self::GetBlockTimestamp | Self::GetBlockIndex => vec![ValType::I64],
             _ => vec![],
         }
@@ -231,11 +238,10 @@ fn shim_host_fns(module: &str, name: &str) -> Result<&'static [BaalsHostFn], Str
         _ => {
             return Err(format!(
                 "'{}.{}' has no BaaLS host function yet, so graphs that use it cannot be \
-                 compiled for the baals-wasm-v1 target. The BaaLS node only links module 'env' \
-                 (storage, sender, contract id, block time/index, events, revert, sha256); \
-                 signature checks, proofs, ChronoNode, Resurgence, cross-contract calls and \
-                 value transfer need byte-array support in the compiler first. The graph \
-                 can still be run with `simulate --graph`.",
+                 compiled for the baals-wasm-v1 target. The BaaLS node only links module 'env', \
+                 and the legacy i64 calls for ChronoNode, Resurgence, cross-contract calls, \
+                 value transfer and runtime proof decoding have no byte-array lowering yet. \
+                 The graph can still be run with `simulate --graph`.",
                 module, name
             ))
         }
@@ -270,6 +276,159 @@ impl TypeTable {
     }
 }
 
+/// Packs a byte span in linear memory into an i64 value: pointer in the high
+/// 32 bits, length in the low 32 bits.
+fn pack_bytes(pointer: u32, length: usize) -> i64 {
+    (((pointer as u64) << 32) | (length as u64 & 0xffff_ffff)) as i64
+}
+
+/// Static byte buffers placed in linear memory after the scratch area.
+#[derive(Default)]
+struct BytePool {
+    offsets: HashMap<Vec<u8>, u32>,
+    segments: Vec<(u32, Vec<u8>)>,
+    next_offset: u32,
+}
+
+impl BytePool {
+    fn new() -> Self {
+        Self {
+            offsets: HashMap::new(),
+            segments: Vec::new(),
+            next_offset: CONST_BASE,
+        }
+    }
+
+    /// Assigns a stable address to `bytes` and returns it. Empty buffers are
+    /// represented by `(0, 0)` and need no data segment.
+    fn intern(&mut self, bytes: &[u8]) -> Result<u32, String> {
+        if let Some(offset) = self.offsets.get(bytes) {
+            return Ok(*offset);
+        }
+        if bytes.is_empty() {
+            self.offsets.insert(Vec::new(), 0);
+            return Ok(0);
+        }
+        let limit = MEMORY_MAX_PAGES * 65_536;
+        let end = self.next_offset as u64 + bytes.len() as u64;
+        if end > limit {
+            return Err(format!(
+                "Static byte constants need {} bytes of memory, which exceeds the \
+                 baals-wasm-v1 limit of {} bytes",
+                end, limit
+            ));
+        }
+        let offset = self.next_offset;
+        self.segments.push((offset, bytes.to_vec()));
+        self.offsets.insert(bytes.to_vec(), offset);
+        // Keep every constant 8-byte aligned.
+        self.next_offset = ((end + 7) & !7) as u32;
+        Ok(offset)
+    }
+
+    /// Memory pages required to hold the args page, scratch page and constants.
+    fn memory_pages(&self) -> u64 {
+        if self.segments.is_empty() {
+            return MEMORY_MIN_PAGES;
+        }
+        let pages = (self.next_offset as u64).div_ceil(65_536);
+        pages.max(MEMORY_MIN_PAGES)
+    }
+}
+
+/// Indices and tables `emit_node` needs while generating `main_impl`.
+struct EmitContext<'a> {
+    shim_indices: &'a HashMap<String, u32>,
+    byte_offsets: &'a HashMap<Vec<u8>, u32>,
+    verify_helper_index: Option<u32>,
+}
+
+/// Walks an AST expression to collect static byte constants and whether the
+/// module needs the `env.baals_verify_signature` import and helper.
+fn scan_ast(
+    node: &ASTNode,
+    uses_verify_signature: &mut bool,
+    byte_pool: &mut BytePool,
+) -> Result<(), String> {
+    match node {
+        ASTNode::I64Const(_) | ASTNode::Nop => {}
+        ASTNode::BytesConst(bytes) => {
+            byte_pool.intern(bytes)?;
+        }
+        ASTNode::I64BinOp { left, right, .. } | ASTNode::I64Condition { left, right, .. } => {
+            scan_ast(left, uses_verify_signature, byte_pool)?;
+            scan_ast(right, uses_verify_signature, byte_pool)?;
+        }
+        ASTNode::I64UnaryOp { operand, .. } => {
+            scan_ast(operand, uses_verify_signature, byte_pool)?;
+        }
+        ASTNode::I64IfElse {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            scan_ast(condition, uses_verify_signature, byte_pool)?;
+            scan_ast(when_true, uses_verify_signature, byte_pool)?;
+            scan_ast(when_false, uses_verify_signature, byte_pool)?;
+        }
+        ASTNode::IfElse {
+            condition,
+            true_body,
+            false_body,
+        } => {
+            scan_ast(condition, uses_verify_signature, byte_pool)?;
+            for statement in true_body.iter().chain(false_body) {
+                scan_ast(statement, uses_verify_signature, byte_pool)?;
+            }
+        }
+        ASTNode::Call { args, .. } => {
+            for arg in args {
+                scan_ast(arg, uses_verify_signature, byte_pool)?;
+            }
+        }
+        ASTNode::VerifySignature {
+            message,
+            signature,
+            public_key,
+        } => {
+            *uses_verify_signature = true;
+            scan_ast(message, uses_verify_signature, byte_pool)?;
+            scan_ast(signature, uses_verify_signature, byte_pool)?;
+            scan_ast(public_key, uses_verify_signature, byte_pool)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds the in-module helper behind `ASTNode::VerifySignature`.
+///
+/// Parameters are packed byte descriptors `(ptr << 32) | len` for message,
+/// signature and public key. BaaLS's host function takes them as
+/// `(pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len)` and returns
+/// 1 for a valid signature, 0 for an invalid one or -1 on a memory error.
+fn build_verify_signature_helper(host_index: u32) -> Function {
+    let mut f = Function::new(vec![]);
+    let push_span = |f: &mut Function, local: u32| {
+        // Pointer: high 32 bits.
+        f.instruction(&Instruction::LocalGet(local));
+        f.instruction(&Instruction::I64Const(32));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::I32WrapI64);
+        // Length: low 32 bits.
+        f.instruction(&Instruction::LocalGet(local));
+        f.instruction(&Instruction::I32WrapI64);
+    };
+    push_span(&mut f, 2); // public key
+    push_span(&mut f, 0); // message
+    push_span(&mut f, 1); // signature
+    f.instruction(&Instruction::Call(host_index));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Eq);
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::End);
+    f
+}
+
 impl WasmGenerator {
     pub fn new() -> Self {
         Self
@@ -286,8 +445,19 @@ impl WasmGenerator {
     /// Graph nodes still compute on i64 values. Each legacy i64 host call is
     /// lowered to a small in-module shim that stores keys and values as 8-byte
     /// little-endian buffers in a scratch area and calls the BaaLS host function.
+    /// Byte-typed nodes (`VerifySignature`, folded `DecodeProof` outputs) carry
+    /// spans as i64 descriptors `(ptr << 32) | len`; static bytes live in data
+    /// segments placed after the scratch area.
     pub fn generate(&self, ast: &AST) -> Result<WasmGenResult, String> {
         let ordered_imports = self.collect_ordered_imports(ast);
+
+        // Collect static byte constants and typed-node usage before laying out
+        // imports, the function index space and the memory image.
+        let mut uses_verify_signature = false;
+        let mut byte_pool = BytePool::new();
+        for node in &ast.body {
+            scan_ast(node, &mut uses_verify_signature, &mut byte_pool)?;
+        }
 
         // Which BaaLS host functions are needed, in a stable order.
         let mut host_fns: Vec<BaalsHostFn> = Vec::new();
@@ -303,6 +473,9 @@ impl WasmGenerator {
                     host_fns.push(*host_fn);
                 }
             }
+        }
+        if uses_verify_signature && !host_fns.contains(&BaalsHostFn::VerifySignature) {
+            host_fns.push(BaalsHostFn::VerifySignature);
         }
         host_fns.sort();
 
@@ -339,17 +512,38 @@ impl WasmGenerator {
             next_index += 1;
         }
 
+        let verify_helper_index = if uses_verify_signature {
+            let host_index = *host_indices
+                .get(&BaalsHostFn::VerifySignature)
+                .ok_or_else(|| "Missing host import env.baals_verify_signature".to_string())?;
+            let index = next_index;
+            functions.function(types.index(
+                vec![ValType::I64, ValType::I64, ValType::I64],
+                vec![ValType::I64],
+            ));
+            codes.function(&build_verify_signature_helper(host_index));
+            next_index += 1;
+            Some(index)
+        } else {
+            None
+        };
+
         let main_impl_index = next_index;
         functions.function(main_impl_type);
         let entry_index = main_impl_index + 1;
         functions.function(entry_type);
 
         // main_impl: the graph body, returning its last i64 value.
+        let emit_ctx = EmitContext {
+            shim_indices: &shim_indices,
+            byte_offsets: &byte_pool.offsets,
+            verify_helper_index,
+        };
         let mut func_body = Function::new(vec![(1, ValType::I64)]);
         let result_local = 0u32;
         let mut has_result = false;
         for node in &ast.body {
-            let produced_value = self.emit_node(&mut func_body, node, &shim_indices)?;
+            let produced_value = self.emit_node(&mut func_body, node, &emit_ctx)?;
             if produced_value {
                 func_body.instruction(&Instruction::LocalSet(result_local));
                 has_result = true;
@@ -374,7 +568,7 @@ impl WasmGenerator {
 
         let mut memories = MemorySection::new();
         memories.memory(MemoryType {
-            minimum: MEMORY_MIN_PAGES,
+            minimum: byte_pool.memory_pages(),
             maximum: Some(MEMORY_MAX_PAGES),
             memory64: false,
             shared: false,
@@ -393,6 +587,17 @@ impl WasmGenerator {
         module.section(&memories);
         module.section(&exports);
         module.section(&codes);
+        if !byte_pool.segments.is_empty() {
+            let mut data = DataSection::new();
+            for (offset, bytes) in &byte_pool.segments {
+                data.active(
+                    0,
+                    &ConstExpr::i32_const(*offset as i32),
+                    bytes.iter().copied(),
+                );
+            }
+            module.section(&data);
+        }
 
         Ok(WasmGenResult {
             wasm_bytes: module.finish(),
@@ -420,7 +625,7 @@ impl WasmGenerator {
         &self,
         func: &mut Function,
         node: &ASTNode,
-        import_func_indices: &HashMap<String, u32>,
+        ctx: &EmitContext,
     ) -> Result<bool, String> {
         match node {
             ASTNode::I64Const(value) => {
@@ -428,8 +633,8 @@ impl WasmGenerator {
                 Ok(true)
             }
             ASTNode::I64BinOp { op, left, right } => {
-                let left_produces = self.emit_node(func, left, import_func_indices)?;
-                let right_produces = self.emit_node(func, right, import_func_indices)?;
+                let left_produces = self.emit_node(func, left, ctx)?;
+                let right_produces = self.emit_node(func, right, ctx)?;
                 if !left_produces || !right_produces {
                     return Err("Binary operation requires value-producing operands".to_string());
                 }
@@ -458,7 +663,7 @@ impl WasmGenerator {
                 Ok(true)
             }
             ASTNode::I64UnaryOp { op, operand } => {
-                let produces = self.emit_node(func, operand, import_func_indices)?;
+                let produces = self.emit_node(func, operand, ctx)?;
                 if !produces {
                     return Err("Unary operation requires a value-producing operand".to_string());
                 }
@@ -474,14 +679,14 @@ impl WasmGenerator {
             }
             ASTNode::I64Condition { op, left, right } => match op {
                 ConditionOpKind::And => {
-                    let left_produces = self.emit_node(func, left, import_func_indices)?;
+                    let left_produces = self.emit_node(func, left, ctx)?;
                     if !left_produces {
                         return Err("AND condition left operand must produce a value".to_string());
                     }
                     func.instruction(&Instruction::I64Const(0));
                     func.instruction(&Instruction::I64Ne);
 
-                    let right_produces = self.emit_node(func, right, import_func_indices)?;
+                    let right_produces = self.emit_node(func, right, ctx)?;
                     if !right_produces {
                         return Err("AND condition right operand must produce a value".to_string());
                     }
@@ -493,14 +698,14 @@ impl WasmGenerator {
                     Ok(true)
                 }
                 ConditionOpKind::Or => {
-                    let left_produces = self.emit_node(func, left, import_func_indices)?;
+                    let left_produces = self.emit_node(func, left, ctx)?;
                     if !left_produces {
                         return Err("OR condition left operand must produce a value".to_string());
                     }
                     func.instruction(&Instruction::I64Const(0));
                     func.instruction(&Instruction::I64Ne);
 
-                    let right_produces = self.emit_node(func, right, import_func_indices)?;
+                    let right_produces = self.emit_node(func, right, ctx)?;
                     if !right_produces {
                         return Err("OR condition right operand must produce a value".to_string());
                     }
@@ -515,8 +720,8 @@ impl WasmGenerator {
                 | ConditionOpKind::Ne
                 | ConditionOpKind::Lt
                 | ConditionOpKind::Gt => {
-                    let left_produces = self.emit_node(func, left, import_func_indices)?;
-                    let right_produces = self.emit_node(func, right, import_func_indices)?;
+                    let left_produces = self.emit_node(func, left, ctx)?;
+                    let right_produces = self.emit_node(func, right, ctx)?;
                     if !left_produces || !right_produces {
                         return Err(
                             "Comparison condition requires value-producing operands".to_string()
@@ -548,7 +753,7 @@ impl WasmGenerator {
                 when_true,
                 when_false,
             } => {
-                let cond_produces = self.emit_node(func, condition, import_func_indices)?;
+                let cond_produces = self.emit_node(func, condition, ctx)?;
                 if !cond_produces {
                     return Err("I64IfElse condition must produce a value".to_string());
                 }
@@ -556,14 +761,14 @@ impl WasmGenerator {
                 func.instruction(&Instruction::I64Eqz);
                 func.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
 
-                let false_produces = self.emit_node(func, when_false, import_func_indices)?;
+                let false_produces = self.emit_node(func, when_false, ctx)?;
                 if !false_produces {
                     return Err("I64IfElse false branch must produce a value".to_string());
                 }
 
                 func.instruction(&Instruction::Else);
 
-                let true_produces = self.emit_node(func, when_true, import_func_indices)?;
+                let true_produces = self.emit_node(func, when_true, ctx)?;
                 if !true_produces {
                     return Err("I64IfElse true branch must produce a value".to_string());
                 }
@@ -576,7 +781,7 @@ impl WasmGenerator {
                 true_body,
                 false_body,
             } => {
-                let cond_produces = self.emit_node(func, condition, import_func_indices)?;
+                let cond_produces = self.emit_node(func, condition, ctx)?;
                 if !cond_produces {
                     return Err("IfElse condition must produce a value".to_string());
                 }
@@ -585,7 +790,7 @@ impl WasmGenerator {
                 func.instruction(&Instruction::If(BlockType::Empty));
 
                 for stmt in false_body {
-                    if self.emit_node(func, stmt, import_func_indices)? {
+                    if self.emit_node(func, stmt, ctx)? {
                         func.instruction(&Instruction::Drop);
                     }
                 }
@@ -593,7 +798,7 @@ impl WasmGenerator {
                 func.instruction(&Instruction::Else);
 
                 for stmt in true_body {
-                    if self.emit_node(func, stmt, import_func_indices)? {
+                    if self.emit_node(func, stmt, ctx)? {
                         func.instruction(&Instruction::Drop);
                     }
                 }
@@ -625,7 +830,7 @@ impl WasmGenerator {
                 }
 
                 for arg in args {
-                    let produced = self.emit_node(func, arg, import_func_indices)?;
+                    let produced = self.emit_node(func, arg, ctx)?;
                     if !produced {
                         return Err(format!(
                             "Import argument for '{}.{}' does not produce a value",
@@ -635,12 +840,40 @@ impl WasmGenerator {
                 }
 
                 let key = import_key(import_module, import_name);
-                let func_index = import_func_indices
+                let func_index = ctx
+                    .shim_indices
                     .get(&key)
                     .ok_or_else(|| format!("Missing function index for import '{}'", key))?;
 
                 func.instruction(&Instruction::Call(*func_index));
                 Ok(signature.returns_value())
+            }
+            ASTNode::BytesConst(bytes) => {
+                let offset = *ctx.byte_offsets.get(bytes).ok_or_else(|| {
+                    "Byte constant was not collected before WASM emission".to_string()
+                })?;
+                func.instruction(&Instruction::I64Const(pack_bytes(offset, bytes.len())));
+                Ok(true)
+            }
+            ASTNode::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                for arg in [message, signature, public_key] {
+                    let produced = self.emit_node(func, arg, ctx)?;
+                    if !produced {
+                        return Err(
+                            "VerifySignature operands must produce packed byte descriptors"
+                                .to_string(),
+                        );
+                    }
+                }
+                let helper = ctx
+                    .verify_helper_index
+                    .ok_or_else(|| "VerifySignature helper was not emitted".to_string())?;
+                func.instruction(&Instruction::Call(helper));
+                Ok(true)
             }
             ASTNode::Nop => Ok(false),
         }
@@ -1185,6 +1418,76 @@ mod tests {
             run_main(&result.wasm_bytes).unwrap(),
             i64::from_le_bytes(first)
         );
+    }
+
+    /// RFC 8032 Section 7.1 TEST 1: empty message, public key and signature.
+    fn rfc8032_test_vector() -> (Vec<u8>, Vec<u8>) {
+        let public_key =
+            hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap();
+        let signature = hex::decode(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )
+        .unwrap();
+        (public_key, signature)
+    }
+
+    fn verify_signature_ast(message: Vec<u8>, signature: Vec<u8>, public_key: Vec<u8>) -> AST {
+        AST {
+            body: vec![ASTNode::VerifySignature {
+                message: Box::new(ASTNode::BytesConst(message)),
+                signature: Box::new(ASTNode::BytesConst(signature)),
+                public_key: Box::new(ASTNode::BytesConst(public_key)),
+            }],
+            imports: vec![],
+        }
+    }
+
+    #[test]
+    fn test_verify_signature_calls_baals_host_function_with_byte_descriptors() {
+        let (public_key, signature) = rfc8032_test_vector();
+        let ast = verify_signature_ast(vec![], signature.clone(), public_key.clone());
+        let result = WasmGenerator::new().generate(&ast).unwrap();
+        assert_eq!(result.imports, vec!["env.baals_verify_signature"]);
+
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &result.wasm_bytes).unwrap();
+        let imports: Vec<_> = module.imports().collect();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].module(), "env");
+        assert_eq!(imports[0].name(), "baals_verify_signature");
+        let import_ty = imports[0].ty();
+        let ty = import_ty.unwrap_func();
+        let params: Vec<_> = ty.params().collect();
+        assert_eq!(params.len(), 6);
+        assert!(params.iter().all(|p| matches!(p, wasmtime::ValType::I32)));
+        let results: Vec<_> = ty.results().collect();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0], wasmtime::ValType::I32));
+
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_verify_signature_rejects_tampered_message_or_signature() {
+        let (public_key, signature) = rfc8032_test_vector();
+
+        let wrong_message =
+            verify_signature_ast(b"tampered".to_vec(), signature.clone(), public_key.clone());
+        let result = WasmGenerator::new().generate(&wrong_message).unwrap();
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 0);
+
+        let mut bad_signature = signature.clone();
+        bad_signature[0] ^= 0x01;
+        let wrong_signature = verify_signature_ast(vec![], bad_signature, public_key.clone());
+        let result = WasmGenerator::new().generate(&wrong_signature).unwrap();
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 0);
+
+        // Truncated keys never verify and must not trap.
+        let bad_key = verify_signature_ast(vec![], signature, public_key[..31].to_vec());
+        let result = WasmGenerator::new().generate(&bad_key).unwrap();
+        assert_eq!(run_main(&result.wasm_bytes).unwrap(), 0);
     }
 
     #[test]

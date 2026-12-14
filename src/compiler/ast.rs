@@ -6,6 +6,16 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize)]
 pub enum ASTNode {
     I64Const(i64),
+    /// Static byte buffer emitted into linear memory. The WASM generator
+    /// evaluates it to an i64 descriptor `(ptr << 32) | len`.
+    BytesConst(Vec<u8>),
+    /// Ed25519 signature verification lowered to `env.baals_verify_signature`.
+    /// Each operand evaluates to a packed `(ptr << 32) | len` byte descriptor.
+    VerifySignature {
+        message: Box<ASTNode>,
+        signature: Box<ASTNode>,
+        public_key: Box<ASTNode>,
+    },
     I64BinOp {
         op: I64BinOpKind,
         left: Box<ASTNode>,
@@ -83,6 +93,9 @@ impl AST {
         // Cache: node_id -> (port_id -> AST expression for that output)
         let mut output_exprs: HashMap<crate::types::NodeId, HashMap<String, ASTNode>> =
             HashMap::new();
+        // DecodeProof is folded at compile time from its constant proof_json
+        // property; the decoded fields become the node's output expressions.
+        let mut decoded_proofs: HashMap<crate::types::NodeId, DecodedProof> = HashMap::new();
 
         for node_idx in order {
             let node_id = ir.graph[node_idx];
@@ -349,48 +362,42 @@ impl AST {
                     }
                 }
                 "VerifySignature" => {
-                    ast.register_import("crypto", "crypto_verify_signature");
-                    let message_expr = resolve_input_expr(
+                    // The simulation node treats `message` as a UTF-8 string and
+                    // `signature` / `public_key` as hex-encoded bytes.
+                    let message_expr = resolve_bytes_input_expr(
                         "message",
+                        BytesInputEncoding::Utf8,
                         ir,
                         node_id,
                         &output_exprs,
                         &ir_node.properties,
-                    );
-                    let signature_expr = resolve_input_expr(
+                    )?;
+                    let signature_expr = resolve_bytes_input_expr(
                         "signature",
+                        BytesInputEncoding::Hex,
                         ir,
                         node_id,
                         &output_exprs,
                         &ir_node.properties,
-                    );
-                    let public_key_expr = resolve_input_expr(
+                    )?;
+                    let public_key_expr = resolve_bytes_input_expr(
                         "public_key",
+                        BytesInputEncoding::Hex,
                         ir,
                         node_id,
                         &output_exprs,
                         &ir_node.properties,
-                    );
-                    ASTNode::Call {
-                        import_module: "crypto".to_string(),
-                        import_name: "crypto_verify_signature".to_string(),
-                        args: vec![message_expr, signature_expr, public_key_expr],
+                    )?;
+                    ASTNode::VerifySignature {
+                        message: Box::new(message_expr),
+                        signature: Box::new(signature_expr),
+                        public_key: Box::new(public_key_expr),
                     }
                 }
                 "DecodeProof" => {
-                    ast.register_import("crypto", "crypto_decode_proof");
-                    let proof_expr = resolve_input_expr(
-                        "proof_json",
-                        ir,
-                        node_id,
-                        &output_exprs,
-                        &ir_node.properties,
-                    );
-                    ASTNode::Call {
-                        import_module: "crypto".to_string(),
-                        import_name: "crypto_decode_proof".to_string(),
-                        args: vec![proof_expr],
-                    }
+                    let proof = resolve_constant_proof(ir, node_id, &ir_node.properties)?;
+                    decoded_proofs.insert(node_id, proof);
+                    ASTNode::Nop
                 }
                 "FetchChronoBlock" => {
                     ast.register_import("chrononode", "chrononode_fetch_block");
@@ -778,7 +785,10 @@ impl AST {
             );
 
             let mut outputs = HashMap::new();
-            if ir_node.node_type == "If" || !matches!(&finalized_node, ASTNode::Nop) {
+            if ir_node.node_type == "If"
+                || ir_node.node_type == "DecodeProof"
+                || !matches!(&finalized_node, ASTNode::Nop)
+            {
                 match ir_node.node_type.as_str() {
                     "If" => {
                         let condition_expr = resolve_if_condition_expr(
@@ -844,10 +854,34 @@ impl AST {
                         outputs.insert("result".to_string(), finalized_node.clone());
                     }
                     "DecodeProof" => {
-                        outputs.insert("chain_id".to_string(), finalized_node.clone());
-                        outputs.insert("address".to_string(), finalized_node.clone());
-                        outputs.insert("dormant_since_block".to_string(), finalized_node.clone());
-                        outputs.insert("result".to_string(), finalized_node.clone());
+                        let proof = decoded_proofs.get(&node_id).ok_or_else(|| {
+                            format!("DecodeProof node {} was not decoded", node_id)
+                        })?;
+                        outputs.insert(
+                            "chain_id".to_string(),
+                            guard_expr(
+                                &node_flow_guard,
+                                ASTNode::BytesConst(proof.chain_id.as_bytes().to_vec()),
+                            ),
+                        );
+                        outputs.insert(
+                            "address".to_string(),
+                            guard_expr(
+                                &node_flow_guard,
+                                ASTNode::BytesConst(proof.address.as_bytes().to_vec()),
+                            ),
+                        );
+                        outputs.insert(
+                            "dormant_since_block".to_string(),
+                            guard_expr(
+                                &node_flow_guard,
+                                ASTNode::I64Const(proof.dormant_since_block),
+                            ),
+                        );
+                        outputs.insert(
+                            "result".to_string(),
+                            guard_expr(&node_flow_guard, ASTNode::I64Const(1)),
+                        );
                     }
                     "FetchChronoBlock" => {
                         outputs.insert("block_data".to_string(), finalized_node.clone());
@@ -935,6 +969,139 @@ impl AST {
 impl Default for AST {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Fields decoded from a constant `DecodeProof` `proof_json` property.
+struct DecodedProof {
+    chain_id: String,
+    address: String,
+    dormant_since_block: i64,
+}
+
+enum BytesInputEncoding {
+    /// The property string is used as UTF-8 bytes (matches the simulation node
+    /// for `VerifySignature.message`).
+    Utf8,
+    /// The property string is hex-decoded into bytes (`signature`, `public_key`).
+    Hex,
+}
+
+/// Resolves a byte-typed node input: a connection's output expression when
+/// wired, otherwise a byte constant built from the node property. Missing
+/// properties compile to empty bytes, matching the simulation node defaults.
+fn resolve_bytes_input_expr(
+    port_id: &str,
+    encoding: BytesInputEncoding,
+    ir: &GraphIR,
+    node_id: crate::types::NodeId,
+    output_exprs: &HashMap<crate::types::NodeId, HashMap<String, ASTNode>>,
+    properties: &HashMap<String, serde_json::Value>,
+) -> Result<ASTNode, String> {
+    for conn in &ir.connections {
+        if conn.target == node_id && conn.target_port == port_id {
+            return output_exprs
+                .get(&conn.source)
+                .and_then(|port_map| port_map.get(&conn.source_port))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Input '{}' is connected to a source that produces no value",
+                        port_id
+                    )
+                });
+        }
+    }
+
+    match properties.get(port_id) {
+        None | Some(serde_json::Value::Null) => Ok(ASTNode::BytesConst(Vec::new())),
+        Some(serde_json::Value::String(value)) => match encoding {
+            BytesInputEncoding::Utf8 => Ok(ASTNode::BytesConst(value.as_bytes().to_vec())),
+            BytesInputEncoding::Hex => {
+                let bytes = hex::decode(value).map_err(|e| {
+                    format!(
+                        "VerifySignature input '{}' must be hex-encoded bytes: {}",
+                        port_id, e
+                    )
+                })?;
+                Ok(ASTNode::BytesConst(bytes))
+            }
+        },
+        Some(_) => Err(format!(
+            "VerifySignature input '{}' must be a string property",
+            port_id
+        )),
+    }
+}
+
+/// Decodes a `DecodeProof` node whose `proof_json` is a constant string
+/// property. The proof format matches `DecodeProofNode` in simulation:
+/// string `chain_id`, string `address`, unsigned integer `dormant_since_block`.
+fn resolve_constant_proof(
+    ir: &GraphIR,
+    node_id: crate::types::NodeId,
+    properties: &HashMap<String, serde_json::Value>,
+) -> Result<DecodedProof, String> {
+    if ir
+        .connections
+        .iter()
+        .any(|conn| conn.target == node_id && conn.target_port == "proof_json")
+    {
+        return Err(
+            "DecodeProof proof_json must be a constant string property when compiling for the \
+             baals-wasm-v1 target; runtime proof JSON decoding needs a BaaLS host function. Set \
+             proof_json on the DecodeProof node or run the graph with `simulate --graph`."
+                .to_string(),
+        );
+    }
+
+    let proof_json = properties
+        .get("proof_json")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| {
+            "DecodeProof requires a string property 'proof_json' (DormancyProof JSON) to compile \
+             for the baals-wasm-v1 target"
+                .to_string()
+        })?;
+
+    let decoded: serde_json::Value = serde_json::from_str(proof_json)
+        .map_err(|e| format!("DecodeProof proof_json is not valid JSON: {}", e))?;
+    let chain_id = decoded
+        .get("chain_id")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "DecodeProof proof_json is missing string field 'chain_id'".to_string())?;
+    let address = decoded
+        .get("address")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "DecodeProof proof_json is missing string field 'address'".to_string())?;
+    let dormant_since_block = decoded
+        .get("dormant_since_block")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| {
+            "DecodeProof proof_json is missing integer field 'dormant_since_block'".to_string()
+        })?;
+    let dormant_since_block = i64::try_from(dormant_since_block).map_err(|_| {
+        "DecodeProof 'dormant_since_block' does not fit in a 64-bit signed integer".to_string()
+    })?;
+
+    Ok(DecodedProof {
+        chain_id: chain_id.to_string(),
+        address: address.to_string(),
+        dormant_since_block,
+    })
+}
+
+/// Guards a value expression by a flow condition: 0 (empty bytes for byte
+/// values, false/zero for integers) when the flow is inactive.
+fn guard_expr(guard: &ASTNode, expr: ASTNode) -> ASTNode {
+    if is_always_true_expr(guard) {
+        expr
+    } else {
+        ASTNode::I64IfElse {
+            condition: Box::new(guard.clone()),
+            when_true: Box::new(expr),
+            when_false: Box::new(ASTNode::I64Const(0)),
+        }
     }
 }
 
@@ -1421,7 +1588,221 @@ mod tests {
     }
 
     #[test]
-    fn test_crypto_chrono_resurgence_nodes_compile_to_imported_calls() {
+    fn test_decode_proof_folds_constant_proof_json_into_output_expressions() {
+        let start_id = Uuid::new_v4();
+        let decode_id = Uuid::new_v4();
+        let start = VisualNode::new(start_id, "Start", Position::new(0.0, 0.0))
+            .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]);
+        let decode = VisualNode::new(decode_id, "DecodeProof", Position::new(200.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required()
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("chain_id", "Chain ID", ValueType::String),
+                Port::new("address", "Address", ValueType::String),
+                Port::new("dormant_since_block", "Dormant Since Block", ValueType::Integer),
+            ])
+            .with_property(
+                "proof_json",
+                serde_json::json!(
+                    r#"{"chain_id":"bitcoin-light","address":"bc1qexample","dormant_since_block":800000}"#
+                ),
+            );
+
+        let add_id = Uuid::new_v4();
+        let add = VisualNode::new(add_id, "Add", Position::new(400.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("b", serde_json::json!(1));
+
+        let mut graph = VisualGraph::new("decode-proof");
+        graph.add_node(start);
+        graph.add_node(decode);
+        graph.add_node(add);
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            start_id,
+            "flow_out",
+            decode_id,
+            "flow_in",
+        ));
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            decode_id,
+            "flow_out",
+            add_id,
+            "flow_in",
+        ));
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            decode_id,
+            "dormant_since_block",
+            add_id,
+            "a",
+        ));
+
+        let ir = GraphIR::from_visual_graph(&graph);
+        let ast = AST::from_graph_ir(&ir).unwrap();
+        assert!(ast.imports.is_empty());
+        let decode_node = ast
+            .body
+            .iter()
+            .find(|node| matches!(node, ASTNode::Nop))
+            .expect("DecodeProof lowers to a compile-time fold (Nop)");
+        let _ = decode_node;
+        assert!(
+            ast.body.iter().any(|node| matches!(
+                node,
+                ASTNode::I64BinOp {
+                    op: I64BinOpKind::Add,
+                    left,
+                    right,
+                } if matches!(left.as_ref(), ASTNode::I64Const(800000))
+                    && matches!(right.as_ref(), ASTNode::I64Const(1))
+            )),
+            "decoded dormant_since_block should flow into the Add node: {:?}",
+            ast.body
+        );
+    }
+
+    #[test]
+    fn test_decode_proof_requires_a_constant_proof_json_property() {
+        let start_id = Uuid::new_v4();
+        let decode_id = Uuid::new_v4();
+        let mut graph = VisualGraph::new("decode-proof-missing");
+        graph.add_node(
+            VisualNode::new(start_id, "Start", Position::new(0.0, 0.0))
+                .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]),
+        );
+        graph.add_node(
+            VisualNode::new(decode_id, "DecodeProof", Position::new(200.0, 0.0))
+                .with_inputs(vec![
+                    Port::new("flow_in", "Flow In", ValueType::Flow).required()
+                ])
+                .with_outputs(vec![
+                    Port::new("flow_out", "Flow Out", ValueType::Flow),
+                    Port::new("chain_id", "Chain ID", ValueType::String),
+                ]),
+        );
+        let ir = GraphIR::from_visual_graph(&graph);
+        let err = AST::from_graph_ir(&ir).unwrap_err();
+        assert!(err.contains("proof_json"), "{}", err);
+    }
+
+    #[test]
+    fn test_decode_proof_with_connected_proof_json_is_refused() {
+        let hash_id = Uuid::new_v4();
+        let decode_id = Uuid::new_v4();
+        let mut graph = VisualGraph::new("decode-proof-dynamic");
+        graph.add_node(
+            VisualNode::new(hash_id, "HashSha256", Position::new(0.0, 0.0))
+                .with_outputs(vec![
+                    Port::new("flow_out", "Flow Out", ValueType::Flow),
+                    Port::new("hash", "Hash", ValueType::Bytes),
+                ])
+                .with_property("input", serde_json::json!("payload")),
+        );
+        graph.add_node(
+            VisualNode::new(decode_id, "DecodeProof", Position::new(200.0, 0.0))
+                .with_inputs(vec![
+                    Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                    Port::new("proof_json", "Proof JSON", ValueType::String),
+                ])
+                .with_outputs(vec![
+                    Port::new("flow_out", "Flow Out", ValueType::Flow),
+                    Port::new("chain_id", "Chain ID", ValueType::String),
+                ]),
+        );
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            hash_id,
+            "hash",
+            decode_id,
+            "proof_json",
+        ));
+
+        let ir = GraphIR::from_visual_graph(&graph);
+        let err = AST::from_graph_ir(&ir).unwrap_err();
+        assert!(err.contains("runtime proof JSON decoding"), "{}", err);
+    }
+
+    #[test]
+    fn test_verify_signature_rejects_non_hex_signature_property() {
+        let verify_id = Uuid::new_v4();
+        let mut graph = VisualGraph::new("verify-signature-bad-hex");
+        graph.add_node(
+            VisualNode::new(verify_id, "VerifySignature", Position::new(0.0, 0.0))
+                .with_outputs(vec![
+                    Port::new("flow_out", "Flow Out", ValueType::Flow),
+                    Port::new("result", "Result", ValueType::Boolean),
+                ])
+                .with_property("signature", serde_json::json!("not-hex"))
+                .with_property("public_key", serde_json::json!("aabb")),
+        );
+
+        let ir = GraphIR::from_visual_graph(&graph);
+        let err = AST::from_graph_ir(&ir).unwrap_err();
+        assert!(err.contains("hex-encoded"), "{}", err);
+    }
+
+    #[test]
+    fn test_verify_signature_lowers_to_byte_constants() {
+        let start_id = Uuid::new_v4();
+        let verify_id = Uuid::new_v4();
+        let start = VisualNode::new(start_id, "Start", Position::new(0.0, 0.0))
+            .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]);
+        let verify = VisualNode::new(verify_id, "VerifySignature", Position::new(200.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required()
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Boolean),
+            ])
+            .with_property("message", serde_json::json!("hello"))
+            .with_property("signature", serde_json::json!("00ff"))
+            .with_property("public_key", serde_json::json!("aabb"));
+
+        let mut graph = VisualGraph::new("verify-signature");
+        graph.add_node(start);
+        graph.add_node(verify);
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            start_id,
+            "flow_out",
+            verify_id,
+            "flow_in",
+        ));
+
+        let ir = GraphIR::from_visual_graph(&graph);
+        let ast = AST::from_graph_ir(&ir).unwrap();
+        assert!(ast.imports.is_empty(), "crypto i64 imports are retired");
+        match &ast.body[1] {
+            ASTNode::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                assert!(matches!(message.as_ref(), ASTNode::BytesConst(b) if b == b"hello"));
+                assert!(matches!(signature.as_ref(), ASTNode::BytesConst(b) if b == &[0x00, 0xff]));
+                assert!(
+                    matches!(public_key.as_ref(), ASTNode::BytesConst(b) if b == &[0xaa, 0xbb])
+                );
+            }
+            other => panic!("expected VerifySignature AST node, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_chrono_resurgence_nodes_compile_to_imported_calls() {
         let mut graph = VisualGraph::new("extended-node-families");
         graph.add_node(VisualNode::new(
             Uuid::new_v4(),
@@ -1430,8 +1811,6 @@ mod tests {
         ));
 
         let node_types = [
-            "VerifySignature",
-            "DecodeProof",
             "FetchChronoBlock",
             "FetchCheckpoint",
             "VerifyChronoProof",
@@ -1462,8 +1841,6 @@ mod tests {
             .expect("Crypto/ChronoNode/Resurgence nodes should be compilable");
 
         let expected_imports = [
-            ("crypto".to_string(), "crypto_verify_signature".to_string()),
-            ("crypto".to_string(), "crypto_decode_proof".to_string()),
             (
                 "chrononode".to_string(),
                 "chrononode_fetch_block".to_string(),
