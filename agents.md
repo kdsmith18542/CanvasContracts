@@ -13,6 +13,7 @@ src/
   types.rs              VisualGraph, VisualNode, Connection, ExecutionContext, ABI types
   compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
+  proof.rs              shared DormancyProof JSON parser (DecodeProof node + compiler)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
   core/                 CoreIR v1: typed contract/handler model, deterministic CBOR
                         + SHA-256 hash, executable Rust reference interpreter,
@@ -66,6 +67,10 @@ cargo test --test lean_differential_tests -- --nocapture
 # Per-build Lean checker over canonical CoreIR CBOR
 cargo test --test lean_checker_tests -- --nocapture
 lean/.lake/build/bin/core_cli check core.cbor   # JSON report; exit 0/1
+
+# Hardening: parser/mutation properties and malicious WASM corpus
+cargo test --test hardening_property_tests -- --nocapture
+cargo test --test malicious_wasm_tests -- --nocapture
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
@@ -159,6 +164,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 - The desktop AI panel runs the local rule-based `analyze_patterns` pre-audit
   (advisory, not part of the signed safety report); there is no external LLM
   integration.
+- Signed release artifacts and coverage-guided fuzz targets (cargo-fuzz) are
+  not started; parser/WASM hardening lives in `tests/hardening_property_tests.rs`
+  (proptest + deterministic mutation fuzz) and `tests/malicious_wasm_tests.rs`
+  (hostile WASM corpus against `baals-wasm-v1`).
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

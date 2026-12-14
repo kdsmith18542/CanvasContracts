@@ -17,6 +17,7 @@ pub mod debugger;
 pub mod error;
 pub mod node_packs;
 pub mod nodes;
+pub mod proof;
 pub mod timestamp;
 pub mod tls;
 pub mod types;

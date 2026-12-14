@@ -90,7 +90,7 @@ execute through `GraphExecutor`.
 - `validate_wasm_against_profile(&[u8], &RuntimeProfile) -> CanvasResult<WasmValidationReport>`
   — import whitelist with exact host signatures, required exports (`memory`,
   `main`), memory limits, and forbidden features (WASI, threads, multi-memory,
-  memory64, floats).
+  memory64, floats in bodies/types/locals/globals, start functions).
 - `inspect_wasm`, `print_wat`, `baals_host_function_imports()`.
 
 ## Artifact Pipeline (`canvas_contracts::artifact`)

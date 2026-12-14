@@ -32,13 +32,16 @@ Tauri desktop editor.
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
 | Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
 | DormancyOracle | ✅ Validates, simulates, builds a verified artifact (`tests/golden/dormancy_oracle/`) and deployed to a local BaaLS node: `VerifySignature` calls `env.baals_verify_signature` via byte descriptors, `DecodeProof` folds its constant `proof_json` property, `If` guards `WriteStorage`. ChronoNode, Resurgence and dynamic proof JSON still need BaaLS host functions |
+| Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Signed release artifacts and coverage-guided fuzz targets (e.g. cargo-fuzz) still pending |
 
 ## Verified Commands (2026-12-14, Windows + Linux CI)
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 281 tests passing
+cargo test --jobs 2                 # 298 tests passing
+cargo test --test hardening_property_tests   # proptest + deterministic mutation fuzz
+cargo test --test malicious_wasm_tests       # malicious WASM corpus
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
@@ -188,9 +191,32 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    / labels / `edges`) into `canvas.graph.v1` with deterministic UUIDs for
    `analyze_patterns`, `validate_graph`, `compile_contract` and `debug_start`.
    Verified end-to-end via CDP on the Tauri debug exe.
-9. **Hardening** — property/fuzz tests for graph JSON and proof JSON parsers,
-   malicious WASM corpus, signed release artifacts; every change through a
-   reviewed PR.
+9. 🚧 **Hardening** — property/fuzz and malicious-WASM tests landed:
+   - `src/proof.rs`: shared `parse_dormancy_proof` / `ProofJsonError` used by
+     the `DecodeProof` node and compiler folding (typed errors, object root,
+     strict field types, extra fields ignored).
+   - `tests/hardening_property_tests.rs` (10 tests): proptest roundtrips for
+     graphs (JSON + canonical hash) and proofs; arbitrary JSON values and
+     arbitrary text never panic the graph/proof parsers; every prefix and
+     byte mutation of the fixtures is handled safely; arbitrary byte strings
+     never panic WASM validation; mutated compiled `storage_rw` modules that
+     still pass the profile simulate under bounded fuel without panicking.
+   - `tests/malicious_wasm_tests.rs` (7 tests, ~30 hostile modules): refused
+     modules for garbage/truncated bytes, missing/wrong `main`/`memory`
+     exports, memory without maximum, memory over the node or profile limit,
+     non-whitelisted/WASI/imported-memory imports, wrong host signatures,
+     floats in body operators, signature types, locals and global
+     initializers, shared memory, multi-memory, memory64, start sections and
+     >1 MiB modules; hostile profile-valid modules (infinite loop, wrong
+     result length, unreachable trap, out-of-bounds load, `baals_revert`,
+     unlinked host import) fail closed under fuel.
+   - Validation fixes found by the corpus: float types/locals/global
+     initializers now count toward `float_operator_count`; WASI detection
+     covers `wasi_snapshot_preview1.` and `wasi_unstable.`; start sections are
+     an error in the `baals-wasm-v1` profile (they run on instantiation before
+     `main`).
+   Still pending: signed release artifacts and coverage-guided fuzz targets
+   (e.g. cargo-fuzz); every change through a reviewed PR.
 10. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
