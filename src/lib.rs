@@ -13,6 +13,7 @@ pub mod compiler;
 pub mod config;
 pub mod debugger;
 pub mod error;
+pub mod node_packs;
 pub mod nodes;
 pub mod timestamp;
 pub mod types;
@@ -47,6 +48,9 @@ pub use chrononode::{submit_artifact_bundle, validate_content_hash_format, Archi
 /// Re-export commonly used types
 pub use compiler::Compiler;
 pub use debugger::{DebugConfig, DebugSession, DebuggerUtils};
+pub use node_packs::{
+    resolve_lock_for_graph, NodePackLock, NodePackManifest, NodePackRegistry, RegisteredNodePack,
+};
 pub use nodes::{Node, NodeContext, NodeDefinition, NodeRegistry};
 pub use validation::{
     baals_wasm_v1_profile, inspect_wasm, print_wat, validate_wasm_against_profile, RuntimeProfile,

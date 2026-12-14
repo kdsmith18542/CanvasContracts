@@ -1,0 +1,58 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/resurgence-dormancy",
+  "version": "1.0.0",
+  "description": "Resurgence dormancy scoring, proof generation and oracle result nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "CheckTokenAge",
+      "category": "Resurgence",
+      "gas": 50,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "CheckTokenActivityWindow",
+      "category": "Resurgence",
+      "gas": 100,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "CheckLiquidityDormancy",
+      "category": "Resurgence",
+      "gas": 100,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "CalculateDormancyScore",
+      "category": "Resurgence",
+      "gas": 50,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "NormalizeDeadCoinRisk",
+      "category": "Resurgence",
+      "gas": 30,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "GenerateDormancyProof",
+      "category": "Resurgence",
+      "gas": 200,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "EmitDormancyOracleResult",
+      "category": "Resurgence",
+      "gas": 30,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useParams, Link } from 'react-router-dom'
+import { TauriService, NodePackSummary } from '../services/tauriService'
 
 // 1. Projects Page
 export function ProjectsPage() {
@@ -476,30 +477,115 @@ export function TemplatesPage() {
 
 // 10. Node Packs Page
 export function NodePacksPage() {
+  const [packs, setPacks] = useState<NodePackSummary[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+
+    TauriService.getNodePacks()
+      .then((result) => {
+        if (!cancelled) {
+          setPacks(result)
+          setLoading(false)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err))
+          setLoading(false)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   return (
     <div className="space-y-6 text-left">
       <div>
-        <h1 className="text-3xl font-bold tracking-tight">Custom Node Packs</h1>
-        <p className="text-gray-400 text-sm mt-1">Ecosystem logic packages extending the visual canvas palettes.</p>
+        <h1 className="text-3xl font-bold tracking-tight">Node Packs</h1>
+        <p className="text-gray-400 text-sm mt-1">
+          Official node-pack manifests compiled into the Canvas Contracts node catalogue.
+          Artifact bundles pin the packs they use in <code className="text-gray-300">node-pack.lock</code>.
+        </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4">
-        <div className="bg-gray-800 rounded-xl p-6 border border-gray-700 flex justify-between items-center">
-          <div>
-            <h3 className="text-base font-semibold text-white">ChronoNode Ingestion Pack</h3>
-            <p className="text-sm text-gray-400">Nodes for querying indexer endpoints, Merkle checkpoints, and fetching CAS pointer payloads.</p>
-          </div>
-          <span className="text-xs font-bold px-2 py-1 rounded bg-blue-900/30 text-blue-400 border border-blue-800/20">Installed</span>
+      {loading && (
+        <div className="bg-gray-800 rounded-xl p-6 border border-gray-700 text-sm text-gray-400">
+          Loading node packs from the desktop backend…
         </div>
+      )}
 
-        <div className="bg-gray-800 rounded-xl p-6 border border-gray-700 flex justify-between items-center">
-          <div>
-            <h3 className="text-base font-semibold text-white">CCIP Bridge Node Pack</h3>
-            <p className="text-sm text-gray-400">Nodes for encoding CCIP messaging payloads, target routers mapping, and gas metering.</p>
-          </div>
-          <span className="text-xs font-bold px-2 py-1 rounded bg-blue-900/30 text-blue-400 border border-blue-800/20">Installed</span>
+      {error && (
+        <div className="bg-red-900/20 rounded-xl p-6 border border-red-800/40 text-sm text-red-300">
+          <p className="font-semibold mb-1">Could not load node packs</p>
+          <p className="text-red-400/90 break-words">{error}</p>
+          <p className="text-gray-400 mt-2">
+            Node packs are served by the Rust backend. Run the desktop app with{' '}
+            <code className="text-gray-300">npm run tauri dev</code> from the frontend directory.
+          </p>
         </div>
-      </div>
+      )}
+
+      {!loading && !error && (
+        <div className="grid grid-cols-1 gap-4">
+          {packs.map((pack) => (
+            <div key={pack.name} className="bg-gray-800 rounded-xl p-6 border border-gray-700">
+              <div className="flex justify-between items-start gap-4 mb-2">
+                <div>
+                  <h3 className="text-base font-semibold text-white">
+                    {pack.name}{' '}
+                    <span className="text-xs font-normal text-gray-400">v{pack.version}</span>
+                  </h3>
+                  <p className="text-sm text-gray-400 mt-1">{pack.description}</p>
+                </div>
+                <span className="text-xs font-bold px-2 py-1 rounded bg-blue-900/30 text-blue-400 border border-blue-800/20 whitespace-nowrap">
+                  {pack.nodes.length} nodes
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 mt-3">
+                {pack.nodes.map((node) => (
+                  <span
+                    key={node}
+                    className="text-xs px-2 py-0.5 rounded bg-gray-900/70 text-gray-200 border border-gray-700"
+                  >
+                    {node}
+                  </span>
+                ))}
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-2 text-xs text-gray-400">
+                <div>
+                  <span className="text-gray-500">Security: </span>
+                  {pack.security.read_only_nodes} read-only, {pack.security.state_changing_nodes} state-changing
+                </div>
+                <div>
+                  <span className="text-gray-500">Auth guard required: </span>
+                  {pack.security.nodes_requiring_auth_guard.length > 0
+                    ? pack.security.nodes_requiring_auth_guard.join(', ')
+                    : 'none'}
+                </div>
+                <div>
+                  <span className="text-gray-500">Host imports: </span>
+                  {pack.security.host_imports.length > 0
+                    ? pack.security.host_imports.join(', ')
+                    : 'none'}
+                </div>
+              </div>
+
+              {pack.manifest_hash && (
+                <p className="mt-3 text-[11px] text-gray-500 font-mono break-all">
+                  manifest {pack.manifest_hash}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

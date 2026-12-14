@@ -1,350 +1,106 @@
 # Visual Editor Guide
 
-> **Note:** This is a user-facing guide describing the intended UX. Some node types listed (Switch, Loop, Get Sender, Call Contract, Revert, Pause) are aspirational and not yet implemented. The actual node palette has 14 types: Start, End, If, Add/Sub/Mul/Div, And/Or/Not, ReadStorage, WriteStorage, VerifySignature, DecodeProof. See [plan.md](../../plan.md) for current capabilities.
+> **Current scope:** The desktop editor is a React + `@xyflow/react` canvas in a
+> Tauri 1.8 shell. It exposes all **39 built-in node types** (see
+> [Node Types](node-types.md)). Nodes that the BaaLS WASM backend cannot lower
+> yet still edit, validate and simulate, but `Compile` / artifact build will
+> refuse them with an explanatory error. See [plan.md](../../plan.md) for exact
+> capability status.
 
-The Canvas Contracts Visual Editor is the heart of the platform, providing an intuitive drag-and-drop interface for building smart contracts. This guide covers all aspects of the editor interface and workflow.
-
-## Editor Overview
-
-The visual editor consists of several key areas:
+## Layout
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                           Toolbar                               │
-├─────────────┬─────────────────────────────────────┬─────────────┤
-│             │                                     │             │
-│   Node      │                                     │  Properties │
-│  Palette    │           Canvas Area               │   Panel     │
-│             │                                     │             │
-│             │                                     │             │
-├─────────────┴─────────────────────────────────────┴─────────────┤
-│                        Status Bar                               │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────── Toolbar ────────────────────────────────┐
+│ Canvas Contracts  [Registry] [Marketplace] [Custom Node] [AI Assistant] │
+│ [Debug] [Monitor] [History] [Proofs] [Audit] [Validate] [Simulate]      │
+│ [Compile] [Deploy] [Save] [Load] [Settings]                             │
+├──────────────┬───────────────────────────────┬──────────────────────────┤
+│ Node Palette │          Canvas               │ Side panel / Properties  │
+│ (39 nodes,   │  drag nodes, connect ports,   │ AI, Debug, Monitor,      │
+│  grouped by  │  pan/zoom, minimap, gas       │ History, Proofs, Audit   │
+│  category)   │  heatmap toggle               │ or selected node props   │
+└──────────────┴───────────────────────────────┴──────────────────────────┘
 ```
 
 ### Toolbar
 
-The toolbar provides quick access to common actions:
-
-- **New Project**: Create a new contract project
-- **Open**: Load an existing project
-- **Save**: Save the current project
-- **Validate**: Check contract for errors
-- **Test**: Run contract simulation
-- **Deploy**: Deploy to blockchain
-- **AI Assistant**: Open AI analysis panel
-- **Debug**: Start debugging session
-- **Settings**: Configure editor preferences
+| Control | Action |
+|---------|--------|
+| **Registry** | Opens the registry layout (`/canvas/projects`) with Projects, Templates, Node Packs and BaaLS Explorer navigation |
+| **Marketplace** | Toggles the sample marketplace view |
+| **Custom Node** | Opens the custom-node creator dialog |
+| **AI Assistant / Debug / Monitor / History / Proofs / Audit** | Toggle the corresponding right-hand panel (`AI` is still a placeholder frontend that expects a future backend command) |
+| **Validate** | Calls Tauri `validate_graph` for the current graph |
+| **Simulate** | Calls Tauri `compile_contract` and reports WASM size/gas estimate |
+| **Compile** | Compiles the graph via Tauri `compile_contract` and reports success/errors |
+| **Deploy** | Prompts for a private key, compiles if needed and calls Tauri `deploy_contract` |
+| **Save / Load** | Persist/restore the project through `ProjectService` |
+| **Settings** | Placeholder button |
 
 ### Node Palette
 
-The node palette contains all available node types, organized by category:
+Nodes are grouped by category (Control, Logic, Arithmetic, State, Crypto, BaaLS
+Runtime, ChronoNode, Resurgence). Drag a node onto the canvas to add it; each
+entry shows the node name and a short description. See
+[Node Types](node-types.md) for all 39 nodes, gas costs and BaaLS support.
 
-#### Logic Nodes
-- **If**: Conditional branching
-- **Switch**: Multi-way branching
-- **Loop**: Iteration control
-- **And/Or/Not**: Boolean operations
+### Canvas
 
-#### State Nodes
-- **Read Storage**: Retrieve data from storage
-- **Write Storage**: Store data
-- **Initialize State**: Set initial values
-
-#### Arithmetic Nodes
-- **Add/Subtract/Multiply/Divide**: Basic math operations
-- **Modulo**: Remainder operation
-- **Power**: Exponentiation
-
-#### External Nodes
-- **Call Contract**: Interact with other contracts
-- **Emit Event**: Broadcast events
-- **Get Sender**: Get transaction sender
-
-#### Control Nodes
-- **Start**: Contract entry point
-- **End**: Contract exit point
-- **Revert**: Abort execution
-- **Pause**: Suspend execution
-
-#### Custom Nodes
-- **Code Node**: Write custom logic
-- **WASM Node**: Import compiled modules
-- **Composite Node**: Reusable sub-graphs
-
-### Canvas Area
-
-The canvas is the main workspace where you build your contract:
-
-#### Navigation
-- **Pan**: Click and drag empty areas
-- **Zoom**: Use mouse wheel or zoom controls
-- **Fit to Screen**: Auto-arrange all nodes
-- **Mini-map**: Overview of entire graph
-
-#### Node Operations
-- **Add Node**: Drag from palette to canvas
-- **Move Node**: Click and drag node
-- **Resize Node**: Drag node corners
-- **Delete Node**: Select and press Delete
-- **Duplicate Node**: Ctrl+D or right-click menu
-
-#### Connection Operations
-- **Create Connection**: Drag from output to input port
-- **Delete Connection**: Select and press Delete
-- **Reroute Connection**: Drag connection handles
-- **Validate Connection**: System highlights valid/invalid connections
+- Drag from an output port to a compatible input port to connect nodes.
+- Select a node to open the **Properties Panel** and edit its properties.
+- Pan/zoom controls and a minimap sit in the bottom corners; the **Gas Heatmap
+  Visualizer** toggle overlays gas cost by node.
 
 ### Properties Panel
 
-The properties panel shows configuration options for the selected node:
-
-#### Common Properties
-- **Node ID**: Unique identifier
-- **Node Type**: Type of operation
-- **Description**: Human-readable description
-- **Enabled**: Toggle node execution
-
-#### Type-Specific Properties
-- **If Node**: Condition expression
-- **Storage Node**: Key and value
-- **Event Node**: Event name and data
-- **Code Node**: Source code editor
+Shows selected node metadata and editable properties. Changes update the graph
+store (`useCanvasStore`) and participate in undo/redo.
 
 ## Workflow
 
-### 1. Project Setup
+1. **Build** — add nodes and configure properties (for example `WriteStorage`
+   key/value or `If` condition). Connect `flow_out` to `flow_in` along the
+   execution path.
+2. **Validate** — toolbar **Validate** or `canvas-contracts validate --input
+   graph.json`. Checks required inputs, port types, cycles and reachability.
+3. **Simulate** — toolbar **Simulate** or `canvas-contracts simulate --graph
+   graph.json` runs the graph executor and prints a step/gas trace. Use the
+   Debug panel for breakpoint-style stepping (see [Debugging](debugging.md)).
+4. **Compile** — toolbar **Compile** or `canvas-contracts compile --input
+   graph.json --output out.wasm`. Only `baals-wasm-v1`-compatible nodes succeed.
+5. **Artifact & Deploy** — for verifiable deploys use the CLI `artifact
+   build/sign/verify` then `deploy --manifest ...` (see
+   [Deployment](../deployment/README.md) and the [CLI reference](../reference/cli.md)).
+   For local iteration against an explicit mock node, set
+   `baals.node_url = "mock"` (mock results are never written as receipts).
 
-1. **Create New Project**
-   - Click "New Project" in toolbar
-   - Choose template (Blank, ERC-20, Voting, etc.)
-   - Set project name and description
-   - Click "Create"
+## Keyboard & Mouse
 
-2. **Project Structure**
-   ```
-   MyContract/
-   ├── contract.json      # Contract definition
-   ├── nodes/            # Custom node definitions
-   ├── tests/            # Test cases
-   └── deployments/      # Deployment configurations
-   ```
+| Input | Action |
+|-------|--------|
+| `Ctrl+Z` | Undo |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
+| Drag node | Move |
+| Drag port → port | Create connection |
+| Click node | Select and open Properties |
+| Mouse wheel | Zoom canvas |
+| Drag canvas | Pan |
 
-### 2. Building the Contract
+## Security Notes
 
-1. **Add Entry Point**
-   - Drag "Start" node to canvas
-   - Configure input parameters
-   - Set validation rules
-
-2. **Add Logic Nodes**
-   - Connect nodes to create flow
-   - Configure conditions and operations
-   - Use AI Assistant for suggestions
-
-3. **Add State Operations**
-   - Read/write storage as needed
-   - Initialize state variables
-   - Handle data persistence
-
-4. **Add Exit Points**
-   - Connect to "End" nodes
-   - Set return values
-   - Handle error cases
-
-### 3. Validation and Testing
-
-1. **Real-time Validation**
-   - System checks connections
-   - Validates data types
-   - Identifies cycles and dead code
-
-2. **Contract Testing**
-   - Set test inputs
-   - Run simulation
-   - Review execution trace
-   - Check gas usage
-
-3. **AI Analysis**
-   - Pattern recognition
-   - Security analysis
-   - Optimization suggestions
-
-### 4. Deployment
-
-1. **Deployment Configuration**
-   - Set target blockchain
-   - Configure gas limits
-   - Set deployment parameters
-
-2. **Deploy Contract**
-   - Compile to WASM
-   - Deploy to network
-   - Get contract address
-
-## Advanced Features
-
-### AI Assistant Integration
-
-The AI Assistant provides intelligent guidance:
-
-1. **Pattern Recognition**
-   - Identifies ERC-20, ERC-721 patterns
-   - Detects voting, escrow, auction contracts
-   - Suggests missing components
-
-2. **Security Analysis**
-   - Checks for common vulnerabilities
-   - Validates access controls
-   - Identifies reentrancy risks
-
-3. **Optimization Suggestions**
-   - Gas usage optimization
-   - Performance improvements
-   - Code simplification
-
-### Debugging
-
-Advanced debugging capabilities:
-
-1. **Execution Tracing**
-   - Step-through execution
-   - Variable inspection
-   - Call stack viewing
-
-2. **Breakpoints**
-   - Set breakpoints on nodes
-   - Conditional breakpoints
-   - Performance profiling
-
-3. **State Inspection**
-   - View storage state
-   - Monitor variable values
-   - Track gas consumption
-
-### Custom Nodes
-
-Extend the platform with custom functionality:
-
-1. **Code Nodes**
-   - Write Rust/Go/AssemblyScript
-   - Compile to WASM
-   - Integrate with canvas
-
-2. **WASM Nodes**
-   - Import compiled modules
-   - Define input/output ports
-   - Configure parameters
-
-3. **Composite Nodes**
-   - Create reusable sub-graphs
-   - Package as custom nodes
-   - Share via marketplace
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| Ctrl+N | New Project |
-| Ctrl+O | Open Project |
-| Ctrl+S | Save Project |
-| Ctrl+Z | Undo |
-| Ctrl+Y | Redo |
-| Ctrl+D | Duplicate Node |
-| Delete | Delete Selected |
-| Ctrl+A | Select All |
-| Ctrl+F | Find Nodes |
-| Ctrl+Shift+F | Find and Replace |
-| F5 | Run Test |
-| F9 | Toggle Breakpoint |
-| F10 | Step Over |
-| F11 | Step Into |
-
-## Mouse Controls
-
-| Action | Description |
-|--------|-------------|
-| Left Click | Select node/connection |
-| Left Drag | Move node/pan canvas |
-| Right Click | Context menu |
-| Mouse Wheel | Zoom in/out |
-| Ctrl+Left Drag | Create connection |
-| Shift+Left Click | Multi-select |
-
-## Best Practices
-
-### Node Organization
-
-1. **Logical Flow**
-   - Arrange nodes from top to bottom
-   - Group related operations
-   - Use clear naming conventions
-
-2. **Visual Clarity**
-   - Avoid crossing connections
-   - Use consistent spacing
-   - Color-code by node type
-
-3. **Modularity**
-   - Break complex logic into sub-graphs
-   - Create reusable components
-   - Use composite nodes
-
-### Performance
-
-1. **Efficient Design**
-   - Minimize storage operations
-   - Optimize loop structures
-   - Use appropriate data types
-
-2. **Gas Optimization**
-   - Batch operations when possible
-   - Cache frequently used values
-   - Avoid unnecessary computations
-
-### Security
-
-1. **Access Control**
-   - Validate all inputs
-   - Check permissions
-   - Use secure patterns
-
-2. **Error Handling**
-   - Handle all error cases
-   - Provide meaningful messages
-   - Graceful degradation
-
-## Troubleshooting
-
-### Common Issues
-
-**Nodes won't connect**
-- Check port types match
-- Verify node is enabled
-- Clear connection cache
-
-**Validation errors**
-- Review error messages
-- Check data types
-- Verify required inputs
-
-**Performance issues**
-- Optimize node placement
-- Reduce connection complexity
-- Use efficient algorithms
-
-### Getting Help
-
-- **Documentation**: Check relevant guides
-- **AI Assistant**: Use built-in help
-- **Community**: Ask in Discord
-- **Issues**: Report on GitHub
+- Editing controls expose configuration, not runtime policy enforcement; add an
+  explicit auth guard (for example `VerifySignature` + `If`) before state
+  changes in production contracts.
+- The **Deploy** dialog prompts for a private key in the UI; prefer the CLI
+  `deploy --manifest ... --key <file> --trusted-signers <file>` flow for real
+  deployments so keys stay in files and signatures are enforced.
+- Mock deployments never update receipts; only verified artifacts deploy to a
+  real BaaLS node.
 
 ## Next Steps
 
-Now that you're familiar with the visual editor:
-
-- **[Node Types](node-types.md)**: Detailed node reference
-- **[Custom Nodes](custom-nodes.md)**: Creating custom functionality
-- **[Debugging](debugging.md)**: Advanced debugging techniques
-- **[Deployment](deployment/README.md)**: Production deployment 
+- [Node Types](node-types.md) — full reference, gas and BaaLS support
+- [Custom Nodes](custom-nodes.md) — custom node builder and limitations
+- [Debugging](debugging.md) — simulation traces and debugger API/panel
+- [Deployment](../deployment/README.md) — verifiable artifact workflow
+- [Registry & Node Packs](../reference/node-packs.md)

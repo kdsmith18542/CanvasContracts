@@ -1,240 +1,129 @@
 # Quick Start Guide
 
-> **Note:** Some features described (AI Assistant, Switch/Loop node types, Kubernetes deployment) are aspirational. The core flow — build graph, validate, compile, simulate, deploy — is fully implemented. See [plan.md](../../plan.md) for current capabilities.
-
-Get up and running with Canvas Contracts in minutes! This guide will walk you through installing the platform and creating your first visual smart contract.
+Get from a clone to a validated, compiled, verifiable contract and the desktop
+editor. For exact capability status see [plan.md](../../plan.md).
 
 ## Prerequisites
 
-Before you begin, make sure you have the following installed:
+- **Rust** stable (MSVC toolchain on Windows)
+- **Node.js** 18+ and npm
+- **Git**
+- On Windows: Visual Studio Build Tools (MSVC + Windows SDK), WebView2 runtime,
+  and PowerShell execution policy allowing `npm.ps1` (`Set-ExecutionPolicy
+  -Scope CurrentUser RemoteSigned`, or use `npm.cmd`)
 
-- **Rust** (1.70 or later): [Install Rust](https://rustup.rs/)
-- **Node.js** (18 or later): [Install Node.js](https://nodejs.org/)
-- **Git**: [Install Git](https://git-scm.com/)
+`wasm-pack` and the `wasmtime` CLI are not required: `contracts/` has no crate
+to build and wasmtime is embedded in the backend.
 
-## Installation
-
-### Option 1: Clone and Build
-
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/kdsmith18542/CanvasContracts
-   cd CanvasContracts
-   ```
-
-2. **Install dependencies and build**
-   ```bash
-   make install
-   ```
-
-3. **Verify installation**
-   ```bash
-   canvas-contracts --version
-   ```
-
-### Option 2: Using Cargo
+## Install & Verify
 
 ```bash
-cargo install canvas-contracts
+git clone https://github.com/kdsmith18542/CanvasContracts.git
+cd CanvasContracts
+
+cargo build
+cargo test --jobs 2
+
+cd frontend
+npm ci
+npm run build
 ```
 
-## Starting the Visual Editor
-
-Launch the Canvas Contracts visual editor:
+## CLI Tour
 
 ```bash
-canvas-contracts editor
+# Validate and simulate a graph without compiling
+cargo run -- validate --input tests/fixtures/simple_arithmetic.json
+cargo run -- simulate --graph tests/fixtures/storage_rw.json
+
+# Compile to baals-wasm-v1 WASM
+cargo run -- compile --input tests/fixtures/storage_rw.json --output out.wasm
+
+# Build a verifiable artifact bundle
+cargo run -- artifact build --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW
+
+# Inspect the pinned node packs for a graph
+cargo run -- nodepack lock --input tests/fixtures/storage_rw.json
+cargo run -- nodepack list --json
+
+# Validate WASM against the runtime profile and inspect the WIT package
+cargo run -- wasm validate --wasm dist/contracts/StorageRW/contract.wasm
+cargo run -- wit validate --wit dist/contracts/StorageRW/wit
+
+# Hybrid signing + trust-policy verification
+cargo run -- artifact keygen --name release --out-dir keys
+cargo run -- artifact sign --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+cargo run -- artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --trusted-signers keys/signer.json
 ```
 
-This will open the Tauri-based desktop application with the visual contract editor.
+`cargo run --` can be replaced with `./target/debug/canvas-contracts` after
+building, or `cargo install --path .` to put `canvas-contracts` on `PATH`.
 
-## Creating Your First Contract
+## Start the Visual Editor
 
-### Step 1: Create a New Project
+```bash
+cd frontend
+npm run tauri dev
+```
 
-1. Click **"New Project"** in the welcome screen
-2. Select **"Blank Canvas"** template
-3. Name your project (e.g., "My First Contract")
-4. Click **"Create"**
+This starts Vite on `http://localhost:1420` and opens the Tauri desktop window.
+Use the **Registry** toolbar button to reach the Projects/Templates/Node Packs
+pages. For browser-only UI development run `npm run dev` in `frontend/` (Tauri
+commands such as deploy/compile will not be available there).
 
-### Step 2: Add Nodes to the Canvas
+> `canvas-contracts editor` is currently a placeholder that only logs a message;
+> use the frontend dev/Tauri commands above.
 
-1. **Start Node**: Drag a "Start" node from the palette to the canvas
-2. **Logic Node**: Add an "If" node for conditional logic
-3. **State Node**: Add a "Write Storage" node for data persistence
-4. **End Node**: Add an "End" node to complete the flow
+## Your First Contract
 
-### Step 3: Connect the Nodes
+1. Add a **Start** node, an **Add** (or **WriteStorage**) node and an **End**
+   node to the canvas.
+2. Connect `flow_out` of Start to `flow_in` of Add, then Add to End.
+3. Set inputs or properties in the Properties Panel.
+4. Click **Validate**, then **Compile** (or run the CLI `compile` command).
+5. Build an artifact bundle and verify it before deploying.
 
-1. Click and drag from the output port of one node to the input port of another
-2. The system will highlight valid connections
-3. Connect your nodes to create the execution flow
+Only graphs using nodes with `baals-wasm-v1` host support compile today (core
+logic/arithmetic, storage, runtime context, events, revert, SHA-256). Nodes for
+signature verification, proof decoding, ChronoNode, Resurgence, cross-contract
+calls and value transfer can still be simulated with
+`simulate --graph`. See [Node Types](../user-guide/node-types.md).
 
-### Step 4: Configure Node Properties
+## Deploying
 
-1. Select a node to open the properties panel
-2. Configure the node's behavior:
-   - **If Node**: Set the condition (e.g., "input > 100")
-   - **Write Storage Node**: Set the key and value
-   - **End Node**: Set the return value
+```bash
+# Local BaaLS node (default API port 18080); see docs/reference/ecosystem-endpoints.md
+cargo run -- deploy --manifest dist/contracts/StorageRW/canvas.contract.json \
+  --key deployer.key --trusted-signers keys/signer.json
 
-### Step 5: Validate Your Contract
+# Archive the bundle with ChronoNode
+cargo run -- archive submit --bundle StorageRW.canvasbundle.tar.zst \
+  --chrononode-url https://chrono.resurge.cc \
+  --manifest dist/contracts/StorageRW/canvas.contract.json
+```
 
-1. Click the **"Validate"** button in the toolbar
-2. Review any warnings or errors
-3. Fix issues as needed
-
-### Step 6: Test Your Contract
-
-1. Click the **"Test"** button
-2. Set input values in the test panel
-3. Run the simulation
-4. Review the execution trace and results
-
-### Step 7: Deploy Your Contract
-
-1. Click the **"Deploy"** button
-2. Choose your deployment target (local BaaLS node)
-3. Review the deployment configuration
-4. Click **"Deploy"** to publish your contract
-
-## Example: Simple Voting Contract
-
-Let's create a basic voting contract to demonstrate the platform:
-
-### Contract Logic
-
-1. **Start**: Initialize the contract
-2. **Get Sender**: Get the caller's address
-3. **Check Balance**: Verify the caller has voting tokens
-4. **If**: Check if they've already voted
-5. **Write Storage**: Record the vote
-6. **Emit Event**: Notify about the vote
-7. **End**: Return success
-
-### Step-by-Step Creation
-
-1. **Add Start Node**
-   - Drag "Start" node to canvas
-   - Position at top center
-
-2. **Add Get Sender Node**
-   - Drag "Get Sender" node below Start
-   - Connect Start output to Get Sender input
-
-3. **Add Check Balance Node**
-   - Drag "Read Storage" node
-   - Configure to check voting balance
-   - Connect Get Sender to Check Balance
-
-4. **Add If Node**
-   - Drag "If" node
-   - Set condition: "balance > 0 AND !hasVoted"
-   - Connect Check Balance to If
-
-5. **Add Write Storage Node (True Path)**
-   - Drag "Write Storage" node
-   - Configure to record the vote
-   - Connect If "true" output to Write Storage
-
-6. **Add Emit Event Node**
-   - Drag "Emit Event" node
-   - Configure event: "VoteCast"
-   - Connect Write Storage to Emit Event
-
-7. **Add End Node**
-   - Drag "End" node
-   - Connect Emit Event to End
-
-8. **Add Error Path**
-   - Drag another "End" node
-   - Connect If "false" output to this End
-   - Set return value to error message
-
-### Testing the Contract
-
-1. **Set Test Inputs**
-   ```json
-   {
-     "sender": "0x1234...",
-     "vote": "yes"
-   }
-   ```
-
-2. **Run Simulation**
-   - Click "Test" button
-   - Review execution trace
-   - Check storage changes
-   - Verify events emitted
-
-3. **Deploy**
-   - Click "Deploy" button
-   - Choose local BaaLS node
-   - Confirm deployment
-
-## Using the AI Assistant
-
-The AI Assistant provides intelligent suggestions:
-
-1. **Pattern Recognition**: Identifies common contract patterns
-2. **Security Analysis**: Detects potential vulnerabilities
-3. **Optimization**: Suggests gas-saving improvements
-4. **Node Recommendations**: Suggests next nodes based on context
-
-### Accessing AI Features
-
-1. Click the **"AI Assistant"** button in the toolbar
-2. Review the analysis tabs:
-   - **Patterns**: Recognized contract patterns
-   - **Issues**: Security and optimization issues
-   - **Suggestions**: Recommended improvements
-
-## Next Steps
-
-Now that you've created your first contract, explore:
-
-- **[Node Types](user-guide/node-types.md)**: Learn about all available nodes
-- **[Custom Nodes](user-guide/custom-nodes.md)**: Create your own node types
-- **[Debugging](user-guide/debugging.md)**: Advanced debugging techniques
-- **[Deployment](deployment/README.md)**: Production deployment strategies
+The in-memory mock BaaLS is used only when `baals.node_url = "mock"` or
+`development.mock_baals = true`; mock deployments are never written as
+receipts.
 
 ## Troubleshooting
 
-### Common Issues
+- **Initial Rust build is slow** — wasmtime takes a few minutes on 4-core
+  machines. Use `cargo test --jobs 2` / `cargo clippy --jobs 2 ...` to keep the
+  machine responsive.
+- **`npm` blocked in PowerShell** — set the CurrentUser execution policy to
+  `RemoteSigned` or call `npm.cmd`.
+- **Golden artifact hash mismatch on Windows** — ensure Git checked out LF line
+  endings; `.gitattributes` enforces `* text=auto eol=lf`. Run
+  `git add --renormalize .` after changing it.
 
-**Editor won't start**
-```bash
-# Check if all dependencies are installed
-make check-deps
+## Next Steps
 
-# Rebuild the project
-make clean && make build
-```
-
-**Compilation errors**
-- Check node connections are valid
-- Verify all required inputs are connected
-- Review error messages in the validation panel
-
-**Deployment fails**
-- Ensure BaaLS node is running
-- Check network connectivity
-- Verify contract validation passes
-
-### Getting Help
-
-- **Documentation**: Check the relevant guides
-- **Issues**: [GitHub Issues](https://github.com/kdsmith18542/CanvasContracts/issues)
-- **Community**: [Discord Server](https://discord.gg/canvascontracts)
-
-## What's Next?
-
-Congratulations! You've successfully created and deployed your first visual smart contract. The platform offers many advanced features:
-
-- **Advanced Patterns**: Complex contract architectures
-- **Custom Nodes**: Extend the platform with your own logic
-- **Production Deployment**: Blue-green deployments and canary releases
-- **Monitoring**: Comprehensive metrics and alerting
-- **SDK**: Integrate with your own applications
-
-Ready to explore more? Check out the [User Guide](user-guide/visual-editor.md) for detailed information about all features. 
+- [Visual Editor](../user-guide/visual-editor.md)
+- [Node Types](../user-guide/node-types.md)
+- [CLI Reference](../reference/cli.md)
+- [Node Packs](../reference/node-packs.md)
+- [Ecosystem Endpoints & Live Testnet](../reference/ecosystem-endpoints.md)
+- [Deployment Guide](../deployment/README.md)

@@ -1,0 +1,79 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/core",
+  "version": "1.0.0",
+  "description": "Core control-flow, logic and integer arithmetic nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "Start",
+      "category": "Control Flow",
+      "gas": 0,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "End",
+      "category": "Control Flow",
+      "gas": 0,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "If",
+      "category": "Logic",
+      "gas": 10,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "And",
+      "category": "Logic",
+      "gas": 5,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Or",
+      "category": "Logic",
+      "gas": 5,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Not",
+      "category": "Logic",
+      "gas": 3,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Add",
+      "category": "Arithmetic",
+      "gas": 3,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Subtract",
+      "category": "Arithmetic",
+      "gas": 3,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Multiply",
+      "category": "Arithmetic",
+      "gas": 5,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "Divide",
+      "category": "Arithmetic",
+      "gas": 5,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}

@@ -73,6 +73,14 @@ const BAALS_HOST_FUNCTIONS: &[(&str, &[HostVal], &[HostVal])] = {
     ]
 };
 
+/// Import labels (`env.<function>`) of the host functions a BaaLS node links.
+pub fn baals_host_function_imports() -> Vec<String> {
+    BAALS_HOST_FUNCTIONS
+        .iter()
+        .map(|(name, _, _)| format!("env.{}", name))
+        .collect()
+}
+
 /// Largest memory maximum (in 64 KiB pages) a BaaLS node accepts.
 const BAALS_NODE_MAX_MEMORY_PAGES: u64 = 4096;
 

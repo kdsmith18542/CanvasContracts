@@ -1,0 +1,124 @@
+# Contributor & Agent Quick Reference
+
+Short, current orientation for working in this repository. For product status
+see [`plan.md`](plan.md); for direction see the
+[CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) and
+[language core design](docs/plan/LANGUAGE_CORE_DESIGN.md); for user-facing
+commands see [`docs/reference/cli.md`](docs/reference/cli.md).
+
+## Repository Map
+
+```
+src/
+  types.rs              VisualGraph, VisualNode, Connection, ExecutionContext, ABI types
+  compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
+  nodes/                39 built-in NodeDefinitions + implementations, custom node registry
+  node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
+  artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing
+  abi/                  WIT package generation/validation/hashing
+  wasm/                 wasmtime runtime, fuel metering, BaaLS env host functions
+  baals/                BaalsClient trait, MockBaalsClient, HttpBaalsClient
+  adapter/              LedgerAdapter, ChronoNode client + mocks
+  chrononode/           POST /v1/artifacts submit + content-hash validation
+  validation/           baals-wasm-v1 profile, import/export whitelist, WAT/inspect
+  debugger/             DebugSession, breakpoints, trace, performance analysis
+  ai/ deployment/ monitoring/ sdk/ marketplace/ community/ optimization/
+                        library modules with unit tests (no CLI subcommands yet)
+  main.rs               clap CLI
+frontend/               React + Vite + Tailwind + @xyflow/react
+frontend/src-tauri/     Tauri 1.8 desktop shell (invoke handlers)
+node-packs/             Official node-pack manifests (embedded via include_str!)
+wit/baals-contract-v1/  Canonical WIT ABI files (LF only; hashed byte-for-byte)
+docs/                   Guides, specs, reference docs
+tests/                  Integration tests + fixtures + golden artifact hashes
+```
+
+## Build / Test / Run
+
+```bash
+cargo build
+cargo test --jobs 2
+cargo fmt --all -- --check
+cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
+
+cd frontend
+npm ci
+npm run build            # tsc + vite production build
+npm run tauri dev        # desktop app (Vite on :1420 + Tauri debug build)
+```
+
+Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
+`--jobs 2` to keep the desktop responsive. For the Tauri crate, reuse the root
+target dir with `CARGO_TARGET_DIR=<repo>/target` to avoid rebuilding wasmtime
+and the library.
+
+### Windows
+
+Prerequisites: Rust MSVC toolchain, Visual Studio Build Tools (MSVC + Windows
+SDK), WebView2 runtime, Node.js, Git, and `gh` (optional). If PowerShell blocks
+`npm.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` or use
+`npm.cmd`. Text files are checked out LF through `.gitattributes`; don't commit
+CRLF changes to WIT files or golden fixtures.
+
+## CLI Cheat Sheet
+
+```bash
+canvas-contracts validate --input tests/fixtures/simple_arithmetic.json
+canvas-contracts simulate --graph tests/fixtures/dormancy_oracle.json
+canvas-contracts compile --input tests/fixtures/simple_arithmetic.json --output out.wasm
+canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dist/StorageRW
+canvas-contracts artifact verify --manifest dist/StorageRW/canvas.contract.json
+canvas-contracts nodepack list --json
+canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json
+canvas-contracts wasm validate --wasm dist/StorageRW/contract.wasm
+canvas-contracts wit validate --wit dist/StorageRW/wit
+```
+
+`artifact keygen` writes private keys as hex seeds; `artifact sign` supports
+`--key-file`/`--key-env` and `--pq-key-file`/`--pq-key-env`; `--classical-only`
+signatures never satisfy `--trusted-signers`.
+
+## Invariants & Conventions
+
+- **WASM ABI** is fixed by `baals-wasm-v1`: only `env.baals_*` host imports,
+  exports `memory` and `main(i32, i32) -> i32`. Nodes without a host function
+  (VerifySignature, DecodeProof, ChronoNode, Resurgence, CallContract,
+  TransferValue) validate/simulate but are refused by compiler/artifact build.
+- **Hashing**: canonical JSON sorts object keys recursively (`artifact::hash`);
+  WIT source files/hashes are LF-normalized; do not add path- or
+  platform-dependent data to hashed artifacts.
+- **Node packs**: every built-in node must belong to exactly one official pack;
+  packs must match compiler category and gas cost and only use real BaaLS host
+  imports. Update `node-packs/*.json` + `OFFICIAL_NODE_PACKS` together; tests
+  enforce coverage and the golden `node_pack_lock_hash` may change intentionally.
+- **Signing payload** excludes `signatures`, `deployment`, `archive`; deploy and
+  archive receipts don't invalidate signatures.
+- **Mock BaaLS** is only active when explicitly configured; never write mock
+  results into manifests as receipts.
+- **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test
+  artifact_golden_tests` regenerates hashes; review the diff.
+- **Frontend hooks**: keep route-level components separate when they use
+  different hook sets (React hook-order rule). `EditorApp` and `RegistryLayout`
+  in `App.tsx` are separate for this reason.
+- **Windows line endings**: `.gitattributes` enforces `* text=auto eol=lf`.
+
+## Testing the Desktop App
+
+`npm run tauri dev` from `frontend/` builds `frontend/src-tauri` and opens the
+window. WebView content is not exposed through Windows UI Automation by default;
+for automated checks, launch with
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` and attach
+via CDP to `http://127.0.0.1:9222/json/list`, or take screenshots with
+PowerShell (`System.Drawing`). The Registry is reachable from the editor's
+**Registry** toolbar button.
+
+## Known Gaps (see plan.md)
+
+- DormancyOracle cannot build for BaaLS yet.
+- AI assistant panel uses placeholder data; `analyze_patterns` isn't registered
+  in `src-tauri/src/main.rs`.
+- ChronoNode client does not yet send `X-API-Key` for protected endpoints.
+- `canvas-contracts editor` only logs a placeholder message; use
+  `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
+- Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri
+  wiring yet.

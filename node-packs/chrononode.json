@@ -1,0 +1,58 @@
+{
+  "schema": "canvas.nodepack.v1",
+  "name": "@canvas/chrononode",
+  "version": "1.0.0",
+  "description": "ChronoNode block, checkpoint, proof and archive query nodes",
+  "wit_dependencies": ["baals:contract@1.0.0"],
+  "nodes": [
+    {
+      "type": "FetchChronoBlock",
+      "category": "ChronoNode",
+      "gas": 500,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "FetchCheckpoint",
+      "category": "ChronoNode",
+      "gas": 300,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "VerifyChronoProof",
+      "category": "ChronoNode",
+      "gas": 500,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "ExtractChronoEvent",
+      "category": "ChronoNode",
+      "gas": 100,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "ExtractTxBySender",
+      "category": "ChronoNode",
+      "gas": 200,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "ExtractTxByRecipient",
+      "category": "ChronoNode",
+      "gas": 200,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    },
+    {
+      "type": "VerifyArchiveRange",
+      "category": "ChronoNode",
+      "gas": 500,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
+    }
+  ]
+}

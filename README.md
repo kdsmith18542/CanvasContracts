@@ -21,6 +21,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 - **BaaLS integration**: compiled contracts use the BaaLS node's `env` host functions and entry point; HTTP client for the BaaLS REST API (the in-memory mock is used only when `baals.node_url = "mock"` or `development.mock_baals = true`)
 - **Post-quantum signing**: artifact manifests are signed with Ed25519 + ML-DSA-65 (FIPS 204) together; `--trusted-signers` pins who may sign
 - **Artifact pipeline**: `artifact build/verify/sign/inspect`, runtime profile checks, WIT hashing, safety reports
+- **Node-pack registry**: 8 official `canvas.nodepack.v1` packs cover all 39 built-in nodes, validated against compiler categories/gas/host imports; `artifact build` pins the packs a graph uses in `node-pack.lock`, `artifact verify` re-checks it, and `nodepack list/validate/lock` expose the registry
 - **Archive integration**: ChronoNode archive submit + content-hash verification + manifest archive writeback
 - **Frontend**: Toolbar (compile/validate/simulate/deploy) all wired; PropertyPanel; undo/redo; save/load; ContractMonitor
 - **Debugger**: Breakpoints, step-through, wired to GraphExecutor
@@ -30,8 +31,10 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 
 ### Prerequisites
 
-- **Rust** (latest stable)
+- **Rust** (latest stable; on Windows the MSVC toolchain + Build Tools)
 - **Node.js** (v18+)
+- **Git**
+- Windows: WebView2 runtime for the Tauri desktop app (see the [Quick Start Guide](docs/getting-started/quick-start.md))
 
 ### Installation
 
@@ -58,13 +61,15 @@ canvas-contracts artifact sign --manifest dist/contracts/StorageRW/canvas.contra
   --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
 canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json --trusted-signers keys/signer.json
 canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key deployer.key --trusted-signers keys/signer.json
-canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.local --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts nodepack list
+canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json
 
 # Frontend
 cd frontend
 npm install
 npm run dev           # Vite dev server
-npm run tauri dev     # Tauri desktop app (needs libsoup-2.4 on Linux)
+npm run tauri dev     # Tauri desktop app (see prerequisites in Quick Start Guide)
 ```
 
 ## Architecture
@@ -90,22 +95,20 @@ canvascontract/
 
 ## Node Types
 
-| Node | Category | Gas | Description |
-|------|----------|-----|-------------|
-| Start | Control | 0 | Entry point |
-| End | Control | 0 | Exit point |
-| Add/Sub/Mul/Div | Arithmetic | 3-5 | i64 arithmetic |
-| And/Or/Not | Logic | 1-3 | Boolean logic |
-| If | Logic | 10 | Conditional branch |
-| ReadStorage | State | 100 | Read from contract KV state |
-| WriteStorage | State | 200 | Write to contract KV state |
-| VerifySignature | Crypto | 100 | Ed25519 signature verification |
-| DecodeProof | Crypto | 50 | JSON proof deserialization |
+39 built-in nodes across 8 official packs: core control/logic/arithmetic, BaaLS
+storage and runtime, crypto, proof JSON, ChronoNode, Resurgence and governance.
+See [docs/user-guide/node-types.md](docs/user-guide/node-types.md) for the full
+gas/security/BaaLS-support table and [docs/reference/node-packs.md](docs/reference/node-packs.md)
+for pack manifests and locking.
 
 ## Documentation
 
-- [Plan](plan.md) — Development plan and milestones
+- [Plan](plan.md) — Current development plan, status and milestones
 - [Agents](agents.md) — Quick reference for contributors
+- [Quick Start](docs/getting-started/quick-start.md) — Install, build and first contract
+- [CLI Reference](docs/reference/cli.md) — Commands and flags
+- [Node Packs](docs/reference/node-packs.md) — Official node-pack manifests, validation and lock files
+- [Ecosystem Endpoints](docs/reference/ecosystem-endpoints.md) — Live testnet (`resurge.cc`, `baals.resurge.cc`, `chrono.resurge.cc`) and local defaults
 - [Spec](docs/canvascontracts.md) — Original technical specification
 - [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) — Product plan: audit-ready in days, own language, chain order
 - [Language core design](docs/plan/LANGUAGE_CORE_DESIGN.md) — Language rules, Lean 4 proofs, back ends, 12-month milestones
