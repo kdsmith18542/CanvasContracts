@@ -14,6 +14,8 @@ src/
   compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
+  core/                 CoreIR v1: typed contract/handler model, deterministic CBOR
+                        + SHA-256 hash, executable Rust reference interpreter
   artifact/             build/verify/sign/keygen, manifest, canonical JSON hashing
   abi/                  WIT package generation/validation/hashing
   wasm/                 wasmtime runtime, fuel metering, BaaLS env host functions

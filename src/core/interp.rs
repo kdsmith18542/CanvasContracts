@@ -1,0 +1,1098 @@
+//! Executable reference interpreter for CoreIR.
+//!
+//! Runs one handler call at a time with the core rules the Lean semantics
+//! define:
+//! - guards: caller (`by`), typestate (`in_state`) and argument arity;
+//! - checked integer arithmetic: overflow, underflow and division by zero
+//!   abort the whole call;
+//! - linear values (`Bind { linear: true }`) must be consumed exactly once
+//!   (stored, sent, merged or burned); dropping or reusing one aborts;
+//! - outgoing messages are queued and only returned after the state change is
+//!   saved; any abort leaves storage and typestate untouched.
+
+use super::{
+    AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, ExprKind, Handler,
+    Literal, Operand, SendMessage, Stmt, ValueId,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+/// A runtime value in the core interpreter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    UInt(u128),
+    Int(i128),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Unit => "unit",
+            Value::Bool(_) => "bool",
+            Value::UInt(_) => "uint",
+            Value::Int(_) => "int",
+            Value::Text(_) => "text",
+            Value::Bytes(_) => "bytes",
+        }
+    }
+}
+
+/// Caller information supplied to a handler call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// Caller address (used by `ExprKind::CallerAddress` and `by actor` guards).
+    pub address: Option<String>,
+    /// Roles held by the caller (`by role <name>` guards).
+    pub roles: BTreeSet<String>,
+    /// Address values of named actors (storage fields or parameters) used by
+    /// `by <actor>` guards, e.g. `"buyer" -> "0xbuyer"`.
+    pub actors: BTreeMap<String, String>,
+}
+
+impl Caller {
+    pub fn anyone() -> Self {
+        Self::default()
+    }
+
+    pub fn with_role(mut self, role: &str) -> Self {
+        self.roles.insert(role.to_string());
+        self
+    }
+
+    pub fn with_address(mut self, address: &str) -> Self {
+        self.address = Some(address.to_string());
+        self
+    }
+}
+
+/// An outgoing message queued by a handler; delivered only if the call succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingMessage {
+    pub route: String,
+    pub recipient: Value,
+    pub asset: Option<String>,
+    pub amount: Option<u128>,
+}
+
+/// An event emitted by a handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedEvent {
+    pub event: String,
+    pub data: Vec<Value>,
+}
+
+/// Result of a successful handler call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerOutcome {
+    pub sends: Vec<OutgoingMessage>,
+    pub events: Vec<EmittedEvent>,
+    pub state: Option<String>,
+}
+
+/// Why a handler call aborted. Aborts are atomic: storage and typestate stay
+/// exactly as they were before the call.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AbortReason {
+    #[error("unknown handler '{0}'")]
+    UnknownHandler(String),
+    #[error("handler '{handler}' runs in state '{expected}', contract is in '{actual}'")]
+    WrongState {
+        handler: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("caller is not allowed to call handler '{0}'")]
+    Unauthorized(String),
+    #[error("missing capability Cap<{0}>")]
+    MissingCapability(String),
+    #[error("handler '{handler}' expects {expected} argument(s), got {actual}")]
+    ArityMismatch {
+        handler: String,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("insufficient balance in '{map}': available {available}, requested {requested}")]
+    InsufficientBalance {
+        map: String,
+        available: u128,
+        requested: u128,
+    },
+    #[error("arithmetic overflow")]
+    Overflow,
+    #[error("arithmetic underflow")]
+    Underflow,
+    #[error("division by zero")]
+    DivideByZero,
+    #[error("expected {expected}, found {found}")]
+    TypeMismatch {
+        expected: &'static str,
+        found: &'static str,
+    },
+    #[error("missing value v{0}")]
+    MissingValue(u32),
+    #[error("linear value v{0} used more than once")]
+    LinearUsedTwice(u32),
+    #[error("linear value v{0} was not consumed")]
+    LinearDropped(u32),
+    #[error("value v{0} is bound more than once")]
+    DuplicateValue(u32),
+    #[error("value v{0} cannot be used as a storage key")]
+    InvalidStorageKey(u32),
+    #[error("storage map '{0}' is not declared in the contract")]
+    UnknownStorageMap(String),
+    #[error("state '{0}' is not declared in the contract")]
+    UnknownState(String),
+    #[error("parameter index {0} is out of range")]
+    ParamOutOfRange(u32),
+}
+
+/// Deterministic storage key encoding for interpreter values.
+fn storage_key_bytes(value: &Value) -> Option<Vec<u8>> {
+    match value {
+        Value::UInt(number) => {
+            let mut bytes = vec![0x00];
+            bytes.extend_from_slice(&number.to_be_bytes());
+            Some(bytes)
+        }
+        Value::Int(number) => {
+            let mut bytes = vec![0x01];
+            bytes.extend_from_slice(&number.to_be_bytes());
+            Some(bytes)
+        }
+        Value::Text(text) => {
+            let mut bytes = vec![0x02];
+            bytes.extend_from_slice(text.as_bytes());
+            Some(bytes)
+        }
+        Value::Bytes(raw) => {
+            let mut bytes = vec![0x03];
+            bytes.extend_from_slice(raw);
+            Some(bytes)
+        }
+        Value::Bool(flag) => Some(vec![0x04, u8::from(*flag)]),
+        Value::Unit => None,
+    }
+}
+
+fn literal_value(literal: &Literal) -> Value {
+    match literal {
+        Literal::Unit => Value::Unit,
+        Literal::Bool(value) => Value::Bool(*value),
+        Literal::UInt(value) => Value::UInt(*value),
+        Literal::Int(value) => Value::Int(*value),
+        Literal::Text(value) => Value::Text(value.clone()),
+        Literal::Bytes(value) => Value::Bytes(value.clone()),
+    }
+}
+
+/// State of one interpreter instance: contract, storage maps and typestate.
+#[derive(Debug, Clone)]
+pub struct Interpreter {
+    contract: CoreContract,
+    storage: BTreeMap<String, BTreeMap<Vec<u8>, u128>>,
+    state: Option<String>,
+}
+
+impl Interpreter {
+    pub fn new(contract: CoreContract) -> Self {
+        let state = contract
+            .initial_state
+            .clone()
+            .or_else(|| contract.states.first().cloned());
+        Self {
+            contract,
+            storage: BTreeMap::new(),
+            state,
+        }
+    }
+
+    pub fn contract(&self) -> &CoreContract {
+        &self.contract
+    }
+
+    pub fn state(&self) -> Option<&str> {
+        self.state.as_deref()
+    }
+
+    /// Seeds a storage balance directly (test and migration helper).
+    pub fn set_balance(&mut self, map: &str, key: &Value, amount: u128) -> Result<(), AbortReason> {
+        let key_bytes = self.key_bytes(key)?;
+        self.storage
+            .entry(map.to_string())
+            .or_default()
+            .insert(key_bytes, amount);
+        Ok(())
+    }
+
+    /// Reads an asset balance from a storage map (0 when absent).
+    pub fn balance(&self, map: &str, key: &Value) -> Result<u128, AbortReason> {
+        let key_bytes = self.key_bytes(key)?;
+        Ok(self
+            .storage
+            .get(map)
+            .and_then(|entries| entries.get(&key_bytes))
+            .copied()
+            .unwrap_or(0))
+    }
+
+    fn key_bytes(&self, value: &Value) -> Result<Vec<u8>, AbortReason> {
+        storage_key_bytes(value).ok_or(AbortReason::InvalidStorageKey(0))
+    }
+
+    /// Runs one handler call atomically. On error, storage and state are untouched.
+    pub fn call(
+        &mut self,
+        handler_name: &str,
+        args: &[Value],
+        caller: &Caller,
+    ) -> Result<HandlerOutcome, AbortReason> {
+        let handler = self
+            .contract
+            .handler(handler_name)
+            .ok_or_else(|| AbortReason::UnknownHandler(handler_name.to_string()))?
+            .clone();
+
+        if let Some(expected) = &handler.in_state {
+            if self.state.as_deref() != Some(expected.as_str()) {
+                return Err(AbortReason::WrongState {
+                    handler: handler.name.clone(),
+                    expected: expected.clone(),
+                    actual: self.state.clone().unwrap_or_else(|| "none".to_string()),
+                });
+            }
+        }
+
+        let capabilities = match &handler.by {
+            CallerSpec::Anyone => BTreeSet::new(),
+            CallerSpec::Role(role) => {
+                if !caller.roles.contains(role) {
+                    return Err(AbortReason::Unauthorized(handler.name.clone()));
+                }
+                BTreeSet::from([role.clone()])
+            }
+            CallerSpec::Actor(actor) => {
+                let allowed = matches!(
+                    (&caller.address, caller.actors.get(actor)),
+                    (Some(address), Some(expected)) if address == expected
+                );
+                if !allowed {
+                    return Err(AbortReason::Unauthorized(handler.name.clone()));
+                }
+                BTreeSet::new()
+            }
+        };
+
+        if args.len() != handler.params.len() {
+            return Err(AbortReason::ArityMismatch {
+                handler: handler.name.clone(),
+                expected: handler.params.len(),
+                actual: args.len(),
+            });
+        }
+
+        let mut frame = Frame {
+            contract: &self.contract,
+            handler: &handler,
+            caller,
+            args,
+            capabilities,
+            env: BTreeMap::new(),
+            linear_live: BTreeSet::new(),
+            linear_consumed: BTreeSet::new(),
+            storage: self.storage.clone(),
+            state: self.state.clone(),
+            sends: Vec::new(),
+            events: Vec::new(),
+        };
+
+        for statement in &handler.body {
+            frame.exec_stmt(statement)?;
+        }
+        for send in &handler.sends {
+            frame.exec_send(send)?;
+        }
+        if let Some(id) = frame.linear_live.iter().next().copied() {
+            return Err(AbortReason::LinearDropped(id.0));
+        }
+        if let Some(next) = &handler.next_state {
+            if !self.contract.states.iter().any(|state| state == next) {
+                return Err(AbortReason::UnknownState(next.clone()));
+            }
+            frame.state = Some(next.clone());
+        }
+
+        let outcome = HandlerOutcome {
+            sends: frame.sends,
+            events: frame.events,
+            state: frame.state.clone(),
+        };
+        self.storage = frame.storage;
+        self.state = frame.state;
+        Ok(outcome)
+    }
+}
+
+struct Frame<'a> {
+    contract: &'a CoreContract,
+    handler: &'a Handler,
+    caller: &'a Caller,
+    args: &'a [Value],
+    capabilities: BTreeSet<String>,
+    env: BTreeMap<ValueId, Value>,
+    linear_live: BTreeSet<ValueId>,
+    linear_consumed: BTreeSet<ValueId>,
+    storage: BTreeMap<String, BTreeMap<Vec<u8>, u128>>,
+    state: Option<String>,
+    sends: Vec<OutgoingMessage>,
+    events: Vec<EmittedEvent>,
+}
+
+impl Frame<'_> {
+    fn operand(&mut self, operand: &Operand) -> Result<Value, AbortReason> {
+        match operand {
+            Operand::Lit(literal) => Ok(literal_value(literal)),
+            Operand::Param(index) => self
+                .args
+                .get(*index as usize)
+                .cloned()
+                .ok_or(AbortReason::ParamOutOfRange(*index)),
+            Operand::Var(id) => {
+                if self.linear_live.remove(id) {
+                    self.linear_consumed.insert(*id);
+                } else if self.linear_consumed.contains(id) {
+                    return Err(AbortReason::LinearUsedTwice(id.0));
+                }
+                self.env
+                    .get(id)
+                    .cloned()
+                    .ok_or(AbortReason::MissingValue(id.0))
+            }
+        }
+    }
+
+    fn ensure_map(&self, map: &str) -> Result<(), AbortReason> {
+        let declared = self
+            .contract
+            .storage
+            .iter()
+            .any(|field| field.name == map && matches!(field.ty, CoreType::Map { .. }));
+        if declared {
+            Ok(())
+        } else {
+            Err(AbortReason::UnknownStorageMap(map.to_string()))
+        }
+    }
+
+    fn exec_stmt(&mut self, statement: &Stmt) -> Result<(), AbortReason> {
+        match statement {
+            Stmt::Bind {
+                result,
+                linear,
+                expr,
+            } => {
+                if self.env.contains_key(result) {
+                    return Err(AbortReason::DuplicateValue(result.0));
+                }
+                let value = self.eval_expr(expr)?;
+                self.env.insert(*result, value);
+                if *linear {
+                    self.linear_live.insert(*result);
+                }
+                Ok(())
+            }
+            Stmt::PutStorage { map, key, value } => {
+                self.ensure_map(map)?;
+                let key_value = self.operand(key)?;
+                let key_bytes =
+                    storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
+                let value = self.operand(value)?;
+                let Value::UInt(amount) = value else {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: value.type_name(),
+                    });
+                };
+                let entries = self.storage.entry(map.clone()).or_default();
+                let entry = entries.entry(key_bytes).or_insert(0);
+                *entry = entry.checked_add(amount).ok_or(AbortReason::Overflow)?;
+                Ok(())
+            }
+            Stmt::SetState { state } => {
+                if !self.contract.states.iter().any(|known| known == state) {
+                    return Err(AbortReason::UnknownState(state.clone()));
+                }
+                self.state = Some(state.clone());
+                Ok(())
+            }
+            Stmt::Emit { event, data } => {
+                let mut values = Vec::with_capacity(data.len());
+                for operand in data {
+                    values.push(self.operand(operand)?);
+                }
+                self.events.push(EmittedEvent {
+                    event: event.clone(),
+                    data: values,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &ExprKind) -> Result<Value, AbortReason> {
+        match expr {
+            ExprKind::Const { value } => Ok(literal_value(value)),
+            ExprKind::Param { index } => self
+                .args
+                .get(*index as usize)
+                .cloned()
+                .ok_or(AbortReason::ParamOutOfRange(*index)),
+            ExprKind::CallerAddress => self
+                .caller
+                .address
+                .clone()
+                .map(Value::Text)
+                .ok_or_else(|| AbortReason::Unauthorized(self.handler.name.clone())),
+            ExprKind::CheckedBinOp { op, left, right } => {
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                eval_binop(*op, left, right)
+            }
+            ExprKind::Compare { op, left, right } => {
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                eval_compare(*op, &left, &right)
+            }
+            ExprKind::Not { operand } => match self.operand(operand)? {
+                Value::Bool(flag) => Ok(Value::Bool(!flag)),
+                other => Err(AbortReason::TypeMismatch {
+                    expected: "bool",
+                    found: other.type_name(),
+                }),
+            },
+            ExprKind::StorageGet { map, key } => {
+                self.ensure_map(map)?;
+                let key_value = self.operand(key)?;
+                let key_bytes =
+                    storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
+                let amount = self
+                    .storage
+                    .get(map)
+                    .and_then(|entries| entries.get(&key_bytes))
+                    .copied()
+                    .unwrap_or(0);
+                Ok(Value::UInt(amount))
+            }
+            ExprKind::StorageTake { map, key, amount } => {
+                self.ensure_map(map)?;
+                let key_value = self.operand(key)?;
+                let key_bytes =
+                    storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
+                let amount = self.operand(amount)?;
+                let Value::UInt(requested) = amount else {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: amount.type_name(),
+                    });
+                };
+                let entries = self.storage.entry(map.clone()).or_default();
+                let available = entries.get(&key_bytes).copied().unwrap_or(0);
+                if available < requested {
+                    return Err(AbortReason::InsufficientBalance {
+                        map: map.clone(),
+                        available,
+                        requested,
+                    });
+                }
+                let remaining = available - requested;
+                if remaining == 0 {
+                    entries.remove(&key_bytes);
+                } else {
+                    entries.insert(key_bytes, remaining);
+                }
+                Ok(Value::UInt(requested))
+            }
+            ExprKind::AssetMint { asset, cap, amount } => {
+                let declared = self
+                    .contract
+                    .assets
+                    .iter()
+                    .any(|declaration| &declaration.name == asset);
+                if !declared {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "declared asset",
+                        found: "undeclared asset",
+                    });
+                }
+                if !self.capabilities.contains(cap) {
+                    return Err(AbortReason::MissingCapability(cap.clone()));
+                }
+                let amount = self.operand(amount)?;
+                match amount {
+                    Value::UInt(value) => Ok(Value::UInt(value)),
+                    other => Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: other.type_name(),
+                    }),
+                }
+            }
+            ExprKind::AssetMerge { asset, left, right } => {
+                let declared = self
+                    .contract
+                    .assets
+                    .iter()
+                    .any(|declaration| &declaration.name == asset);
+                if !declared {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "declared asset",
+                        found: "undeclared asset",
+                    });
+                }
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                match (left, right) {
+                    (Value::UInt(a), Value::UInt(b)) => a
+                        .checked_add(b)
+                        .map(Value::UInt)
+                        .ok_or(AbortReason::Overflow),
+                    (left, _) if !matches!(left, Value::UInt(_)) => {
+                        Err(AbortReason::TypeMismatch {
+                            expected: "uint",
+                            found: left.type_name(),
+                        })
+                    }
+                    (_, right) => Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: right.type_name(),
+                    }),
+                }
+            }
+        }
+    }
+
+    fn exec_send(&mut self, send: &SendMessage) -> Result<(), AbortReason> {
+        let recipient = self.operand(&send.recipient)?;
+        let (asset, amount) = match &send.value {
+            Some(AssetTransfer { asset, amount }) => {
+                let value = self.operand(amount)?;
+                let Value::UInt(amount) = value else {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: value.type_name(),
+                    });
+                };
+                (Some(asset.clone()), Some(amount))
+            }
+            None => (None, None),
+        };
+        self.sends.push(OutgoingMessage {
+            route: send.route.clone(),
+            recipient,
+            asset,
+            amount,
+        });
+        Ok(())
+    }
+}
+
+fn eval_binop(op: BinaryOp, left: Value, right: Value) -> Result<Value, AbortReason> {
+    match (left, right) {
+        (Value::UInt(a), Value::UInt(b)) => {
+            let value = match op {
+                BinaryOp::Add => a.checked_add(b).ok_or(AbortReason::Overflow)?,
+                BinaryOp::Sub => a.checked_sub(b).ok_or(AbortReason::Underflow)?,
+                BinaryOp::Mul => a.checked_mul(b).ok_or(AbortReason::Overflow)?,
+                BinaryOp::Div => {
+                    if b == 0 {
+                        return Err(AbortReason::DivideByZero);
+                    }
+                    a / b
+                }
+                BinaryOp::Rem => {
+                    if b == 0 {
+                        return Err(AbortReason::DivideByZero);
+                    }
+                    a % b
+                }
+            };
+            Ok(Value::UInt(value))
+        }
+        (Value::Int(a), Value::Int(b)) => {
+            let value = match op {
+                BinaryOp::Add => a.checked_add(b).ok_or(AbortReason::Overflow)?,
+                BinaryOp::Sub => a.checked_sub(b).ok_or(AbortReason::Underflow)?,
+                BinaryOp::Mul => a.checked_mul(b).ok_or(AbortReason::Overflow)?,
+                BinaryOp::Div => {
+                    if b == 0 {
+                        return Err(AbortReason::DivideByZero);
+                    }
+                    a.checked_div(b).ok_or(AbortReason::Overflow)?
+                }
+                BinaryOp::Rem => {
+                    if b == 0 {
+                        return Err(AbortReason::DivideByZero);
+                    }
+                    a.checked_rem(b).ok_or(AbortReason::Overflow)?
+                }
+            };
+            Ok(Value::Int(value))
+        }
+        (left, right) => Err(AbortReason::TypeMismatch {
+            expected: "two integers of the same signedness",
+            found: if matches!(left, Value::UInt(_) | Value::Int(_)) {
+                right.type_name()
+            } else {
+                left.type_name()
+            },
+        }),
+    }
+}
+
+fn eval_compare(op: CompareOp, left: &Value, right: &Value) -> Result<Value, AbortReason> {
+    let ordering = match (left, right) {
+        (Value::UInt(a), Value::UInt(b)) => Some(a.cmp(b)),
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+        _ => None,
+    };
+    let result = match op {
+        CompareOp::Eq => left == right,
+        CompareOp::Ne => left != right,
+        CompareOp::Lt => {
+            ordering.ok_or(AbortReason::TypeMismatch {
+                expected: "matching comparable values",
+                found: right.type_name(),
+            })? == std::cmp::Ordering::Less
+        }
+        CompareOp::Le => {
+            ordering.ok_or(AbortReason::TypeMismatch {
+                expected: "matching comparable values",
+                found: right.type_name(),
+            })? != std::cmp::Ordering::Greater
+        }
+        CompareOp::Gt => {
+            ordering.ok_or(AbortReason::TypeMismatch {
+                expected: "matching comparable values",
+                found: right.type_name(),
+            })? == std::cmp::Ordering::Greater
+        }
+        CompareOp::Ge => {
+            ordering.ok_or(AbortReason::TypeMismatch {
+                expected: "matching comparable values",
+                found: right.type_name(),
+            })? != std::cmp::Ordering::Less
+        }
+    };
+    Ok(Value::Bool(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        AssetDecl, AssetKind, CallerSpec, CoreType, Effect, Handler, Param, StorageField,
+    };
+
+    fn address_param(name: &str) -> Param {
+        Param {
+            name: name.to_string(),
+            ty: CoreType::Address { chain: None },
+        }
+    }
+
+    fn amount_param(name: &str) -> Param {
+        Param {
+            name: name.to_string(),
+            ty: CoreType::UInt { bits: 128 },
+        }
+    }
+
+    fn balances_storage() -> StorageField {
+        StorageField {
+            name: "balances".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Address { chain: None }),
+                value: Box::new(CoreType::Asset("Coin".to_string())),
+                max_entries: None,
+            },
+        }
+    }
+
+    /// The `Token` example from LANGUAGE_CORE_DESIGN.md, in CoreIR.
+    fn token_contract() -> CoreContract {
+        CoreContract::new("Token")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_roles(&["Minter"])
+            .with_storage(vec![balances_storage()])
+            .with_handler(Handler {
+                name: "transfer".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![Effect::Write("balances".to_string())],
+                in_state: None,
+                next_state: None,
+                params: vec![address_param("to"), amount_param("amount")],
+                body: vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::CallerAddress,
+                    },
+                    Stmt::Bind {
+                        result: ValueId(1),
+                        linear: true,
+                        expr: ExprKind::StorageTake {
+                            map: "balances".to_string(),
+                            key: Operand::Var(ValueId(0)),
+                            amount: Operand::Param(1),
+                        },
+                    },
+                    Stmt::PutStorage {
+                        map: "balances".to_string(),
+                        key: Operand::Param(0),
+                        value: Operand::Var(ValueId(1)),
+                    },
+                ],
+                sends: vec![],
+            })
+            .with_handler(Handler {
+                name: "mint".to_string(),
+                by: CallerSpec::Role("Minter".to_string()),
+                uses: vec![Effect::Write("balances".to_string())],
+                in_state: None,
+                next_state: None,
+                params: vec![address_param("to"), amount_param("amount")],
+                body: vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: true,
+                        expr: ExprKind::AssetMint {
+                            asset: "Coin".to_string(),
+                            cap: "Minter".to_string(),
+                            amount: Operand::Param(1),
+                        },
+                    },
+                    Stmt::PutStorage {
+                        map: "balances".to_string(),
+                        key: Operand::Param(0),
+                        value: Operand::Var(ValueId(0)),
+                    },
+                ],
+                sends: vec![],
+            })
+    }
+
+    fn text(value: &str) -> Value {
+        Value::Text(value.to_string())
+    }
+
+    #[test]
+    fn mint_then_transfer_conserves_total_supply() {
+        let mut interpreter = Interpreter::new(token_contract());
+        let minter = Caller::anyone().with_role("Minter");
+        let alice = Caller::anyone().with_address("alice");
+        let bob = text("bob");
+
+        interpreter
+            .call("mint", &[text("alice"), Value::UInt(100)], &minter)
+            .unwrap();
+        interpreter
+            .call("transfer", &[bob.clone(), Value::UInt(40)], &alice)
+            .unwrap();
+
+        let alice_key = text("alice");
+        assert_eq!(interpreter.balance("balances", &alice_key).unwrap(), 60);
+        assert_eq!(interpreter.balance("balances", &bob).unwrap(), 40);
+        assert_eq!(
+            interpreter.balance("balances", &alice_key).unwrap()
+                + interpreter.balance("balances", &bob).unwrap(),
+            100
+        );
+    }
+
+    #[test]
+    fn insufficient_balance_aborts_and_leaves_storage_untouched() {
+        let mut interpreter = Interpreter::new(token_contract());
+        interpreter
+            .set_balance("balances", &text("alice"), 25)
+            .unwrap();
+        let alice = Caller::anyone().with_address("alice");
+        let error = interpreter
+            .call("transfer", &[text("bob"), Value::UInt(30)], &alice)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            AbortReason::InsufficientBalance {
+                map: "balances".to_string(),
+                available: 25,
+                requested: 30
+            }
+        );
+        assert_eq!(interpreter.balance("balances", &text("alice")).unwrap(), 25);
+        assert_eq!(interpreter.balance("balances", &text("bob")).unwrap(), 0);
+    }
+
+    #[test]
+    fn mint_requires_the_minter_role_and_never_changes_supply_without_it() {
+        let mut interpreter = Interpreter::new(token_contract());
+        let attacker = Caller::anyone().with_address("mallory");
+        let error = interpreter
+            .call("mint", &[text("mallory"), Value::UInt(1_000)], &attacker)
+            .unwrap_err();
+        assert_eq!(error, AbortReason::Unauthorized("mint".to_string()));
+        assert_eq!(
+            interpreter.balance("balances", &text("mallory")).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn checked_arithmetic_aborts_on_overflow_underflow_and_zero_division() {
+        assert_eq!(
+            eval_binop(BinaryOp::Add, Value::UInt(u128::MAX), Value::UInt(1)),
+            Err(AbortReason::Overflow)
+        );
+        assert_eq!(
+            eval_binop(BinaryOp::Sub, Value::UInt(1), Value::UInt(2)),
+            Err(AbortReason::Underflow)
+        );
+        assert_eq!(
+            eval_binop(BinaryOp::Div, Value::UInt(1), Value::UInt(0)),
+            Err(AbortReason::DivideByZero)
+        );
+        assert_eq!(
+            eval_binop(BinaryOp::Add, Value::Int(i128::MAX), Value::Int(1)),
+            Err(AbortReason::Overflow)
+        );
+        assert_eq!(
+            eval_binop(BinaryOp::Div, Value::Int(i128::MIN), Value::Int(-1)),
+            Err(AbortReason::Overflow)
+        );
+        assert_eq!(
+            eval_binop(BinaryOp::Div, Value::UInt(7), Value::UInt(2)),
+            Ok(Value::UInt(3))
+        );
+    }
+
+    #[test]
+    fn overflow_in_mint_aborts_atomically() {
+        let mut interpreter = Interpreter::new(token_contract());
+        let minter = Caller::anyone().with_role("Minter");
+        interpreter
+            .set_balance("balances", &text("alice"), u128::MAX)
+            .unwrap();
+        let error = interpreter
+            .call("mint", &[text("alice"), Value::UInt(1)], &minter)
+            .unwrap_err();
+        assert_eq!(error, AbortReason::Overflow);
+        assert_eq!(
+            interpreter.balance("balances", &text("alice")).unwrap(),
+            u128::MAX
+        );
+    }
+
+    #[test]
+    fn dropping_a_linear_coin_is_refused() {
+        let mut contract = token_contract();
+        contract.handlers[0].body.pop(); // forget balances.put(to, c)
+        let mut interpreter = Interpreter::new(contract);
+        interpreter
+            .set_balance("balances", &text("alice"), 10)
+            .unwrap();
+        let alice = Caller::anyone().with_address("alice");
+        let error = interpreter
+            .call("transfer", &[text("bob"), Value::UInt(4)], &alice)
+            .unwrap_err();
+        assert_eq!(error, AbortReason::LinearDropped(1));
+        assert_eq!(interpreter.balance("balances", &text("alice")).unwrap(), 10);
+    }
+
+    #[test]
+    fn using_a_linear_coin_twice_is_refused() {
+        let mut contract = token_contract();
+        contract.handlers[0].body.push(Stmt::PutStorage {
+            map: "balances".to_string(),
+            key: Operand::Param(0),
+            value: Operand::Var(ValueId(1)),
+        });
+        let mut interpreter = Interpreter::new(contract);
+        interpreter
+            .set_balance("balances", &text("alice"), 10)
+            .unwrap();
+        let alice = Caller::anyone().with_address("alice");
+        let error = interpreter
+            .call("transfer", &[text("bob"), Value::UInt(4)], &alice)
+            .unwrap_err();
+        assert_eq!(error, AbortReason::LinearUsedTwice(1));
+        // The whole call aborted, so neither balance changed.
+        assert_eq!(interpreter.balance("balances", &text("alice")).unwrap(), 10);
+        assert_eq!(interpreter.balance("balances", &text("bob")).unwrap(), 0);
+    }
+
+    /// Escrow example from the design doc: typestate + actor guard + queued send.
+    fn escrow_contract() -> CoreContract {
+        CoreContract::new("Escrow")
+            .with_assets(vec![AssetDecl {
+                name: "Native".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_roles(&["Arbiter"])
+            .with_states(&["Open", "Released", "Refunded"])
+            .with_storage(vec![StorageField {
+                name: "held".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Address { chain: None }),
+                    value: Box::new(CoreType::Asset("Native".to_string())),
+                    max_entries: None,
+                },
+            }])
+            .with_handler(Handler {
+                name: "deposit".to_string(),
+                by: CallerSpec::Actor("buyer".to_string()),
+                uses: vec![Effect::Write("held".to_string())],
+                in_state: Some("Open".to_string()),
+                next_state: None,
+                params: vec![amount_param("amount")],
+                body: vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: true,
+                        expr: ExprKind::Param { index: 0 },
+                    },
+                    Stmt::PutStorage {
+                        map: "held".to_string(),
+                        key: Operand::Lit(Literal::Text("escrow".to_string())),
+                        value: Operand::Var(ValueId(0)),
+                    },
+                ],
+                sends: vec![],
+            })
+            .with_handler(Handler {
+                name: "release".to_string(),
+                by: CallerSpec::Role("Arbiter".to_string()),
+                uses: vec![
+                    Effect::Write("held".to_string()),
+                    Effect::Send("native".to_string()),
+                ],
+                in_state: Some("Open".to_string()),
+                next_state: Some("Released".to_string()),
+                params: vec![address_param("to"), amount_param("amount")],
+                body: vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: true,
+                        expr: ExprKind::StorageTake {
+                            map: "held".to_string(),
+                            key: Operand::Lit(Literal::Text("escrow".to_string())),
+                            amount: Operand::Param(1),
+                        },
+                    },
+                    Stmt::Emit {
+                        event: "Released".to_string(),
+                        data: vec![Operand::Lit(Literal::Text("escrow".to_string()))],
+                    },
+                ],
+                sends: vec![SendMessage {
+                    route: "native".to_string(),
+                    recipient: Operand::Param(0),
+                    value: Some(AssetTransfer {
+                        asset: "Native".to_string(),
+                        amount: Operand::Var(ValueId(0)),
+                    }),
+                }],
+            })
+    }
+
+    #[test]
+    fn escrow_enforces_actor_guard_typestate_and_queued_send() {
+        let mut interpreter = Interpreter::new(escrow_contract());
+        let buyer = Caller {
+            address: Some("0xbuyer".to_string()),
+            actors: BTreeMap::from([("buyer".to_string(), "0xbuyer".to_string())]),
+            ..Caller::default()
+        };
+        let stranger = Caller::anyone().with_address("0xstranger");
+
+        // `by buyer` rejects anyone else.
+        assert_eq!(
+            interpreter
+                .call("deposit", &[Value::UInt(50)], &stranger)
+                .unwrap_err(),
+            AbortReason::Unauthorized("deposit".to_string())
+        );
+        interpreter
+            .call("deposit", &[Value::UInt(50)], &buyer)
+            .unwrap();
+        assert_eq!(interpreter.balance("held", &text("escrow")).unwrap(), 50);
+
+        let arbiter = Caller::anyone().with_role("Arbiter");
+        assert_eq!(
+            interpreter
+                .call("release", &[text("seller"), Value::UInt(20)], &stranger)
+                .unwrap_err(),
+            AbortReason::Unauthorized("release".to_string())
+        );
+
+        let outcome = interpreter
+            .call("release", &[text("seller"), Value::UInt(20)], &arbiter)
+            .unwrap();
+        assert_eq!(outcome.state.as_deref(), Some("Released"));
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].event, "Released");
+        assert_eq!(
+            outcome.sends,
+            vec![OutgoingMessage {
+                route: "native".to_string(),
+                recipient: text("seller"),
+                asset: Some("Native".to_string()),
+                amount: Some(20),
+            }]
+        );
+        assert_eq!(interpreter.balance("held", &text("escrow")).unwrap(), 30);
+
+        // Released is terminal: a second release is refused.
+        assert_eq!(
+            interpreter
+                .call("release", &[text("seller"), Value::UInt(30)], &arbiter)
+                .unwrap_err(),
+            AbortReason::WrongState {
+                handler: "release".to_string(),
+                expected: "Open".to_string(),
+                actual: "Released".to_string()
+            }
+        );
+        assert_eq!(interpreter.state(), Some("Released"));
+    }
+
+    #[test]
+    fn aborted_handler_does_not_commit_queued_messages_or_state() {
+        let mut interpreter = Interpreter::new(escrow_contract());
+        let buyer = Caller {
+            address: Some("0xbuyer".to_string()),
+            actors: BTreeMap::from([("buyer".to_string(), "0xbuyer".to_string())]),
+            ..Caller::default()
+        };
+        interpreter
+            .call("deposit", &[Value::UInt(5)], &buyer)
+            .unwrap();
+        let arbiter = Caller::anyone().with_role("Arbiter");
+        let error = interpreter
+            .call("release", &[text("seller"), Value::UInt(50)], &arbiter)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            AbortReason::InsufficientBalance {
+                map: "held".to_string(),
+                available: 5,
+                requested: 50
+            }
+        );
+        assert_eq!(interpreter.state(), Some("Open"));
+        assert_eq!(interpreter.balance("held", &text("escrow")).unwrap(), 5);
+    }
+}

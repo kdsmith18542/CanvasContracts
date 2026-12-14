@@ -11,6 +11,7 @@ pub mod baals;
 pub mod chrononode;
 pub mod compiler;
 pub mod config;
+pub mod core;
 pub mod debugger;
 pub mod error;
 pub mod node_packs;

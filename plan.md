@@ -21,6 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/` (guards, checked maths, linear-use counting, atomic sends/typestate; Token/Escrow tests); Lean 4 spec/checker, graph lowering and CCL text syntax not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
@@ -37,7 +38,7 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 227 tests passing
+cargo test --jobs 2                 # 244 tests passing
 cd frontend && npm run build        # tsc + vite build
 cd frontend && npm run tauri dev    # desktop app
 cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
@@ -75,8 +76,8 @@ injected inline script, no console errors.
 
 Phase 1 ("Finish the base", gate: DormancyOracle deploys to a local BaaLS node)
 of the [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) is complete:
-items 1–5 below are done. Next work is item 6 (live deploy receipt) and Phase 2
-(language core).
+items 1–5 below are done. Phase 2 has started with item 7; remaining next steps
+are item 6 (live deploy receipt), the rest of the language core and items 8–10.
 
 1. ✅ **DormancyOracle on BaaLS** — `VerifySignature` lowers to
    `env.baals_verify_signature` through an in-module helper that unpacks byte
@@ -100,10 +101,16 @@ items 1–5 below are done. Next work is item 6 (live deploy receipt) and Phase 
    `CHRONONODE_API_KEY` when set; mock-server tests cover both cases.
 6. **Live BaaLS deploy test** — run the deploy → invoke → finality flow against
    `baals.resurge.cc` or a local `baalsd` on port 18080 and record a receipt.
-7. **Language core kickoff (Phase 2)** — start the shared CoreIR / text syntax
-   and Lean 4 reference interpreter described in
-   [`LANGUAGE_CORE_DESIGN.md`](docs/plan/LANGUAGE_CORE_DESIGN.md), keeping all
-   existing test graphs green through the new core.
+7. 🚧 **Language core kickoff (Phase 2)** — CoreIR v1 landed in `src/core/`
+   (see [`docs/reference/core-ir.md`](docs/reference/core-ir.md)): typed
+   contract/handler model in A-normal form, deterministic CBOR (RFC 8949 core
+   deterministic encoding) with `core_ir_hash()`, and a Rust reference
+   interpreter enforcing `by` guards, checked arithmetic, linear-use counting,
+   capability-gated minting, typestate and atomic queued sends, tested with the
+   design doc's Token and Escrow examples. Next: Lean 4 reference interpreter
+   and per-build checker (needs a Lean 4 toolchain), graph → CoreIR lowering
+   and the CCL text syntax, keeping all existing test graphs green through the
+   new core.
 8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
    instead of placeholder UI data; keep AI pre-audit opt-in and outside the
    signed pass/fail per the product plan.
