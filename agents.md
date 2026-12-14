@@ -14,6 +14,8 @@ src/
   compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
   proof.rs              shared DormancyProof JSON parser (DecodeProof node + compiler)
+  release.rs            canvas.release.v1 signed release manifests + verify/trust
+  fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
   core/                 CoreIR v1: typed contract/handler model, deterministic CBOR
                         + SHA-256 hash, executable Rust reference interpreter,
@@ -45,6 +47,7 @@ node-packs/             Official node-pack manifests (embedded via include_str!)
 wit/baals-contract-v1/  Canonical WIT ABI files (LF only; hashed byte-for-byte)
 docs/                   Guides, specs, reference docs
 tests/                  Integration tests + fixtures + golden artifact hashes
+fuzz/                   cargo-fuzz crate (targets wrap src/fuzz.rs; see fuzz/README.md)
 ```
 
 ## Build / Test / Run
@@ -83,6 +86,11 @@ canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 
 # Artifact CoreIR emission + Lean per-build checker sidecar/verification
 cargo test --test artifact_coreir_tests -- --nocapture
+
+# Signed release manifests + cargo-fuzz targets
+cargo test --test release_tests -- --nocapture
+cargo check --manifest-path fuzz/Cargo.toml
+# cargo +nightly fuzz run graph_json   # requires nightly + cargo-fuzz
 ```
 
 Low-spec machines: initial Rust compile takes ~4 minutes (wasmtime); use
@@ -110,6 +118,9 @@ canvas-contracts nodepack list --json
 canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
 canvas-contracts ccl format --input storage_rw.ccl
+canvas-contracts release manifest --version 0.1.0 --out dist/release.json --file dist/canvas-contracts --file dist/README.md
+canvas-contracts release sign --manifest dist/release.json --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+canvas-contracts release verify --manifest dist/release.json --trusted-signers keys/signer.json
 canvas-contracts wasm validate --wasm dist/StorageRW/contract.wasm
 canvas-contracts wit validate --wit dist/StorageRW/wit
 ```
@@ -151,6 +162,17 @@ signatures never satisfy `--trusted-signers`.
   results into manifests as receipts.
 - **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test
   artifact_golden_tests` regenerates hashes; review the diff.
+- **Signed releases**: `canvas.release.v1` (`src/release.rs`) stores
+  POSIX-relative paths inside the manifest directory (`..`, absolute paths,
+  `\` and drive separators are refused), sizes and `sha256:` hashes; signing
+  uses the canonical manifest without `signatures` under the
+  `canvas.release.sig.v1` domain and `canvas-release-v1` ML-DSA context so
+  release signatures cannot be replayed as artifact/safety-report signatures.
+  `release verify --trusted-signers` requires a valid hybrid signature;
+  `--classical-only` never satisfies trust.
+- **Fuzzing**: cargo-fuzz targets live in `fuzz/fuzz_targets/` and call
+  `canvas_contracts::fuzz::fuzz_*` in `src/fuzz.rs` (compiled and smoke-tested
+  by normal `cargo test`); keep target bodies in `src/fuzz.rs` so CI covers them.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
   deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
   unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
@@ -188,10 +210,12 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 - The desktop AI panel runs the local rule-based `analyze_patterns` pre-audit
   (advisory, not part of the signed safety report); there is no external LLM
   integration.
-- Signed release artifacts and coverage-guided fuzz targets (cargo-fuzz) are
-  not started; parser/WASM hardening lives in `tests/hardening_property_tests.rs`
-  (proptest + deterministic mutation fuzz) and `tests/malicious_wasm_tests.rs`
-  (hostile WASM corpus against `baals-wasm-v1`).
+- Coverage-guided cargo-fuzz targets require nightly + `cargo install
+  cargo-fuzz` to run; their bodies are smoke-tested in normal CI. Deterministic
+  parser/WASM hardening lives in `tests/hardening_property_tests.rs` (proptest
+  + mutation fuzz) and `tests/malicious_wasm_tests.rs` (hostile WASM corpus
+  against `baals-wasm-v1`). Signed release manifests are implemented
+  (`docs/reference/releases.md`).
 - `artifact build` still uses the legacy graph → AST → WASM path for the WASM
   artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
   (arithmetic, constant `If`, `Map<text, u128>` storage), records

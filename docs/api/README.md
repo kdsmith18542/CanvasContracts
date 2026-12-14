@@ -119,6 +119,25 @@ execute through `GraphExecutor`.
   `canonicalize_json_value`, `hash_bytes_prefixed`, `hash_value_prefixed`
   (`canvas-json-c14n-v1`).
 
+## Signed Releases (`canvas_contracts::release`)
+
+- `ReleaseManifest`, `ReleaseFile`, `RELEASE_MANIFEST_SCHEMA` (`canvas.release.v1`)
+  — files inside the manifest directory with `size_bytes` and `sha256:`,
+  signatures embedded as artifact-style `SignatureEntry` values.
+- `build_release_manifest(&Path, name, version, target, &[PathBuf])`
+  — canonicalizes and confines files to the manifest directory, hashes/sorts
+  them and leaves the manifest unsigned.
+- `validate_release_manifest`, `release_signing_payload` — schema/name/version/
+  target/path/duplicate checks and the domain-separated canonical payload.
+- `sign_release_manifest`, `sign_release_manifest_file` — hybrid Ed25519 +
+  ML-DSA-65 signing over the release payload.
+- `verify_release_manifest`, `verify_release_manifest_with_trust`,
+  `ReleaseVerifyOutput` — re-hash files, verify all signatures and enforce
+  trusted signers (hybrid required).
+- Fuzz entry points (`canvas_contracts::fuzz`): `fuzz_graph_json`,
+  `fuzz_proof_json`, `fuzz_wasm`, `fuzz_ccl_source`, `fuzz_core_json`; the
+  `libfuzzer-sys` wrappers live in [`fuzz/`](../../fuzz/README.md).
+
 ## Node-Pack Registry (`canvas_contracts::node_packs`)
 
 - `NodePackRegistry::official() -> CanvasResult<NodePackRegistry>` — the 8

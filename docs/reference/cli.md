@@ -475,6 +475,75 @@ canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json [--out stora
 
 See [CCL text syntax](ccl-text.md) and [Graph → CoreIR migration](graph-migration.md).
 
+### `release manifest`
+
+Create a `canvas.release.v1` manifest listing release files under the
+manifest's output directory. Paths are stored POSIX-relative to the manifest,
+sorted, with byte sizes and `sha256:` hashes; files outside the release
+directory are refused. The manifest starts unsigned.
+
+```bash
+canvas-contracts release manifest --version <VERSION> --out <FILE> --file <PATH>...
+```
+
+| Option | Description |
+|--------|-------------|
+| `--version <VERSION>` | Release version (for example `0.1.0`) |
+| `--name <NAME>` | Release name [default: canvas-contracts] |
+| `--target <LABEL>` | Optional target triple label |
+| `-o, --out <FILE>` | Output manifest path; release files must live under its directory |
+| `--file <PATH>` | Release file to hash and include (repeatable) |
+
+**Example:**
+```bash
+canvas-contracts release manifest --version 0.1.0 --target x86_64-unknown-linux-gnu \
+  --out dist/release.json --file dist/canvas-contracts --file dist/README.md
+```
+
+### `release sign`
+
+Sign a release manifest with Ed25519 + ML-DSA-65 (hybrid). The signature
+covers the canonical manifest without `signatures`, under a release-specific
+domain and ML-DSA-65 context (not reusable as an artifact or safety-report
+signature).
+
+```bash
+canvas-contracts release sign --manifest <FILE> (--key-env <ENV_VAR> | --key-file <FILE>) \
+  (--pq-key-env <ENV_VAR> | --pq-key-file <FILE> | --classical-only)
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Release manifest JSON |
+| `--key-env <ENV_VAR>` / `--key-file <FILE>` | Ed25519 signing key source |
+| `--pq-key-env <ENV_VAR>` / `--pq-key-file <FILE>` | ML-DSA-65 seed source |
+| `--classical-only` | Ed25519 only; such a signature never satisfies `--trusted-signers` |
+
+### `release verify`
+
+Verify every file listed in the release manifest against its size and SHA-256
+hash, verify every signature present, and with `--trusted-signers` require a
+valid hybrid signature from a listed signer. Exits non-zero on any mismatch.
+
+```bash
+canvas-contracts release verify --manifest <FILE> [--trusted-signers <FILE>]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Release manifest JSON |
+| `--trusted-signers <FILE>` | Trusted signer policy (also read from `CANVAS_TRUSTED_SIGNERS`) |
+
+### `release inspect`
+
+Print a release manifest summary, or the full JSON with `--json`.
+
+```bash
+canvas-contracts release inspect --manifest <FILE> [--json]
+```
+
+See [Signed release manifests and fuzzing](releases.md).
+
 ### `editor`
 
 Start the visual editor server.
@@ -520,6 +589,9 @@ canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrono
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
 canvas-contracts ccl format --input storage_rw.ccl
+canvas-contracts release manifest --version 0.1.0 --out dist/release.json --file dist/canvas-contracts --file dist/README.md
+canvas-contracts release sign --manifest dist/release.json --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+canvas-contracts release verify --manifest dist/release.json --trusted-signers keys/signer.json
 canvas-contracts editor
 canvas-contracts info
 ```

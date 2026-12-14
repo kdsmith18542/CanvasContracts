@@ -15,9 +15,11 @@ pub mod config;
 pub mod core;
 pub mod debugger;
 pub mod error;
+pub mod fuzz;
 pub mod node_packs;
 pub mod nodes;
 pub mod proof;
+pub mod release;
 pub mod timestamp;
 pub mod tls;
 pub mod types;
@@ -57,6 +59,12 @@ pub use node_packs::{
     resolve_lock_for_graph, NodePackLock, NodePackManifest, NodePackRegistry, RegisteredNodePack,
 };
 pub use nodes::{Node, NodeContext, NodeDefinition, NodeRegistry};
+pub use release::{
+    build_release_manifest, release_signing_payload, sign_release_manifest,
+    sign_release_manifest_file, validate_release_manifest, verify_release_manifest,
+    verify_release_manifest_with_trust, ReleaseFile, ReleaseManifest, ReleaseVerifyOutput,
+    RELEASE_MANIFEST_SCHEMA,
+};
 pub use validation::{
     baals_wasm_v1_profile, inspect_wasm, print_wat, validate_wasm_against_profile, RuntimeProfile,
     WasmInspection, WasmValidationReport,
