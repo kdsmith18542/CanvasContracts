@@ -5,6 +5,7 @@ use crate::{
     error::CanvasResult,
     types::{NodeId, NodeType, VisualGraph},
 };
+use serde::{Deserialize, Serialize};
 
 mod optimization;
 mod pattern_recognition;
@@ -23,7 +24,11 @@ pub struct AiAssistant {
 }
 
 /// Pattern recognition result
-#[derive(Debug, Clone)]
+///
+/// Serialized to JSON for the desktop AI panel (`analyze_patterns` Tauri
+/// command). This is an advisory, local, rule-based pre-audit of the graph: it
+/// is opt-in and sits outside the signed safety report's pass/fail result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatternAnalysis {
     pub patterns_found: Vec<ContractPattern>,
     pub anti_patterns: Vec<AntiPattern>,
@@ -32,7 +37,7 @@ pub struct PatternAnalysis {
 }
 
 /// Contract pattern
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractPattern {
     pub name: String,
     pub description: String,
@@ -42,7 +47,7 @@ pub struct ContractPattern {
 }
 
 /// Anti-pattern
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AntiPattern {
     pub name: String,
     pub description: String,
@@ -52,7 +57,7 @@ pub struct AntiPattern {
 }
 
 /// Security issue
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityIssue {
     pub name: String,
     pub description: String,
@@ -63,7 +68,8 @@ pub struct SecurityIssue {
 }
 
 /// Pattern category
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PatternCategory {
     Token,
     Voting,
@@ -74,7 +80,8 @@ pub enum PatternCategory {
 }
 
 /// Severity level
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Severity {
     Low,
     Medium,
@@ -418,5 +425,85 @@ mod tests {
 
         let modified = result.modified_graph.unwrap();
         assert_eq!(modified.nodes.len(), 1);
+    }
+
+    #[test]
+    fn test_pattern_analysis_serializes_for_the_ai_panel() {
+        let config = Config::default();
+        let ai = AiAssistant::new(&config).unwrap();
+        let mut graph = VisualGraph::new("panel");
+
+        let read = uuid::Uuid::new_v4();
+        let branch = uuid::Uuid::new_v4();
+        let transfer = uuid::Uuid::new_v4();
+        let add = uuid::Uuid::new_v4();
+        let write = uuid::Uuid::new_v4();
+        // Node order matters for the window-based detectors: State, Logic,
+        // External, Arithmetic, State triggers a token pattern plus unchecked
+        // arithmetic / overflow / access-control findings.
+        for (id, node_type) in [
+            (read, "ReadStorage"),
+            (branch, "If"),
+            (transfer, "TransferValue"),
+            (add, "Add"),
+            (write, "WriteStorage"),
+        ] {
+            graph.add_node(crate::types::VisualNode::new(
+                id,
+                node_type,
+                crate::types::Position::new(0.0, 0.0),
+            ));
+        }
+        graph.add_connection(crate::types::Connection::new(
+            uuid::Uuid::new_v4(),
+            read,
+            "flow_out",
+            branch,
+            "flow_in",
+        ));
+        graph.add_connection(crate::types::Connection::new(
+            uuid::Uuid::new_v4(),
+            branch,
+            "flow_out",
+            transfer,
+            "flow_in",
+        ));
+
+        let analysis = ai.analyze_patterns(&graph).unwrap();
+        let json = serde_json::to_value(&analysis).unwrap();
+
+        assert_eq!(json["patterns_found"][0]["name"], "ERC-20 Token");
+        assert_eq!(json["patterns_found"][0]["category"], "token");
+        assert!(json["patterns_found"][0]["confidence"].as_f64().unwrap() > 0.6);
+        // Matching nodes: ReadStorage + If + TransferValue + WriteStorage
+        // (every graph node whose category is in the pattern sequence).
+        assert_eq!(
+            json["patterns_found"][0]["nodes"].as_array().unwrap().len(),
+            4
+        );
+
+        let anti_patterns = json["anti_patterns"].as_array().unwrap();
+        assert!(anti_patterns.iter().any(|item| {
+            item["name"] == "Unchecked Arithmetic"
+                && item["severity"] == "high"
+                && item["suggestion"].is_string()
+                && item["nodes"].is_array()
+        }));
+        let security = json["security_issues"].as_array().unwrap();
+        assert!(security.iter().any(|item| {
+            item["name"] == "Integer Overflow"
+                && item["severity"] == "high"
+                && item["cve_reference"] == "CVE-2018-10299"
+                && item["mitigation"].is_string()
+        }));
+        assert!(
+            security
+                .iter()
+                .any(|item| item["name"] == "Access Control Bypass"
+                    && item["cve_reference"].is_null())
+        );
+        let suggestions = json["suggestions"].as_array().unwrap();
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.iter().all(|item| item.is_string()));
     }
 }

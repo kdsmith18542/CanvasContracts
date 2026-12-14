@@ -30,12 +30,149 @@ export interface AuditBundleResult {
     }
 }
 
+export type AiSeverity = 'low' | 'medium' | 'high' | 'critical'
+export type AiPatternCategory = 'token' | 'voting' | 'escrow' | 'marketplace' | 'governance' | 'custom'
+
+export interface AiContractPattern {
+    name: string
+    description: string
+    confidence: number
+    nodes: string[]
+    category: AiPatternCategory
+}
+
+export interface AiAntiPattern {
+    name: string
+    description: string
+    severity: AiSeverity
+    nodes: string[]
+    suggestion: string
+}
+
+export interface AiSecurityIssue {
+    name: string
+    description: string
+    severity: AiSeverity
+    nodes: string[]
+    cve_reference: string | null
+    mitigation: string
+}
+
+export interface AiPatternAnalysis {
+    patterns_found: AiContractPattern[]
+    anti_patterns: AiAntiPattern[]
+    security_issues: AiSecurityIssue[]
+    suggestions: string[]
+}
+
+export interface BackendPort {
+    id: string
+    name: string
+    value_type: string
+    required: boolean
+    description: string | null
+}
+
+export interface BackendVisualNode {
+    id: string
+    node_type: string
+    position: { x: number; y: number }
+    size: { width: number; height: number }
+    inputs: BackendPort[]
+    outputs: BackendPort[]
+    properties: Record<string, unknown>
+    metadata: Record<string, string>
+}
+
+export interface BackendConnection {
+    id: string
+    source_node: string
+    source_port: string
+    target_node: string
+    target_port: string
+    metadata: Record<string, string>
+}
+
+export interface BackendVisualGraph {
+    schema_version: string
+    id: string
+    name: string
+    description?: string
+    nodes: BackendVisualNode[]
+    connections: BackendConnection[]
+    metadata: Record<string, string>
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function hash32(input: string): number {
+    let hash = 0x811c9dc5
+    for (let i = 0; i < input.length; i++) {
+        hash ^= input.charCodeAt(i)
+        hash = Math.imul(hash, 0x01000193) >>> 0
+    }
+    return hash >>> 0
+}
+
+/** Stable UUID for canvas ids (React Flow node ids are not UUIDs). */
+export function backendUuid(seed: string): string {
+    if (UUID_PATTERN.test(seed)) return seed.toLowerCase()
+    const hex = [0, 1, 2, 3]
+        .map((index) => hash32(`${seed}#${index}`).toString(16).padStart(8, '0'))
+        .join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+/**
+ * Converts the editor's canvas graph shape (`nodes` with React Flow ids/labels,
+ * `edges`) into the backend `canvas.graph.v1` shape (`node_type`, `size`,
+ * `properties`, `connections`, UUID ids) expected by the Tauri commands.
+ */
+export function toBackendGraph(graph: VisualGraph): BackendVisualGraph {
+    const rawNodes: any[] = graph.nodes ?? []
+    const nodes: BackendVisualNode[] = rawNodes.map((node) => ({
+        id: backendUuid(String(node.id)),
+        node_type: node.node_type ?? node.data?.nodeType ?? node.data?.label ?? node.type ?? 'Unknown',
+        position: {
+            x: typeof node.position?.x === 'number' ? node.position.x : 0,
+            y: typeof node.position?.y === 'number' ? node.position.y : 0,
+        },
+        size: node.size ?? { width: 120, height: 80 },
+        inputs: node.inputs ?? [],
+        outputs: node.outputs ?? [],
+        properties: node.properties ?? node.data?.properties ?? {},
+        metadata: node.metadata ?? {},
+    }))
+    const rawEdges: any[] = (graph as any).connections ?? graph.edges ?? []
+    const connections: BackendConnection[] = rawEdges.map((edge) => {
+        const source = String(edge.source_node ?? edge.source ?? '')
+        const target = String(edge.target_node ?? edge.target ?? '')
+        return {
+            id: backendUuid(String(edge.id ?? `${source}->${target}`)),
+            source_node: backendUuid(source),
+            source_port: edge.source_port ?? edge.sourceHandle ?? 'flow_out',
+            target_node: backendUuid(target),
+            target_port: edge.target_port ?? edge.targetHandle ?? 'flow_in',
+            metadata: edge.metadata ?? {},
+        }
+    })
+    return {
+        schema_version: graph.schema_version ?? 'canvas.graph.v1',
+        id: backendUuid(String(graph.id ?? graph.name ?? 'graph')),
+        name: graph.name ?? 'Contract',
+        description: graph.description,
+        nodes,
+        connections,
+        metadata: graph.metadata ?? {},
+    }
+}
+
 export class TauriService {
     static async compileContract(graph: VisualGraph, optimizationLevel: number = 1): Promise<CompilationResult> {
         try {
             const result = await invoke('compile_contract', {
                 request: {
-                    graph,
+                    graph: toBackendGraph(graph),
                     optimization_level: optimizationLevel
                 }
             })
@@ -47,17 +184,17 @@ export class TauriService {
 
     static async validateGraph(graph: VisualGraph): Promise<ValidationResult> {
         try {
-            const result = await invoke('validate_graph', { graph })
+            const result = await invoke('validate_graph', { graph: toBackendGraph(graph) })
             return result as ValidationResult
         } catch (error) {
             throw new Error(`Validation failed: ${error}`)
         }
     }
 
-    static async analyzePatterns(graph: VisualGraph): Promise<any> {
+    static async analyzePatterns(graph: VisualGraph): Promise<AiPatternAnalysis> {
         try {
-            const result = await invoke('analyze_patterns', { graph })
-            return result
+            const result = await invoke('analyze_patterns', { graph: toBackendGraph(graph) })
+            return result as AiPatternAnalysis
         } catch (error) {
             throw new Error(`Pattern analysis failed: ${error}`)
         }
@@ -97,7 +234,7 @@ export class TauriService {
 
     static async debugStart(graph: VisualGraph): Promise<DebugState> {
         try {
-            const result = await invoke('debug_start', { graph })
+            const result = await invoke('debug_start', { graph: toBackendGraph(graph) })
             return {
                 state: 'paused',
                 current_step: 0,

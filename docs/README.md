@@ -52,7 +52,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 | Frontend | ✅ Toolbar, undo/redo, save/load, deploy, ContractMonitor |
 | Debugger | ✅ Breakpoints, step-through (library + desktop panel) |
 | Dormancy Oracle | ⚠️ Validates and simulates end-to-end; cannot build for BaaLS yet (no host functions for proof/crypto/Resurgence nodes) |
-| AI assistant | ⚠️ Library module with tests; frontend panel is still placeholder data |
+| AI assistant | ✅ Library module with tests, serialized `PatternAnalysis`, and Tauri `analyze_patterns` wired to the desktop AI panel (opt-in advisory pre-audit, outside the signed safety report) |
 | Deployment library (blue-green, canary, monitoring) | ⚠️ Library module compiles with unit tests; no CLI subcommands |
 
 ## Artifact Consumers
