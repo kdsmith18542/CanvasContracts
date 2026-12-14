@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw` and synthetic constant-`If`/read-add graphs with GraphExecutor fidelity and Lean checker acceptance, and refuses unsupported fixtures/nodes with reasons; checker not yet wired into `artifact build`; specs/limits/`when` guards, remaining graph nodes and the Lean rule proofs not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 46 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 21 corrupted core forms + non-canonical CBOR; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow and an `AllTypes` contract that pass the Lean checker; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw` and synthetic constant-`If`/read-add graphs with GraphExecutor fidelity and Lean checker acceptance, and refuses unsupported fixtures/nodes with reasons; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; checker not yet wired into `artifact build`; specs/limits/`when` guards, remaining graph nodes and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
@@ -39,12 +39,14 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 298 tests passing
+cargo test --jobs 2                 # 305 tests passing
 cargo test --test hardening_property_tests   # proptest + deterministic mutation fuzz
 cargo test --test malicious_wasm_tests       # malicious WASM corpus
 cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 CANVAS_REQUIRE_LEAN=1 cargo test --test lean_checker_tests        # per-build checker accepts/refuses
+cargo test --test ccl_text_tests --test ccl_migration_tests       # CCL round-trip + graph migration
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --json
 cd frontend && npm run build        # tsc + vite build
 cd frontend && npm run tauri dev    # desktop app
 cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
@@ -176,6 +178,24 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    Unsupported fixtures/nodes (`branching_*` string storage, `dormancy_oracle`
    `DecodeProof`/`VerifySignature`, dynamic `If`, negative integers, repeated
    writes, read-before-write, non-integer storage) are refused with reasons.
+
+   CoreIR → CCL text printing landed in `src/ccl/from_core.rs`:
+   `core_to_text(&CoreContract)` reconstructs the CCL syntax tree, prints the
+   canonical form, and self-checks that parsing and lowering give back exactly
+   the same CoreIR (refusing rather than silently changing a contract's hash).
+   Token, Escrow, `AllTypes`, a precedence-heavy contract and every supported
+   migrated graph round-trip to the identical CoreIR hash and pass the Lean
+   checker. Non-representable CoreIR forms (explicit `SetState`, constant or
+   parameter `Bind`s, `vault` assets, `Map` `max_entries`, unit and
+   non-negative int literals, sends without a linear asset or with literal
+   recipients, non-identifier names) are refused with reasons. Graph → CCL
+   migration (`src/ccl/migrate.rs`, `graph_to_ccl(&VisualGraph)` and CLI
+   `ccl migrate --input <graph> [--out] [--json]`) composes lowering and
+   printing, sanitizes non-identifier graph titles with a note, preserves
+   lowering notes, and refuses unsupported fixtures with their lowering
+   reasons; `ccl format` prints canonical CCL from a file.
+   `tests/ccl_text_tests.rs` (9 tests) and `tests/ccl_migration_tests.rs`
+   (5 tests) cover round-trips, refusals, fidelity and the CLI.
    Still to do: call the checker from `artifact build` once CoreIR is produced
    by the compiler/back end, convert remaining graph node types, remaining
    text rules/type checker, keeping all existing test graphs green through the
@@ -217,7 +237,15 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
      `main`).
    Still pending: signed release artifacts and coverage-guided fuzz targets
    (e.g. cargo-fuzz); every change through a reviewed PR.
-10. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
+10. **Canvas ↔ text round-trip and graph migration** — done for CoreIR v1
+    contracts the text front end can express: `ccl::core_to_text`
+    (CoreIR → canonical CCL with self-checked round-trip/refusals),
+    `ccl::graph_to_ccl` (graph → CoreIR → CCL with notes, identifier
+    sanitization and refusal reasons), and CLI `ccl format` / `ccl migrate`
+    (`--out`, `--json`). Remaining: dynamic editing/layout file mapping
+    between canvas tree ids and text (source-of-truth UI integration) and
+    converting the graph nodes CoreIR v1 still lacks.
+11. **Frontend UX** — finish WIT ABI/Archive/Safety report panels from the spec.
 
 ## Working Agreements
 

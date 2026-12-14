@@ -38,8 +38,11 @@ pub fn format_contract(contract: &Contract) -> String {
         }
         let _ = writeln!(out, "  }}");
     }
-    for handler in &contract.handlers {
-        out.push('\n');
+    let has_contract_items = has_declarations || !contract.storage.is_empty();
+    for (index, handler) in contract.handlers.iter().enumerate() {
+        if index > 0 || has_contract_items {
+            out.push('\n');
+        }
         let params: Vec<String> = handler
             .params
             .iter()

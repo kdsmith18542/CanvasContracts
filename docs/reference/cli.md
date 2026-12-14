@@ -420,6 +420,39 @@ canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json [--out nod
 
 See [Node Packs](node-packs.md) for the manifest and lock-file formats.
 
+### `ccl format`
+
+Parse a CCL text contract and print its canonical form (stable formatting and
+text hash; comments and whitespace are dropped).
+
+```bash
+canvas-contracts ccl format --input contract.ccl
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input CCL file |
+
+### `ccl migrate`
+
+Convert a legacy `canvas.graph.v1` graph JSON file to canonical CCL text. The
+conversion runs `lower_graph` and `core_to_text`, self-checks that the text
+lowers back to the same CoreIR, and reports unsupported graphs or nodes with
+the lowering reason on stderr (exit code 1). Graph lowering notes are printed
+as `note:` lines on stderr, or included in the JSON report.
+
+```bash
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json [--out storage_rw.ccl] [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON file |
+| `-o, --out <FILE>` | Also write the CCL text to this file |
+| `--json` | Emit a JSON report (`contract`, `handler`, `text`, `text_hash`, `core_ir_hash`, `notes`) instead of raw text |
+
+See [CCL text syntax](ccl-text.md) and [Graph → CoreIR migration](graph-migration.md).
+
 ### `editor`
 
 Start the visual editor server.
@@ -463,6 +496,8 @@ canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
 canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key my-key
 canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
+canvas-contracts ccl format --input storage_rw.ccl
 canvas-contracts editor
 canvas-contracts info
 ```

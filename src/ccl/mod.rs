@@ -9,20 +9,26 @@
 //!   affect the text hash);
 //! - [`lower`] lowers the tree to [`crate::core::CoreContract`] (CoreIR v1),
 //!   refusing dropped/reused linear assets, missing capabilities, undeclared
-//!   storage maps/states/roles and effects not declared in `uses`.
+//!   storage maps/states/roles and effects not declared in `uses`;
+//! - [`from_core`] prints CoreIR back to canonical CCL text;
+//! - [`migrate`] converts legacy `canvas.graph.v1` graphs to canonical CCL.
 //!
 //! Specs (`ensures`, `requires`, `invariant`), `limit` clauses and `when`
 //! guards are not part of CoreIR v1 yet and are reported as unsupported.
 //! `docs/reference/ccl-text.md` documents the accepted grammar.
 
 pub mod ast;
+pub mod from_core;
 pub mod lexer;
 pub mod lower;
+pub mod migrate;
 pub mod parser;
 pub mod printer;
 
 pub use ast::Contract;
+pub use from_core::{core_to_contract, core_to_text, CoreToTextError};
 pub use lower::lower;
+pub use migrate::{contract_identifier, graph_to_ccl, GraphToCclError, MigratedGraph};
 pub use parser::parse;
 pub use printer::format_contract;
 

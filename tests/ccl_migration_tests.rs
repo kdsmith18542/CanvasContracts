@@ -1,0 +1,339 @@
+//! Graph -> CCL text migration tests and CLI coverage.
+//!
+//! `graph_to_ccl` composes graph -> CoreIR lowering with CoreIR -> CCL
+//! printing. These tests check that:
+//! - the printed text is canonical, reparses and lowers back to the migrated
+//!   CoreIR, and that the migrated contract equals direct graph lowering apart
+//!   from a sanitized contract identifier;
+//! - the Lean per-build checker accepts the migrated contract's canonical CBOR;
+//! - unsupported fixtures are refused with the lowering reason (never silently
+//!   changed);
+//! - CLI `ccl migrate` and `ccl format` work end to end.
+
+use canvas_contracts::ccl::{contract_identifier, graph_to_ccl, parse_contract};
+use canvas_contracts::core::graph_lowering::lower_graph;
+use canvas_contracts::core::lean_checker::run_lean_checker;
+use canvas_contracts::core::CoreContract;
+use canvas_contracts::types::VisualGraph;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn load_fixture(name: &str) -> VisualGraph {
+    let path = manifest_dir()
+        .join("tests/fixtures")
+        .join(format!("{name}.json"));
+    let data = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+    serde_json::from_str(&data).unwrap_or_else(|error| panic!("failed to parse fixture: {error}"))
+}
+
+fn lean_cli() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "core_cli.exe"
+    } else {
+        "core_cli"
+    };
+    let built = manifest_dir().join("lean/.lake/build/bin").join(exe_name);
+    if built.is_file() {
+        return Some(built);
+    }
+    let lake = std::env::var("LAKE_BIN").unwrap_or_else(|_| "lake".to_string());
+    let status = Command::new(&lake)
+        .args(["build", "core_cli"])
+        .current_dir(manifest_dir().join("lean"))
+        .status()
+        .ok()?;
+    if status.success() && built.is_file() {
+        Some(built)
+    } else {
+        None
+    }
+}
+
+fn assert_lean_accepts(name: &str, contract: &CoreContract) {
+    let Some(cli) = lean_cli() else {
+        if std::env::var("CANVAS_REQUIRE_LEAN").as_deref() == Ok("1") {
+            panic!("CANVAS_REQUIRE_LEAN=1 but the Lean core_cli runner is not available");
+        }
+        eprintln!("skipping Lean checker for migrated graph '{name}'");
+        return;
+    };
+    let bytes = contract.canonical_bytes().unwrap();
+    let run = run_lean_checker(&cli, &bytes).unwrap();
+    assert!(
+        run.report.accepted(),
+        "Lean checker refused migrated graph '{name}': {:?}",
+        run.report
+    );
+    assert_eq!(run.exit_code, Some(0));
+    eprintln!(
+        "graph -> CoreIR -> CCL -> Lean checker accepted '{name}' ({} canonical CBOR bytes)",
+        bytes.len()
+    );
+}
+
+#[test]
+fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
+    for fixture in ["simple_arithmetic", "multi_arithmetic", "storage_rw"] {
+        let graph = load_fixture(fixture);
+        let migrated = graph_to_ccl(&graph).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+
+        // Migrated contract equals direct lowering, except for the contract
+        // name sanitized into a CCL identifier.
+        let direct = lower_graph(&graph).unwrap();
+        let expected_name = contract_identifier(&graph.name);
+        let mut expected_contract = direct.contract.clone();
+        expected_contract.name = expected_name.clone();
+        assert_eq!(migrated.contract, expected_contract, "{fixture}: contract");
+        assert_eq!(migrated.handler_name, direct.handler_name);
+        assert_eq!(migrated.contract.name, expected_name);
+        assert!(
+            migrated
+                .text
+                .starts_with(&format!("contract {expected_name} {{")),
+            "{fixture}: header\n{}",
+            migrated.text
+        );
+
+        // Text is canonical and parses/lowers back to the same CoreIR.
+        let tree = parse_contract(&migrated.text).unwrap();
+        assert_eq!(tree.canonical_text(), migrated.text, "{fixture}: canonical");
+        assert_eq!(tree.text_hash(), migrated.text_hash, "{fixture}: text hash");
+        assert!(migrated.text_hash.starts_with("sha256:"));
+        let lowered = tree.to_core().unwrap();
+        assert_eq!(lowered, migrated.contract, "{fixture}: text lowering");
+        assert_eq!(
+            lowered.core_ir_hash().unwrap(),
+            migrated.contract.core_ir_hash().unwrap(),
+            "{fixture}: core hash"
+        );
+
+        // Lowering notes are preserved; a renamed contract adds one note.
+        for note in &direct.notes {
+            assert!(
+                migrated.notes.contains(note),
+                "{fixture}: missing lowering note {note:?}"
+            );
+        }
+        assert!(migrated.notes.iter().any(|note| note.contains("checking")
+            || note.contains("GraphResult")
+            || note.contains("folded")
+            || note.contains("checked u128")
+            || note.contains("by anyone")));
+        if graph.name != expected_name {
+            assert!(
+                migrated
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("not a CCL identifier")
+                        && note.contains(&expected_name)),
+                "{fixture}: rename note missing: {:?}",
+                migrated.notes
+            );
+        }
+        assert_lean_accepts(fixture, &migrated.contract);
+        eprintln!(
+            "migrated {fixture}: {} CCL lines, {} note(s), {}",
+            migrated.text.lines().count(),
+            migrated.notes.len(),
+            migrated.text_hash
+        );
+    }
+}
+
+#[test]
+fn unsupported_fixtures_are_refused_with_lowering_reasons() {
+    for (fixture, needles) in [
+        (
+            "branching_true",
+            vec!["WriteStorage", "branch_result", "u128 amounts only"],
+        ),
+        (
+            "branching_false",
+            vec!["branch_result", "u128 amounts only"],
+        ),
+        (
+            "dormancy_oracle",
+            vec!["cannot represent yet", "DecodeProof", "VerifySignature"],
+        ),
+    ] {
+        let graph = load_fixture(fixture);
+        let error = graph_to_ccl(&graph)
+            .expect_err(&format!("{fixture} should be refused"))
+            .to_string();
+        assert!(
+            error.contains("cannot migrate graph to CCL"),
+            "{fixture}: {error}"
+        );
+        for needle in needles {
+            assert!(
+                error.contains(needle),
+                "{fixture}: expected {needle:?} in {error}"
+            );
+        }
+        eprintln!("refused migration {fixture}: {error}");
+    }
+}
+
+#[test]
+fn contract_identifier_sanitizes_graph_names() {
+    assert_eq!(
+        contract_identifier("Simple Arithmetic"),
+        "Simple_Arithmetic"
+    );
+    assert_eq!(contract_identifier("storage_rw"), "storage_rw");
+    assert_eq!(contract_identifier("My-Graph #2!"), "My_Graph__2_");
+    assert_eq!(contract_identifier("2fast"), "_2fast");
+    assert_eq!(contract_identifier(""), "Contract");
+    assert_eq!(contract_identifier("δ-contract"), "__contract");
+    for name in [
+        "Simple Arithmetic",
+        "My-Graph #2!",
+        "2fast",
+        "",
+        "δ-contract",
+        "a b c",
+    ] {
+        let ident = contract_identifier(name);
+        let tree = parse_contract(&format!(
+            "contract {ident} {{\n  handler main()\n    by anyone\n    uses now\n  {{\n  }}\n}}\n"
+        ))
+        .unwrap_or_else(|error| panic!("{name:?} -> {ident}: {error}"));
+        assert_eq!(tree.name, ident);
+    }
+}
+
+fn temp_path(suffix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "canvas-ccl-migration-{}-{suffix}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn cli_ccl_migrate_and_format_work_end_to_end() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let graph_path = "tests/fixtures/simple_arithmetic.json";
+
+    let expected = graph_to_ccl(&load_fixture("simple_arithmetic")).unwrap();
+
+    // Default output: canonical CCL text on stdout, notes on stderr.
+    let run = Command::new(exe)
+        .args(["ccl", "migrate", "--input", graph_path])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "ccl migrate failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(stdout, expected.text);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("note:"), "notes on stderr: {stderr}");
+    assert!(stderr.contains("not a CCL identifier"), "{stderr}");
+    let tree = parse_contract(&stdout).unwrap();
+    assert_eq!(tree.to_core().unwrap(), expected.contract);
+
+    // JSON report and --out file.
+    let out_path = temp_path("out.ccl");
+    let json_run = Command::new(exe)
+        .args([
+            "ccl",
+            "migrate",
+            "--input",
+            graph_path,
+            "--out",
+            out_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_run.status.success(),
+        "ccl migrate --json failed: {}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let json_stdout = String::from_utf8(json_run.stdout).unwrap();
+    let json_start = json_stdout.find('{').expect("JSON report on stdout");
+    let report: serde_json::Value = serde_json::from_str(&json_stdout[json_start..]).unwrap();
+    assert_eq!(report["contract"], "Simple_Arithmetic");
+    assert_eq!(report["handler"], "main");
+    assert_eq!(report["text"], expected.text);
+    assert_eq!(report["text_hash"], expected.text_hash);
+    assert_eq!(
+        report["core_ir_hash"],
+        expected.contract.core_ir_hash().unwrap()
+    );
+    assert!(report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note.as_str().unwrap().contains("checked u128")));
+    assert_eq!(std::fs::read_to_string(&out_path).unwrap(), expected.text);
+    let _ = std::fs::remove_file(&out_path);
+
+    // ccl format normalizes comments/whitespace to canonical text.
+    let messy = format!(
+        "// leading comment\ncontract {name}\n{{\n  handler main() by anyone uses now {{ }}\n}}\n",
+        name = "Messy"
+    );
+    let messy_path = temp_path("messy.ccl");
+    std::fs::write(&messy_path, &messy).unwrap();
+    let format_run = Command::new(exe)
+        .args(["ccl", "format", "--input", messy_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        format_run.status.success(),
+        "ccl format failed: {}",
+        String::from_utf8_lossy(&format_run.stderr)
+    );
+    let canonical = String::from_utf8(format_run.stdout).unwrap();
+    assert_eq!(canonical, parse_contract(&messy).unwrap().canonical_text());
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+    let _ = std::fs::remove_file(&messy_path);
+}
+
+#[test]
+fn cli_ccl_migrate_reports_unsupported_graphs_and_invalid_text() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+
+    let refused = Command::new(exe)
+        .args([
+            "ccl",
+            "migrate",
+            "--input",
+            "tests/fixtures/dormancy_oracle.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "unsupported graph must fail");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("DecodeProof"), "{stderr}");
+    assert!(stderr.contains("VerifySignature"), "{stderr}");
+
+    let bad_source = temp_path("bad.ccl");
+    std::fs::write(&bad_source, "contract Broken { handler h( }\n").unwrap();
+    let invalid = Command::new(exe)
+        .args(["ccl", "format", "--input", bad_source.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success(), "invalid CCL must fail");
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("CCL parse failed"), "{stderr}");
+    let _ = std::fs::remove_file(&bad_source);
+}
