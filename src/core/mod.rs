@@ -15,7 +15,10 @@
 //! Lean toolchain is wired in.
 
 pub mod cbor;
+pub mod differential;
 pub mod interp;
+#[doc(hidden)]
+pub mod serde_decimal;
 
 pub use cbor::{Cbor, CborError};
 pub use interp::{
@@ -199,9 +202,11 @@ impl StorageField {
 pub enum CoreType {
     Unit,
     Bool,
+    #[serde(rename = "uint")]
     UInt {
         bits: u16,
     },
+    #[serde(rename = "int")]
     Int {
         bits: u16,
     },
@@ -458,8 +463,10 @@ impl Operand {
 pub enum Literal {
     Unit,
     Bool(bool),
-    UInt(u128),
-    Int(i128),
+    #[serde(rename = "uint")]
+    UInt(#[serde(with = "serde_decimal::u128_decimal")] u128),
+    #[serde(rename = "int")]
+    Int(#[serde(with = "serde_decimal::i128_decimal")] i128),
     Text(String),
     Bytes(Vec<u8>),
 }

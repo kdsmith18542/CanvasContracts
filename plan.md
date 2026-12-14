@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock` |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); per-build Lean checker, graph lowering and CCL text syntax not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness (`src/core/differential.rs` + `core_cli`) agrees on 46 calls across Token, Escrow, linear-rule and Toolbox scenarios; per-build Lean checker, graph lowering and CCL text syntax not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
@@ -38,8 +38,9 @@ Tauri desktop editor.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --jobs 2 --all-targets --all-features -- -D warnings
-cargo test --jobs 2                 # 244 tests passing
-cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples and proofs
+cargo test --jobs 2                 # 251 tests passing
+cd lean && lake build               # Lean 4.36.0 CoreIR spec, examples, proofs + core_cli
+CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests   # Rust ↔ Lean outcomes agree
 cd frontend && npm run build        # tsc + vite build
 cd frontend && npm run tauri dev    # desktop app
 cd frontend && npm run tauri -- build --debug --bundles none   # hardened exe
@@ -114,9 +115,18 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
    the executable rules with proved facts (`maxU128_add_one_overflows`,
    `checkedSubU_underflow`, `call_keeps_contract`), and `CanvasCore.Examples`
    runs the same Token/Escrow scenarios through `#guard` during `lake build`.
-   Next: per-build Lean checker over the canonical CBOR, a differential
-   Rust/Lean harness, graph → CoreIR lowering and the CCL text syntax, keeping
-   all existing test graphs green through the new core.
+   The Rust ↔ Lean differential harness landed: `src/core/differential.rs`
+   emits scenario JSON (`contract`, `initial_balances`, `calls`) and normalized
+   outcomes (`results`, final `state`, storage snapshot with hex tagged keys);
+   `lean/CanvasCore/Differential.lean` decodes the same JSON, executes it on
+   the Lean interpreter and `core_cli` prints the same outcome shape. Six
+   integration tests in `tests/lean_differential_tests.rs` compare Rust and
+   Lean outcomes over 46 calls (Token, Escrow, linear-use rules, and a Toolbox
+   contract covering every `CoreType`, every expression form, all abort
+   reasons, `u128`/`i128` edge cases and bytes/text/bool/int keys); they skip
+   when no Lean runner exists unless `CANVAS_REQUIRE_LEAN=1`. Next: per-build
+   Lean checker over the canonical CBOR, graph → CoreIR lowering and the CCL
+   text syntax, keeping all existing test graphs green through the new core.
 8. **Wire the AI assistant panel** — expose `analyze_patterns` in the Tauri app
    instead of placeholder UI data; keep AI pre-audit opt-in and outside the
    signed pass/fail per the product plan.

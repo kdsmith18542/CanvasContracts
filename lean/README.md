@@ -17,6 +17,13 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   contracts as CoreIR values; `#guard` checks run the scenarios at compile
   time (mint/transfer conservation, insufficient balance, role checks, actor
   guard, release-once typestate, queued send, atomic abort).
+- `CanvasCore/Differential.lean` + `Main.lean` — the Rust ↔ Lean differential
+  harness: `core_cli <scenario.json>` decodes the scenario JSON emitted by
+  `src/core/differential.rs`, runs the calls on the Lean interpreter and prints
+  the normalized outcome JSON. `tests/lean_differential_tests.rs` runs the same
+  scenarios on the Rust interpreter and asserts both JSON outcomes are equal
+  (Token, Escrow, linear-use rules, and a 31-call Toolbox contract covering
+  every `CoreType`, every expression form and all abort reasons).
 
 ## Build
 
@@ -29,16 +36,28 @@ lake build
 ```
 
 Expected output ends with `Build completed successfully`; a failing `#guard`
-or theorem fails the build. Run this in CI alongside `cargo test` (the
-workflow file needs a `lean` job, which requires a token with `workflow`
-scope to edit).
+or theorem fails the build. `lake build` also builds
+`lean/.lake/build/bin/core_cli` (`.exe` on Windows).
+
+With `core_cli` built, the differential tests compare both interpreters:
+
+```bash
+cargo test --test lean_differential_tests -- --nocapture
+# enforce the Lean runner (fail instead of skipping when it is missing):
+CANVAS_REQUIRE_LEAN=1 cargo test --test lean_differential_tests
+```
+
+The tests look for `CANVAS_LEAN_CORE_CLI`, then
+`lean/.lake/build/bin/core_cli[.exe]`, then try `lake build core_cli` using
+`LAKE_BIN` or `lake` on `PATH`. Without a Lean toolchain they print a skip
+line and pass unless `CANVAS_REQUIRE_LEAN=1`.
 
 ## Not yet done
 
-- Per-build checker: parse the canonical CoreIR bytes emitted by Rust and
-  re-check the core rules (translation validation).
-- Differential harness that runs the same CoreIR contract and transaction
-  history through the Rust and Lean interpreters and compares outcomes.
+- Per-build checker: parse the canonical CBOR emitted by Rust and re-check the
+  core rules (translation validation).
 - Proofs of the six core rules (asset conservation, honest effects, no write
   after send, capabilities, typestate, bounded execution); the current
   theorems only cover arithmetic overflow/underflow and contract preservation.
+- A CI `lean` job: the workflow file needs an edit with a token that has
+  `workflow` scope (see `plan.md`).
