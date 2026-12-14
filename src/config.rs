@@ -144,11 +144,11 @@ impl Default for RuntimeConfig {
 impl Default for BaalsConfig {
     fn default() -> Self {
         Self {
-            node_url: "http://localhost:8080".to_string(),
+            node_url: "http://localhost:18080".to_string(),
             connection_timeout: 30,
             retry_attempts: 3,
             enable_local_node: true,
-            local_node_port: 8080,
+            local_node_port: 18080,
             auth_token: None,
         }
     }
@@ -439,6 +439,8 @@ mod tests {
         assert_eq!(config.app.name, "Canvas Contracts");
         assert_eq!(config.compiler.optimization_level, 2);
         assert!(config.runtime.gas_metering);
+        assert_eq!(config.baals.node_url, "http://localhost:18080");
+        assert_eq!(config.baals.local_node_port, 18080);
     }
 
     #[test]

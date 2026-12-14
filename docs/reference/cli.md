@@ -96,7 +96,8 @@ canvas-contracts deploy (--manifest <FILE> | --contract <FILE>) --key <FILE> [OP
 | `-a, --args <JSON>` | Constructor arguments (JSON); when omitted the node does not call `init` |
 | `--trusted-signers <FILE>` | Require a valid Ed25519 + ML-DSA-65 signature from a listed signer (also read from `CANVAS_TRUSTED_SIGNERS`) |
 
-The deploy goes to `baals.node_url`. The in-memory mock is used only when
+The deploy goes to `baals.node_url` (default `http://localhost:18080`, override
+with `CANVAS_BAALS_NODE_URL`; live testnet: `https://baals.resurge.cc`). The in-memory mock is used only when
 `baals.node_url = "mock"` or `development.mock_baals = true`; a mock deploy
 says so and never writes a receipt into the manifest. Node errors (non-2xx
 responses, a missing contract id) fail the command.
@@ -135,6 +136,11 @@ Resurgence, cross-contract calls, value transfer) are refused at build time;
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
+
+`node-pack.lock` pins every official node pack (`@canvas/...`) that provides a
+node type used by the graph: its version, canonical manifest hash and node
+list. Its hash is recorded in the manifest as `source.node_pack_lock_hash` and
+re-validated against the official registry by `artifact verify`.
 
 ### `artifact verify`
 
@@ -312,9 +318,17 @@ canvas-contracts archive submit --bundle <FILE> --chrononode-url <URL>
 | `-u, --chrononode-url <URL>` | ChronoNode base URL |
 | `-m, --manifest <FILE>` | Optional manifest path to update with archive pointer/checkpoint fields |
 
+`POST /v1/artifacts` is a mutating ChronoNode endpoint. If the server has
+`CHRONONODE_API_KEY` configured it requires an `X-API-Key` header (503 when the
+server key is unset, 401 for a wrong key). The Canvas Contracts client does not
+send this header yet, so archive against an unprotected local node until API-key
+support lands. Canonical live endpoint: `https://chrono.resurge.cc` (aliases
+such as `chrono.baals.network` remain live). See
+[Ecosystem Endpoints](ecosystem-endpoints.md).
+
 **Example:**
 ```bash
-canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
 ```
 
 ### `archive verify`
@@ -333,6 +347,47 @@ canvas-contracts archive verify --content-hash <HASH>
 ```bash
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
+
+### `nodepack list`
+
+List the official node packs compiled into the CLI.
+
+```bash
+canvas-contracts nodepack list [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--json` | Emit the pack list, manifest hashes, node types and security metadata as JSON |
+
+### `nodepack validate`
+
+Validate a `canvas.nodepack.v1` manifest file against the compiler node
+catalogue (node types, categories, gas costs, host imports, WIT dependencies,
+security metadata and uniqueness rules).
+
+```bash
+canvas-contracts nodepack validate --manifest node-packs/core.json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Node-pack manifest JSON file |
+
+### `nodepack lock`
+
+Resolve the node packs a graph depends on and emit its `node-pack.lock`.
+
+```bash
+canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json [--out node-pack.lock]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON file |
+| `-o, --out <FILE>` | Write the lock file to this path; prints JSON to stdout when omitted |
+
+See [Node Packs](node-packs.md) for the manifest and lock-file formats.
 
 ### `editor`
 
@@ -375,7 +430,7 @@ canvas-contracts artifact inspect --manifest dist/contracts/StorageRW/canvas.con
 canvas-contracts wasm validate --wasm dist/contracts/StorageRW/contract.wasm --out dist/contracts/StorageRW/validation.json
 canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
 canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key my-key
-canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.baals.network --manifest dist/contracts/StorageRW/canvas.contract.json
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 canvas-contracts editor
 canvas-contracts info

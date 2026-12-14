@@ -132,7 +132,5 @@ frontend/src-tauri/gen/
 # Local development
 .local/
 
-# Project planning
-plan.md
-agents.md
-AGENTS.md
+# Local tooling data
+.canvas-contracts/

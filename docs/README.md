@@ -2,19 +2,27 @@
 
 Welcome to the Canvas Contracts documentation!
 
-> **Current release state (2026-05-25):** Core graph/runtime/compiler pipeline is active, plus verifiable artifact generation, WIT package tooling, ChronoNode archive submission, and BaaLS deployment. See [plan.md](../plan.md) for milestone tracking.
+> **Current release state (2026-12-14):** Core graph/runtime/compiler pipeline,
+> verifiable artifact generation + hybrid signing, WIT tooling, node-pack
+> registry, ChronoNode archive submission, and BaaLS deployment are active. See
+> [plan.md](../plan.md) for milestone tracking.
 
 ## Table of Contents
 
 ### Getting Started
-- [Quick Start Guide](getting-started/quick-start.md) — Install and build your first contract
+- [Quick Start Guide](getting-started/quick-start.md) — Install, build, CLI tour and desktop editor
 - [Architecture Spec](canvascontracts.md) — Original technical specification
 
 ### User Guide
 - [Visual Editor](user-guide/visual-editor.md) — Interface and workflow guide
+- [Node Types](user-guide/node-types.md) — All 39 built-in nodes, gas, BaaLS support
+- [Custom Nodes](user-guide/custom-nodes.md) — Custom node builder and limitations
+- [Debugging](user-guide/debugging.md) — Simulation traces and debugger
 
-### CLI Reference
+### CLI & Reference
 - [CLI Commands](reference/cli.md) — Available `canvas-contracts` commands
+- [Node Packs](reference/node-packs.md) — Node-pack manifests, registry validation and lock files
+- [Ecosystem Endpoints & Live Testnet](reference/ecosystem-endpoints.md) — `resurge.cc`, `baals.resurge.cc`, `chrono.resurge.cc`, local defaults
 
 ### Development
 - [API Reference](api/README.md) — Library API documentation
@@ -24,7 +32,7 @@ Welcome to the Canvas Contracts documentation!
 - [Agent Context](../agents.md) — Quick reference for contributors
 
 ### Deployment
-- [Deployment Guide](deployment/README.md) — Production deployment
+- [Deployment Guide](deployment/README.md) — Artifact signing, BaaLS deploy and ChronoNode archive flow
 
 ## What is Canvas Contracts?
 
@@ -32,38 +40,44 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 
 | Feature | Status |
 |---------|--------|
-| Visual graph editor | ✅ Drag-and-drop canvas + PropertyPanel |
+| Visual graph editor | ✅ Drag-and-drop canvas + PropertyPanel + Registry pages |
 | Node types | ✅ 39 built-ins (core + BaaLS + ChronoNode + Resurgence) |
 | Graph validation | ✅ Cycle detection, type checking, reachability |
 | Graph simulation | ✅ Toposort data-flow execution |
-| WASM compilation | ✅ `wasm-encoder` + wasmtime validation |
+| WASM compilation | ✅ `wasm-encoder` + wasmtime validation for nodes with `baals-wasm-v1` host support |
 | WASM runtime | ✅ Sandboxed execution + fuel metering |
-| BaaLS integration | ✅ Trait + Mock + HTTP client + Ed25519 signing |
+| Node-pack registry | ✅ 8 official packs, per-graph `node-pack.lock`, verify-time validation |
+| BaaLS integration | ✅ Trait + Mock + HTTP client + Ed25519 request signing; live deploy receipts |
+| Artifact signing | ✅ Hybrid Ed25519 + ML-DSA-65 manifests with `--trusted-signers` |
 | Frontend | ✅ Toolbar, undo/redo, save/load, deploy, ContractMonitor |
-| Debugger | ✅ Breakpoints, step-through |
-| Dormancy Oracle | ✅ Validates and simulates end-to-end |
-| AI assistant | ✅ Compiled module + frontend panel |
-| Deployment (blue-green, scaling) | ✅ Compiled module + CLI integration path |
+| Debugger | ✅ Breakpoints, step-through (library + desktop panel) |
+| Dormancy Oracle | ⚠️ Validates and simulates end-to-end; cannot build for BaaLS yet (no host functions for proof/crypto/Resurgence nodes) |
+| AI assistant | ⚠️ Library module with tests; frontend panel is still placeholder data |
+| Deployment library (blue-green, canary, monitoring) | ⚠️ Library module compiles with unit tests; no CLI subcommands |
 
 ## Artifact Consumers
 
 - **BaaLS** consumes `contract.wasm` plus deployment metadata from `canvas.contract.json` (runtime profile, hashes, receipt fields).
-- **ChronoNode** consumes archived bundle payloads and returns a verifiable `sha256:<hex>` content hash plus storage pointer.
+- **ChronoNode** consumes archived bundle payloads at `POST /v1/artifacts` and returns a verifiable `sha256:<hex>` content hash plus storage pointer.
 - **Resurgence** consumes generated proofs/events and audit material (`safety-report.json`, ABI + WIT package) for DormancyOracle workflows.
 
 ## Quick Start
 
 ```bash
 # Build and test
-cargo build           # 0 errors, 0 warnings
-cargo test
+cargo build
+cargo test --jobs 2
 
 # CLI
-canvas-contracts validate --input graph.json
+canvas-contracts validate --input tests/fixtures/simple_arithmetic.json
 canvas-contracts simulate --graph tests/fixtures/simple_arithmetic.json
-canvas-contracts compile --input graph.json --output out.wasm
-canvas-contracts deploy --contract out.wasm --key my-key --args '{}'
+canvas-contracts compile --input tests/fixtures/storage_rw.json --output out.wasm
+canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dist/contracts/StorageRW
+canvas-contracts nodepack list --json
 
-# Frontend (needs libsoup-2.4 on Linux)
-cd frontend && npm install && npm run dev
+# Frontend
+cd frontend && npm ci && npm run dev        # browser UI
+cd frontend && npm install && npm run tauri dev  # desktop app (Tauri prerequisites required)
 ```
+
+See the [Quick Start Guide](getting-started/quick-start.md) for the full walkthrough.
