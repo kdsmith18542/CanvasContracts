@@ -16,6 +16,7 @@
 
 pub mod cbor;
 pub mod differential;
+pub mod graph_lowering;
 pub mod interp;
 pub mod lean_checker;
 #[doc(hidden)]
