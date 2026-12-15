@@ -83,8 +83,11 @@ impl From<std::io::Error> for LeanCheckerError {
 /// `core_cli(.exe)` shipped next to the `canvas-contracts` executable (release
 /// bundles place the checker there), then `lean/.lake/build/bin/core_cli(.exe)`
 /// under the crate manifest directory (development builds after
-/// `cd lean && lake build`), then the same path relative to the current
-/// working directory.
+/// `cd lean && lake build`).
+///
+/// The current working directory is deliberately never searched: a project
+/// checked out from elsewhere could ship its own `lean/.lake/build/bin/core_cli`
+/// that accepts anything, and it would run with the user's privileges.
 pub fn locate_core_cli() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
         let path = PathBuf::from(path);
@@ -110,10 +113,6 @@ pub fn locate_core_cli() -> Option<PathBuf> {
         if built.is_file() {
             return Some(built);
         }
-    }
-    let built = PathBuf::from("lean/.lake/build/bin").join(exe_name);
-    if built.is_file() {
-        return Some(built);
     }
     None
 }

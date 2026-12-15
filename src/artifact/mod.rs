@@ -819,6 +819,21 @@ pub fn verify_artifact_manifest_with_trust(
                 "CoreIR checker report is not an accepted check".to_string(),
             ));
         }
+        // The stored report is only the builder's claim: anyone can write an
+        // "accepted" core-check.json and re-hash the manifest. Re-run the
+        // checker on the canonical CoreIR (already proven equal to core.cbor)
+        // so verification never rests on a self-reported result.
+        let lowered = lowered_result.as_ref().map_err(|error| {
+            CanvasError::Validation(format!("CoreIR re-check needs a lowerable graph: {error}"))
+        })?;
+        let canonical = lowered.contract.canonical_bytes().map_err(|error| {
+            CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
+        })?;
+        run_build_core_check(&canonical, core_hash).map_err(|error| {
+            CanvasError::Validation(format!(
+                "artifact verify re-ran the Lean CoreIR checker and it did not accept: {error}"
+            ))
+        })?;
         Some(actual_check_hash)
     } else {
         None

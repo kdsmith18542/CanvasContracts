@@ -72,6 +72,19 @@ fn read_guest_bytes(
         return Err(wasmtime::Error::msg("negative pointer or length"));
     }
     let memory = caller_memory(caller)?;
+    // Bound the request by the guest's actual memory before allocating, so a
+    // contract cannot make the host allocate up to 2 GiB per host call.
+    let end = (ptr as usize)
+        .checked_add(len as usize)
+        .ok_or_else(|| wasmtime::Error::msg("memory read range overflows"))?;
+    if end > memory.data_size(&*caller) {
+        return Err(wasmtime::Error::msg(format!(
+            "memory read out of bounds: {}..{} exceeds {} bytes",
+            ptr,
+            end,
+            memory.data_size(&*caller)
+        )));
+    }
     let mut buf = vec![0u8; len as usize];
     memory
         .read(&*caller, ptr as usize, &mut buf)
@@ -530,7 +543,7 @@ impl WasmRuntime {
                 .map_err(|e| CanvasError::Wasm(format!("Failed to get entry function: {}", e)))?;
             let result_len = entry
                 .call(&mut store, (0, args_len))
-                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?;
+                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {:#}", e)))?;
             if let Some(reason) = store.data().reverted.clone() {
                 return Err(CanvasError::ExecutionError(format!(
                     "Execution reverted: 0x{}",
@@ -553,7 +566,7 @@ impl WasmRuntime {
                 .typed::<(), i64>(&store)
                 .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
             main.call(&mut store, ())
-                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?
+                .map_err(|e| CanvasError::Wasm(format!("Execution failed: {:#}", e)))?
         } else {
             return Err(CanvasError::Wasm(format!(
                 "Function '{}' does not use the BaaLS (i32, i32) -> i32 entry ABI",

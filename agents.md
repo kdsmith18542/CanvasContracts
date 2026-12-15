@@ -405,8 +405,12 @@ signatures never satisfy `--trusted-signers`.
   graphs record `not_lowerable` + reason and keep the legacy graph→AST→WASM
   path. The Lean `core_cli` checker is mandatory for lowerable builds: located
   via `CANVAS_LEAN_CORE_CLI`, next to the `canvas-contracts` executable (release
-  archives ship `core_cli(.exe)` there), or `lean/.lake/build/bin/core_cli`;
-  missing/refused/error fails the build. It writes `core-check.json` including
+  archives ship `core_cli(.exe)` there), or `lean/.lake/build/bin/core_cli`
+  under the crate source directory (never the current working directory, so a
+  checked-out project cannot supply its own checker); missing/refused/error
+  fails the build. `artifact verify` re-runs the checker on the canonical
+  CoreIR and fails closed if it is missing or refuses: the stored
+  `core-check.json` is never trusted on its own. It writes `core-check.json` including
   `checker_sha256` (binary SHA-256), and its canonical hash is bound in
   `manifest.validation.core_check_hash`; it stays outside the reproducible
   safety report. Never put checker availability in the safety report;

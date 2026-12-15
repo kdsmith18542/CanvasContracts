@@ -767,3 +767,59 @@ fn verify_rejects_tampered_or_missing_trust_assumptions() {
         "unexpected error: {error}"
     );
 }
+
+/// `artifact verify` must re-run the Lean checker instead of trusting the
+/// bundle's own `core-check.json`: a stored "accepted" report is only the
+/// builder's claim. The bundle is built with the real checker, then verified
+/// with a stand-in checker that refuses; verify has to fail.
+#[cfg(unix)]
+#[test]
+fn verify_reruns_checker_instead_of_trusting_stored_report() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let (tmp, output) = build_fixture("storage_rw");
+
+    let refusing = tmp.path().join("refusing_core_cli");
+    std::fs::write(
+        &refusing,
+        "#!/bin/sh\n\
+         echo '{\"ok\":false,\"violations\":[{\"code\":\"forged\",\"handler\":null,\"detail\":\"refused\"}],\"error\":null}'\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let verify = |checker: Option<&std::path::Path>| {
+        let mut command = Command::new(exe);
+        command.args([
+            "artifact",
+            "verify",
+            "--manifest",
+            output.manifest_path.to_str().unwrap(),
+        ]);
+        if let Some(checker) = checker {
+            command.env("CANVAS_LEAN_CORE_CLI", checker);
+        }
+        command.output().unwrap()
+    };
+
+    let accepted = verify(None);
+    assert!(
+        accepted.status.success(),
+        "verify with the real checker failed: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    let refused = verify(Some(&refusing));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !refused.status.success(),
+        "verify trusted the stored report: {text}"
+    );
+    assert!(text.contains("re-ran the Lean CoreIR checker"), "{text}");
+}

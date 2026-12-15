@@ -558,6 +558,31 @@ fn hostile_profile_valid_modules_fail_closed_under_fuel() {
     )];
     assert_execution_refused("revert host call", &revert.build(), "reverted");
 
+    // Host call with a ~2 GiB length: refused against the guest's real memory
+    // size before the host allocates a buffer for it.
+    let mut huge_read = TestModule::valid();
+    huge_read
+        .types
+        .push((vec![ValType::I32, ValType::I32], vec![]));
+    huge_read.imports.push((
+        "env".to_string(),
+        "baals_revert".to_string(),
+        EntityType::Function(1),
+    ));
+    huge_read.funcs = vec![0];
+    huge_read.exports[0] = ("main".to_string(), ExportKind::Func, 1);
+    huge_read.bodies = vec![(
+        vec![],
+        vec![
+            Instruction::I32Const(0),
+            Instruction::I32Const(0x7fff_ffff),
+            Instruction::Call(0),
+            Instruction::I32Const(0),
+            Instruction::End,
+        ],
+    )];
+    assert_execution_refused("oversized host read", &huge_read.build(), "exceeds");
+
     // Whitelisted host import the local simulator does not link fails closed
     // at instantiation instead of silently succeeding.
     let mut unlinked = TestModule::valid();
