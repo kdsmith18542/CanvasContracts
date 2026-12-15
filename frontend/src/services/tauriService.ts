@@ -67,6 +67,31 @@ export interface ArtifactRecord extends AuditBundleResult {
     archive: ArchiveInfo
 }
 
+export interface DeploymentPlan {
+    schema_version: string
+    name: string
+    graph_name: string
+    replicas: number
+    min_replicas: number
+    max_replicas: number
+    node_count: number
+    connection_count: number
+    wasm_size_bytes: number
+    wasm_hash: string
+    gas_estimate: number
+    optimization_passes: string[]
+}
+
+export interface ProfileSummary {
+    operation: string
+    duration_ms: number
+    memory_usage: number
+    cpu_usage: number
+    gas_consumed: number
+    timestamp: number
+    metadata: Record<string, string>
+}
+
 export type AiSeverity = 'low' | 'medium' | 'high' | 'critical'
 export type AiPatternCategory = 'token' | 'voting' | 'escrow' | 'marketplace' | 'governance' | 'custom'
 
@@ -369,6 +394,40 @@ export class TauriService {
             return await invoke('archive_artifact', { graphHash }) as ArchiveInfo
         } catch (error) {
             throw new Error(`ChronoNode archive failed: ${error}`)
+        }
+    }
+
+    static async deploymentPlan(
+        graph: VisualGraph,
+        options: {
+            name?: string
+            replicas?: number
+            minReplicas?: number
+            maxReplicas?: number
+        } = {}
+    ): Promise<DeploymentPlan> {
+        try {
+            return await invoke('deployment_plan', {
+                request: {
+                    graph: toBackendGraph(graph),
+                    name: options.name,
+                    replicas: options.replicas,
+                    min_replicas: options.minReplicas,
+                    max_replicas: options.maxReplicas,
+                },
+            }) as DeploymentPlan
+        } catch (error) {
+            throw new Error(`Deployment plan failed: ${error}`)
+        }
+    }
+
+    static async monitorCompileProfile(graph: VisualGraph): Promise<ProfileSummary> {
+        try {
+            return await invoke('monitor_compile_profile', {
+                graph: toBackendGraph(graph),
+            }) as ProfileSummary
+        } catch (error) {
+            throw new Error(`Compile profile failed: ${error}`)
         }
     }
 }

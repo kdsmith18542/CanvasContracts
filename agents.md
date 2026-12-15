@@ -628,5 +628,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   included); dynamic `proof_json` remains refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
-- Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri
-  wiring yet.
+- Deployment/monitoring are wired into CLI (`deployment plan` emits a local
+  compile-backed plan with no receipt; `monitor profile` reports measured
+  compile duration/memory/CPU/gas) and Tauri (`deployment_plan`,
+  `monitor_compile_profile` plus TS service wrappers). Blue-green/canary rollout
+  managers remain in-memory library operations with no cloud/IaC backend; SDK
+  and marketplace modules still have no CLI/Tauri wiring.

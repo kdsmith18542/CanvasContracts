@@ -673,6 +673,43 @@ canvas-contracts release inspect --manifest <FILE> [--json]
 
 See [Signed release manifests and fuzzing](releases.md).
 
+### `deployment plan`
+
+Validate deployment scaling bounds, compile the graph with the real compiler,
+and emit a local `canvas.deployment-plan.v1` plan (name, replica bounds, graph
+counts, WASM size/SHA-256, gas estimate, applicable optimization passes). This
+command does not write a manifest or deployment receipt and does not claim a
+chain deployment.
+
+```bash
+canvas-contracts deployment plan --input <FILE> [--name <NAME>] \
+  [--replicas <N>] [--min-replicas <N>] [--max-replicas <N>] [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON file |
+| `--name <NAME>` | Deployment name [default: graph name] |
+| `--replicas <N>` | Initial replica count [default: 1] |
+| `--min-replicas <N>` | Minimum replica count [default: 1] |
+| `--max-replicas <N>` | Maximum replica count [default: 10] |
+| `--json` | Emit the plan as JSON on stdout |
+
+### `monitor profile`
+
+Compile a graph under the monitoring module's `PerformanceProfiler` and report
+measured duration, memory delta, CPU delta, gas estimate and compile metadata
+(`wasm_hash`, `wasm_size_bytes`, `graph_name`).
+
+```bash
+canvas-contracts monitor profile --input <FILE> [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON file |
+| `--json` | Emit a `ProfileSummary` JSON object on stdout |
+
 ### `editor`
 
 Start the visual editor server.

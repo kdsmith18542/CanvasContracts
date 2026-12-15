@@ -1,6 +1,7 @@
 //! Production deployment and scaling system
 
 use crate::{
+    artifact::hash::hash_bytes_prefixed,
     compiler::Compiler,
     config::Config,
     error::{CanvasError, CanvasResult},
@@ -158,6 +159,137 @@ pub struct DeploymentMetrics {
     pub response_time: f64,
     pub throughput: f64,
     pub availability: f64,
+}
+
+/// Local deployment plan produced from a real graph compilation and scaling
+/// bounds check. It is not a deployment receipt and does not claim a contract
+/// was deployed to any chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeploymentPlan {
+    pub schema_version: String,
+    pub name: String,
+    pub graph_name: String,
+    pub replicas: u32,
+    pub min_replicas: u32,
+    pub max_replicas: u32,
+    pub node_count: usize,
+    pub connection_count: usize,
+    pub wasm_size_bytes: usize,
+    pub wasm_hash: String,
+    pub gas_estimate: u64,
+    pub optimization_passes: Vec<String>,
+}
+
+impl DeploymentConfig {
+    /// Build a deployment configuration with the given replica bounds and
+    /// standard resource/monitoring defaults.
+    pub fn for_replicas(replicas: u32, min_replicas: u32, max_replicas: u32) -> Self {
+        Self {
+            replicas,
+            resources: ResourceRequirements {
+                cpu_requests: "100m".to_string(),
+                cpu_limits: "500m".to_string(),
+                memory_requests: "128Mi".to_string(),
+                memory_limits: "512Mi".to_string(),
+                storage_requests: "1Gi".to_string(),
+            },
+            scaling: ScalingConfig {
+                min_replicas,
+                max_replicas,
+                target_cpu_utilization: 70.0,
+                target_memory_utilization: 80.0,
+                scale_up_cooldown: 300,
+                scale_down_cooldown: 300,
+            },
+            health_check: HealthCheckConfig {
+                initial_delay_seconds: 30,
+                period_seconds: 10,
+                timeout_seconds: 5,
+                failure_threshold: 3,
+                success_threshold: 1,
+                health_check_path: "/health".to_string(),
+            },
+            monitoring: MonitoringConfig {
+                metrics_endpoint: "/metrics".to_string(),
+                log_level: "info".to_string(),
+                enable_tracing: true,
+                enable_profiling: false,
+                alert_rules: Vec::new(),
+            },
+            security: SecurityConfig {
+                enable_tls: false,
+                certificate_path: None,
+                key_path: None,
+                allowed_origins: vec!["*".to_string()],
+                rate_limiting: RateLimitingConfig {
+                    requests_per_second: 1000,
+                    burst_size: 100,
+                    window_size: 60,
+                },
+            },
+        }
+    }
+}
+
+/// Validate scaling bounds without creating a deployment.
+pub fn validate_deployment_config(config: &DeploymentConfig) -> CanvasResult<()> {
+    if config.scaling.min_replicas == 0 {
+        return Err(CanvasError::Validation(
+            "Minimum replicas must be at least 1".to_string(),
+        ));
+    }
+    if config.scaling.max_replicas < config.scaling.min_replicas {
+        return Err(CanvasError::Validation(format!(
+            "max_replicas ({}) must be >= min_replicas ({})",
+            config.scaling.max_replicas, config.scaling.min_replicas
+        )));
+    }
+    if config.replicas < config.scaling.min_replicas
+        || config.replicas > config.scaling.max_replicas
+    {
+        return Err(CanvasError::Validation(format!(
+            "Initial replicas {} must be within [{}..={}]",
+            config.replicas, config.scaling.min_replicas, config.scaling.max_replicas
+        )));
+    }
+    Ok(())
+}
+
+/// Compile a graph and validate its deployment configuration, returning a
+/// deterministic local deployment plan. No manifest or receipt is written.
+pub fn build_deployment_plan(
+    config: &Config,
+    name: &str,
+    graph: &VisualGraph,
+    deployment_config: &DeploymentConfig,
+) -> CanvasResult<DeploymentPlan> {
+    if name.trim().is_empty() {
+        return Err(CanvasError::Validation(
+            "Deployment name cannot be empty".to_string(),
+        ));
+    }
+    validate_deployment_config(deployment_config)?;
+    let mut optimizer = PerformanceOptimizer::new(config);
+    let optimization_results = optimizer.optimize(graph)?;
+    let compiler = Compiler::new(config)?;
+    let compilation = compiler.compile(graph)?;
+    Ok(DeploymentPlan {
+        schema_version: "canvas.deployment-plan.v1".to_string(),
+        name: name.to_string(),
+        graph_name: graph.name.clone(),
+        replicas: deployment_config.replicas,
+        min_replicas: deployment_config.scaling.min_replicas,
+        max_replicas: deployment_config.scaling.max_replicas,
+        node_count: graph.nodes.len(),
+        connection_count: graph.connections.len(),
+        wasm_size_bytes: compilation.wasm_bytes.len(),
+        wasm_hash: hash_bytes_prefixed(&compilation.wasm_bytes),
+        gas_estimate: compilation.gas_estimate,
+        optimization_passes: optimization_results
+            .into_iter()
+            .map(|result| result.name)
+            .collect(),
+    })
 }
 
 /// Blue-green deployment manager
@@ -322,7 +454,7 @@ impl DeploymentManager {
 
         // Compile to WASM
         let wasm_bytes = self.compile_graph(graph)?;
-        self.validate_scaling_bounds(&config)?;
+        validate_deployment_config(&config)?;
 
         // Create deployment info
         let deployment_info = DeploymentInfo {
@@ -347,6 +479,17 @@ impl DeploymentManager {
         self.start_deployment(&deployment_id).await?;
 
         Ok(deployment_id)
+    }
+
+    /// Build a local deployment plan without registering a deployment or
+    /// writing any manifest/receipt.
+    pub fn plan_deployment(
+        &self,
+        name: &str,
+        graph: &VisualGraph,
+        config: &DeploymentConfig,
+    ) -> CanvasResult<DeploymentPlan> {
+        build_deployment_plan(&self.config, name, graph, config)
     }
 
     /// Start deployment process
@@ -553,29 +696,6 @@ impl DeploymentManager {
         let compiler = Compiler::new(&self.config)?;
         let compilation = compiler.compile(graph)?;
         Ok(compilation.wasm_bytes)
-    }
-
-    fn validate_scaling_bounds(&self, config: &DeploymentConfig) -> CanvasResult<()> {
-        if config.scaling.min_replicas == 0 {
-            return Err(CanvasError::Validation(
-                "Minimum replicas must be at least 1".to_string(),
-            ));
-        }
-        if config.scaling.max_replicas < config.scaling.min_replicas {
-            return Err(CanvasError::Validation(format!(
-                "max_replicas ({}) must be >= min_replicas ({})",
-                config.scaling.max_replicas, config.scaling.min_replicas
-            )));
-        }
-        if config.replicas < config.scaling.min_replicas
-            || config.replicas > config.scaling.max_replicas
-        {
-            return Err(CanvasError::Validation(format!(
-                "Initial replicas {} must be within [{}..={}]",
-                config.replicas, config.scaling.min_replicas, config.scaling.max_replicas
-            )));
-        }
-        Ok(())
     }
 
     fn running_deployments_count(&self) -> usize {
@@ -1248,5 +1368,56 @@ mod tests {
             .update_traffic_split("test-canary", 80.0, 20.0)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn test_build_deployment_plan_compiles_real_wasm() {
+        let config = Config::default();
+        let graph = VisualGraph::new("plan-test");
+        let deployment_config = DeploymentConfig::for_replicas(2, 1, 4);
+        let plan = build_deployment_plan(&config, "plan-test", &graph, &deployment_config).unwrap();
+        let expected = Compiler::new(&config).unwrap().compile(&graph).unwrap();
+        assert_eq!(plan.schema_version, "canvas.deployment-plan.v1");
+        assert_eq!(plan.name, "plan-test");
+        assert_eq!(plan.graph_name, "plan-test");
+        assert_eq!(plan.replicas, 2);
+        assert_eq!(plan.min_replicas, 1);
+        assert_eq!(plan.max_replicas, 4);
+        assert_eq!(plan.node_count, graph.nodes.len());
+        assert_eq!(plan.connection_count, graph.connections.len());
+        assert_eq!(plan.wasm_size_bytes, expected.wasm_bytes.len());
+        assert_eq!(plan.wasm_hash, hash_bytes_prefixed(&expected.wasm_bytes));
+        assert_eq!(plan.gas_estimate, expected.gas_estimate);
+        assert!(plan.wasm_size_bytes > 0);
+        assert!(plan.wasm_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn test_build_deployment_plan_rejects_invalid_scaling() {
+        let config = Config::default();
+        let graph = VisualGraph::new("plan-test");
+        let invalid = DeploymentConfig::for_replicas(3, 1, 2);
+        let error = build_deployment_plan(&config, "plan-test", &graph, &invalid).unwrap_err();
+        assert!(matches!(error, CanvasError::Validation(_)));
+        assert!(build_deployment_plan(
+            &config,
+            "   ",
+            &graph,
+            &DeploymentConfig::for_replicas(1, 1, 2)
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_plan_deployment_does_not_register_receipt() {
+        let config = Config::default();
+        let manager = DeploymentManager::new(&config).unwrap();
+        let graph = VisualGraph::new("plan-test");
+        let deployment_config = DeploymentConfig::for_replicas(1, 1, 2);
+        let plan = manager
+            .plan_deployment("plan-test", &graph, &deployment_config)
+            .unwrap();
+        assert_eq!(plan.name, "plan-test");
+        assert!(manager.list_deployments().is_empty());
     }
 }

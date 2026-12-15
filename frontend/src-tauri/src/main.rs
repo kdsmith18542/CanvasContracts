@@ -12,7 +12,9 @@ use canvas_contracts::{
     config::Config,
     create_client,
     debugger::DebugSession,
+    deployment::{build_deployment_plan, DeploymentConfig, DeploymentPlan},
     error::{CanvasError, CanvasResult},
+    monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
     nodes::NodeRegistry,
     types::{ExecutionStep, VisualGraph},
@@ -354,6 +356,56 @@ async fn get_node_definitions() -> Result<Vec<NodeDefinitionResponse>, String> {
     Ok(response)
 }
 
+#[derive(Debug, Deserialize)]
+struct DeploymentPlanRequest {
+    graph: VisualGraph,
+    name: Option<String>,
+    replicas: Option<u32>,
+    min_replicas: Option<u32>,
+    max_replicas: Option<u32>,
+}
+
+#[tauri::command]
+async fn deployment_plan(request: DeploymentPlanRequest) -> Result<DeploymentPlan, String> {
+    let config = Config::default();
+    let replicas = request.replicas.unwrap_or(1);
+    let min_replicas = request.min_replicas.unwrap_or(1);
+    let max_replicas = request.max_replicas.unwrap_or(10);
+    let deployment_config = DeploymentConfig::for_replicas(replicas, min_replicas, max_replicas);
+    let name = request.name.unwrap_or_else(|| request.graph.name.clone());
+    build_deployment_plan(&config, &name, &request.graph, &deployment_config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn monitor_compile_profile(
+    state: State<'_, AppState>,
+    graph: VisualGraph,
+) -> Result<ProfileSummary, String> {
+    let config = Config::default();
+    let profiler = PerformanceProfiler::new(&config);
+    let handle = profiler.start_profile("compile_contract");
+    let (gas_estimate, wasm_bytes) = {
+        let compiler = lock_compiler(&state)?;
+        let compiler = compiler.as_ref().ok_or("Compiler not initialized")?;
+        let compilation = compiler.compile(&graph).map_err(|e| e.to_string())?;
+        (compilation.gas_estimate, compilation.wasm_bytes)
+    };
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert("graph_name".to_string(), graph.name.clone());
+    metadata.insert("wasm_size_bytes".to_string(), wasm_bytes.len().to_string());
+    metadata.insert("wasm_hash".to_string(), hash_bytes_prefixed(&wasm_bytes));
+    metadata.insert("gas_estimate".to_string(), gas_estimate.to_string());
+    handle
+        .finish(gas_estimate, metadata)
+        .map_err(|e| e.to_string())?;
+    let profiles = profiler.get_profiles();
+    let profile = profiles
+        .get("compile_contract")
+        .ok_or("Compile profile was not recorded")?;
+    Ok(profile.summary())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState {
@@ -402,6 +454,8 @@ fn main() {
             list_artifacts,
             get_artifact,
             archive_artifact,
+            deployment_plan,
+            monitor_compile_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

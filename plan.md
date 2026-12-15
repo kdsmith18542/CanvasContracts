@@ -31,7 +31,7 @@ Tauri desktop editor.
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
-| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
+| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile` commands and TS `tauriService` wrappers are wired; blue-green/canary rollouts remain in-memory library operations and there are no dashboards |
 | DormancyOracle | ✅ Validates, simulates, lowers end to end to CoreIR (`ExprKind::VerifySignature` -> `env.baals_verify_signature`, constant `DecodeProof` folding, dynamic `If` guarding `WriteStorage`), migrates to CCL (`verify_signature(...)`), builds a verified artifact (`tests/golden/dormancy_oracle/`) through the CoreIR WASM back end and deployed to a local BaaLS node. ChronoNode, Resurgence and dynamic proof JSON still need BaaLS host functions |
 | Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
@@ -1561,6 +1561,39 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
+
+78. **CLI/Tauri wiring: local deployment plans and compile profiling** - done:
+    - `src/deployment/mod.rs`: added `DeploymentPlan` (`canvas.deployment-plan.v1`),
+      `DeploymentConfig::for_replicas`, `validate_deployment_config` and
+      `build_deployment_plan` / `DeploymentManager::plan_deployment`; the plan
+      validates scaling bounds, runs optimization passes and compiles the graph
+      with the real `Compiler`, returning WASM hash/size/gas and optimization
+      names without registering a deployment or writing any manifest/receipt.
+    - `src/monitoring/mod.rs`: added JSON-friendly `ProfileSummary` and
+      `ProfileData::summary` over measured profiler fields.
+    - `src/main.rs`: added `deployment plan` and `monitor profile` CLI commands
+      (JSON/text output); `monitor profile` wraps a real compile in
+      `PerformanceProfiler`, records the actual gas estimate and WASM metadata,
+      and reports measured duration/memory/CPU.
+    - `frontend/src-tauri/src/main.rs` + `frontend/src/services/tauriService.ts`:
+      added `deployment_plan` and `monitor_compile_profile` Tauri commands and
+      `deploymentPlan` / `monitorCompileProfile` TypeScript wrappers.
+    - Tests: deployment/monitoring unit tests (plan compiles real WASM, rejects
+      bad scaling/name, does not register a deployment, profile summary fields)
+      and `tests/deployment_monitoring_tests.rs` CLI tests (plan JSON matches
+      real compile and writes only config, invalid scaling fails, profile JSON
+      reports real compile metadata, invalid graph fails).
+    - Updated `docs/reference/cli.md`, `agents.md`, `plan.md`. Remaining plan
+      gaps: SMT proving, ChronoNode/Resurgence/dynamic `DecodeProof` lowering,
+      dashboards/cloud rollout backends.
+    - Verified with `lake build` (27 jobs, 0 warnings), full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **491 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad), `git diff --check`, `cd frontend && npm run build`,
+      and Tauri crate `cargo fmt --check`, `cargo check`,
+      `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ## Working Agreements
 

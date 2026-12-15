@@ -31,8 +31,10 @@ use canvas_contracts::{
         wasm_backend::compile_core_contract,
         CoreContract,
     },
+    deployment::{build_deployment_plan, DeploymentConfig, DeploymentPlan},
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
+    monitoring::{PerformanceProfiler, ProfileSummary},
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
     nodes::{builtin_node_definitions, NodeRegistry},
     release::{
@@ -210,6 +212,18 @@ enum Commands {
     Release {
         #[command(subcommand)]
         action: ReleaseCommands,
+    },
+
+    /// Validate deployment configuration and emit a local deployment plan
+    Deployment {
+        #[command(subcommand)]
+        action: DeploymentCommands,
+    },
+
+    /// Profile real local operations with the monitoring module
+    Monitor {
+        #[command(subcommand)]
+        action: MonitorCommands,
     },
 }
 
@@ -513,6 +527,44 @@ enum ArchiveCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum DeploymentCommands {
+    /// Compile a graph and validate scaling bounds; writes no manifest or receipt
+    Plan {
+        /// Input graph JSON file
+        #[arg(short, long)]
+        input: String,
+        /// Deployment name (defaults to the graph name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Initial replica count
+        #[arg(long, default_value = "1")]
+        replicas: u32,
+        /// Minimum replica count
+        #[arg(long = "min-replicas", default_value = "1")]
+        min_replicas: u32,
+        /// Maximum replica count
+        #[arg(long = "max-replicas", default_value = "10")]
+        max_replicas: u32,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MonitorCommands {
+    /// Compile a graph under PerformanceProfiler and report real measured metrics
+    Profile {
+        /// Input graph JSON file
+        #[arg(short, long)]
+        input: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 fn main() -> CanvasResult<()> {
     let cli = Cli::parse();
 
@@ -752,6 +804,31 @@ fn main() -> CanvasResult<()> {
                 trusted_signers,
             } => release_verify(manifest, trusted_signers.as_deref())?,
             ReleaseCommands::Inspect { manifest, json } => release_inspect(manifest, *json)?,
+        },
+
+        Some(Commands::Deployment { action }) => match action {
+            DeploymentCommands::Plan {
+                input,
+                name,
+                replicas,
+                min_replicas,
+                max_replicas,
+                json,
+            } => deployment_plan(
+                input,
+                name.as_deref(),
+                *replicas,
+                *min_replicas,
+                *max_replicas,
+                *json,
+                &config_manager,
+            )?,
+        },
+
+        Some(Commands::Monitor { action }) => match action {
+            MonitorCommands::Profile { input, json } => {
+                monitor_profile(input, *json, &config_manager)?
+            }
         },
 
         None => {
@@ -1059,6 +1136,100 @@ fn ccl_analyze(input: &str, json: bool) -> CanvasResult<()> {
             println!("  limit per {} bound {}: {}", limit.period, bound, status);
         }
     }
+    Ok(())
+}
+
+fn deployment_plan(
+    input: &str,
+    name: Option<&str>,
+    replicas: u32,
+    min_replicas: u32,
+    max_replicas: u32,
+    json: bool,
+    config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let graph: VisualGraph =
+        serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
+    let deployment_config = DeploymentConfig::for_replicas(replicas, min_replicas, max_replicas);
+    let plan_name = name.unwrap_or(&graph.name);
+    let plan: DeploymentPlan = build_deployment_plan(
+        config_manager.config(),
+        plan_name,
+        &graph,
+        &deployment_config,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    println!("Deployment plan (local; no manifest/receipt written)");
+    println!("  name: {}", plan.name);
+    println!("  graph: {}", plan.graph_name);
+    println!(
+        "  replicas: {} ({}..={})",
+        plan.replicas, plan.min_replicas, plan.max_replicas
+    );
+    println!(
+        "  graph nodes/connections: {} / {}",
+        plan.node_count, plan.connection_count
+    );
+    println!(
+        "  wasm: {} bytes, hash {}, gas estimate {}",
+        plan.wasm_size_bytes, plan.wasm_hash, plan.gas_estimate
+    );
+    if plan.optimization_passes.is_empty() {
+        println!("  optimization passes: none applicable");
+    } else {
+        println!(
+            "  optimization passes: {}",
+            plan.optimization_passes.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn monitor_profile(input: &str, json: bool, config_manager: &ConfigManager) -> CanvasResult<()> {
+    let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let graph: VisualGraph =
+        serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
+    let config = config_manager.config();
+    let compiler = Compiler::new(config)?;
+    let profiler = PerformanceProfiler::new(config);
+    let handle = profiler.start_profile("compile_contract");
+    let compilation = compiler.compile(&graph)?;
+    let wasm_hash = hash_bytes_prefixed(&compilation.wasm_bytes);
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert("graph_name".to_string(), graph.name.clone());
+    metadata.insert(
+        "wasm_size_bytes".to_string(),
+        compilation.wasm_bytes.len().to_string(),
+    );
+    metadata.insert("wasm_hash".to_string(), wasm_hash.clone());
+    metadata.insert(
+        "gas_estimate".to_string(),
+        compilation.gas_estimate.to_string(),
+    );
+    handle.finish(compilation.gas_estimate, metadata)?;
+    let profiles = profiler.get_profiles();
+    let profile = profiles
+        .get("compile_contract")
+        .ok_or_else(|| CanvasError::Internal("compile profile was not recorded".to_string()))?;
+    let summary: ProfileSummary = profile.summary();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!("Monitoring profile: {}", summary.operation);
+    println!("  duration_ms: {:.3}", summary.duration_ms);
+    println!("  memory_delta_bytes: {}", summary.memory_usage);
+    println!("  cpu_delta: {:.3}", summary.cpu_usage);
+    println!("  gas_consumed: {}", summary.gas_consumed);
+    println!(
+        "  wasm: {} bytes, hash {}",
+        compilation.wasm_bytes.len(),
+        wasm_hash
+    );
     Ok(())
 }
 

@@ -73,6 +73,33 @@ pub struct ProfileData {
     pub metadata: HashMap<String, String>,
 }
 
+/// JSON-friendly profile summary for CLI/Tauri output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub operation: String,
+    pub duration_ms: f64,
+    pub memory_usage: u64,
+    pub cpu_usage: f64,
+    pub gas_consumed: u64,
+    pub timestamp: u64,
+    pub metadata: HashMap<String, String>,
+}
+
+impl ProfileData {
+    /// Convert measured profile data into a JSON-friendly summary.
+    pub fn summary(&self) -> ProfileSummary {
+        ProfileSummary {
+            operation: self.operation.clone(),
+            duration_ms: self.duration.as_secs_f64() * 1000.0,
+            memory_usage: self.memory_usage,
+            cpu_usage: self.cpu_usage,
+            gas_consumed: self.gas_consumed,
+            timestamp: self.timestamp,
+            metadata: self.metadata.clone(),
+        }
+    }
+}
+
 /// Health checker
 pub struct HealthChecker {
     config: Config,
@@ -1005,5 +1032,31 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(manager.current_replicas(), 5);
+    }
+
+    #[test]
+    fn test_profile_summary_uses_measured_fields() {
+        let mut metadata = HashMap::new();
+        metadata.insert("wasm_hash".to_string(), "sha256:abc".to_string());
+        let data = ProfileData {
+            operation: "compile_contract".to_string(),
+            duration: Duration::from_millis(250),
+            memory_usage: 4096,
+            cpu_usage: 2.5,
+            gas_consumed: 1234,
+            timestamp: 99,
+            metadata,
+        };
+        let summary = data.summary();
+        assert_eq!(summary.operation, "compile_contract");
+        assert!((summary.duration_ms - 250.0).abs() < 0.001);
+        assert_eq!(summary.memory_usage, 4096);
+        assert_eq!(summary.cpu_usage, 2.5);
+        assert_eq!(summary.gas_consumed, 1234);
+        assert_eq!(summary.timestamp, 99);
+        assert_eq!(
+            summary.metadata.get("wasm_hash").map(String::as_str),
+            Some("sha256:abc")
+        );
     }
 }
