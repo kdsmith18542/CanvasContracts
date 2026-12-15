@@ -1349,6 +1349,25 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+69. **Lean checker slice: total `checkStmt` and handler-body effect violations** - done:
+    - Converted `checkStmt` in `lean/CanvasCore/Checker.lean` to total
+      well-founded mutual recursion with `checkStmts` on `sizeOf` (branch
+      bodies use `checkStmts`), keeping checker behavior unchanged.
+    - Added `lean/CanvasCore/Proofs.lean` lemmas:
+      `foldl_useOperand_preserves_violations` and handler-body violation
+      lemmas `checkStmt_putStorage_undeclared_map`,
+      `checkStmt_putStorage_missing_write_effect`,
+      `checkStmt_setState_undeclared`, `checkStmt_emit_missing_effect`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: linear-use handler soundness and
+      general checker soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

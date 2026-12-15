@@ -1383,4 +1383,47 @@ theorem checkContract_rejects_storage_undeclared_asset (contract : CoreContract)
   simp only [List.mem_append]
   exact Or.inl (Or.inr hfold)
 
+/-! ## Handler-body checker effect and linear-violation lemmas -/
+
+theorem foldl_useOperand_preserves_violations (operands : List Operand)
+    (state : HandlerCheck) (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (operands.foldl useOperand state).violations := by
+  induction operands generalizing state with
+  | nil => exact hv
+  | cons op rest ih =>
+      simp only [List.foldl_cons]
+      exact ih _ (useOperand_preserves_violations state op v hv)
+
+theorem checkStmt_putStorage_undeclared_map (state : HandlerCheck) (map : String)
+    (key value : Operand) (hdecl : isDeclaredMap state.contract map = false) :
+    Violation.undeclaredStorageMap state.handler.name map ∈
+      (checkStmt state (.putStorage map key value)).violations := by
+  simp only [checkStmt, hdecl, Bool.not_false, ite_true]
+  apply useOperand_preserves_violations
+  apply useOperand_preserves_violations
+  simp [addViolation]
+
+theorem checkStmt_putStorage_missing_write_effect (state : HandlerCheck) (map : String)
+    (key value : Operand) (hdecl : isDeclaredMap state.contract map = true)
+    (huse : usesWrite state.handler map = false) :
+    Violation.missingEffect state.handler.name s!"write({map})" ∈
+      (checkStmt state (.putStorage map key value)).violations := by
+  simp only [checkStmt, hdecl, huse, Bool.not_false, Bool.not_true]
+  apply useOperand_preserves_violations
+  apply useOperand_preserves_violations
+  simp [addViolation]
+
+theorem checkStmt_setState_undeclared (state : HandlerCheck) (target : String)
+    (hdecl : isDeclaredState state.contract target = false) :
+    Violation.undeclaredState state.handler.name target ∈
+      (checkStmt state (.setState target)).violations := by
+  simp [checkStmt, hdecl, addViolation]
+
+theorem checkStmt_emit_missing_effect (state : HandlerCheck) (event : String)
+    (data : List Operand) (huse : usesEmit state.handler event = false) :
+    Violation.missingEffect state.handler.name s!"emit({event})" ∈
+      (checkStmt state (.emit event data)).violations := by
+  simp only [checkStmt, huse]
+  exact foldl_useOperand_preserves_violations data _ _ (by simp [addViolation])
+
 end CanvasCore

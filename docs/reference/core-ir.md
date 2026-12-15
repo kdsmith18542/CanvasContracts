@@ -253,7 +253,13 @@ cover the top-level contract rules: `checkContract_rejects_unsupported_schema`,
 `checkCoreType_undeclared_asset` and
 `checkContract_rejects_storage_undeclared_asset` (using
 `mem_foldl_append_of_mem`), and `checkCoreType` is now a total structural
-definition. `CanvasCore.Semantics` proves the arithmetic and contract facts
+definition. `checkStmt`/`checkStmts` are also total (well-founded on `sizeOf`),
+with handler-body effect violation lemmas:
+`foldl_useOperand_preserves_violations`,
+`checkStmt_putStorage_undeclared_map`,
+`checkStmt_putStorage_missing_write_effect`,
+`checkStmt_setState_undeclared` and `checkStmt_emit_missing_effect`.
+`CanvasCore.Semantics` proves the arithmetic and contract facts
 (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
 soundness/completeness for handler bodies and linear-use rules remains future

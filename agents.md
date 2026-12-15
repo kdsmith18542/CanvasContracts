@@ -250,7 +250,11 @@ signatures never satisfy `--trusted-signers`.
   (`checkContract_rejects_unsupported_schema`,
   `checkContract_rejects_undeclared_initial_state`,
   `checkContract_rejects_storage_undeclared_asset`, `checkCoreType` made
-  total); handler-body/linear checker soundness remains future work.
+  total); `checkStmt`/`checkStmts` are total well-founded definitions with
+  handler-body effect violation lemmas (`checkStmt_putStorage_*`,
+  `checkStmt_setState_undeclared`, `checkStmt_emit_missing_effect`,
+  `foldl_useOperand_preserves_violations`). Full handler-body/linear checker
+  soundness remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

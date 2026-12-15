@@ -579,7 +579,8 @@ partial def stmtBindIds : Stmt → List Nat
       elseBody.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []
   | _ => []
 
-partial def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
+mutual
+def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
   match stmt with
   | .bind result linear expr =>
       let state1 := checkExpr state expr
@@ -608,8 +609,8 @@ partial def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
   | .revert _ => state
   | .ite condition thenBody elseBody =>
       let state1 := useOperand state condition
-      let thenState := thenBody.foldl checkStmt state1
-      let elseState := elseBody.foldl checkStmt state1
+      let thenState := checkStmts thenBody state1
+      let elseState := checkStmts elseBody state1
       let outerIds : List Nat := state1.bound.map (fun entry => entry.1)
       let branchExtra (branch : HandlerCheck) (label : String) : List Violation :=
         let newViolations :=
@@ -633,6 +634,14 @@ partial def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
       -- linear state are restored for statements after the `if`.
       { state1 with
         violations := (elseExtra ++ thenExtra).reverse ++ state1.violations }
+termination_by sizeOf stmt
+
+def checkStmts (stmts : List Stmt) (state : HandlerCheck) : HandlerCheck :=
+  match stmts with
+  | [] => state
+  | stmt :: rest => checkStmts rest (checkStmt state stmt)
+termination_by sizeOf stmts
+end
 
 def checkSend (state : HandlerCheck) (send : SendMessage) : HandlerCheck :=
   let state1 :=
