@@ -1118,6 +1118,123 @@ fn dynamic_if_branch_local_value_nodes_lower_when_shared_tail_produces_result() 
     }
 }
 
+fn dynamic_if_final_result_graph(flag: bool) -> VisualGraph {
+    let mut graph = VisualGraph::new("Dynamic Branch Final Result");
+    let start = Uuid::new_v4();
+    let write_seed = Uuid::new_v4();
+    let condition = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let then_add = Uuid::new_v4();
+    let else_add = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(write_seed, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("seed"))
+            .with_property("value", serde_json::json!(5)),
+    );
+    graph.add_node(
+        VisualNode::new(condition, "Not", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("input", "Input", ValueType::Boolean).required()
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+            .with_property("input", serde_json::json!(!flag)),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    let add_node = |id: Uuid, a: u64, b: u64| {
+        flow_node(id, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(a))
+            .with_property("b", serde_json::json!(b))
+    };
+    graph.add_node(add_node(then_add, 1, 2));
+    graph.add_node(add_node(else_add, 3, 4));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_seed, "flow_in");
+    connect(&mut graph, write_seed, "flow_out", branch, "flow_in");
+    connect(&mut graph, condition, "result", branch, "condition");
+    connect(&mut graph, branch, "true_flow", then_add, "flow_in");
+    connect(&mut graph, branch, "false_flow", else_add, "flow_in");
+    connect(&mut graph, then_add, "flow_out", end, "flow_in");
+    connect(&mut graph, else_add, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn dynamic_if_final_result_branches_emit_conditional_graph_results() {
+    for flag in [true, false] {
+        let graph = dynamic_if_final_result_graph(flag);
+        let name = if flag {
+            "dynamic_final_result_true"
+        } else {
+            "dynamic_final_result_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        assert!(handler
+            .uses
+            .contains(&Effect::Emit(RESULT_EVENT.to_string())));
+        // The GraphResult event lives inside each branch; there is no
+        // top-level trailing event after the If.
+        assert!(!matches!(
+            handler.body.last(),
+            Some(Stmt::Emit { event, .. }) if event == RESULT_EVENT
+        ));
+        let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+        let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+        assert_eq!(tree.canonical_text(), migrated.text);
+        assert_eq!(tree.to_core().unwrap(), migrated.contract);
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        let outcome = interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        let result = outcome
+            .events
+            .iter()
+            .find(|event| event.event == RESULT_EVENT)
+            .unwrap();
+        assert_eq!(result.data, vec![Value::UInt(if flag { 3 } else { 7 })]);
+    }
+}
+
 #[test]
 fn dynamic_if_branch_local_values_cannot_escape_the_branch() {
     let mut graph = VisualGraph::new("Branch Escape");
@@ -2739,16 +2856,38 @@ fn logic_nodes_refuse_non_boolean_inputs_and_dynamic_branches() {
     let error = lowering_error(&graph);
     assert!(error.contains("missing input `input`"), "{error}");
 
-    // Value-producing logic nodes inside dynamic branches are refused.
+    // Value-producing logic nodes inside dynamic branches lower as
+    // conditional GraphResult events when no shared-tail result follows.
     let branch = dynamic_branch_with_node("Not", |node| {
         node.with_property("input", serde_json::json!(true))
     });
-    let error = lowering_error(&branch);
-    assert!(
-        error.contains("contains a value-producing node")
-            && error.contains("dynamic branches with result values are not lowered yet"),
-        "{error}"
-    );
+    assert_lowering_fidelity("logic_not_branch_final_result", &branch);
+    let lowered = lower_graph(&branch).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    let if_stmt = handler
+        .body
+        .iter()
+        .find_map(|stmt| match stmt {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => Some((then_body, else_body)),
+            _ => None,
+        })
+        .expect("runtime If");
+    assert!(if_stmt
+        .0
+        .iter()
+        .any(|stmt| matches!(stmt, Stmt::Emit { event, .. } if event == RESULT_EVENT)));
+    assert!(if_stmt
+        .1
+        .iter()
+        .any(|stmt| matches!(stmt, Stmt::Emit { event, .. } if event == RESULT_EVENT)));
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&branch).unwrap();
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
 }
 
 fn system_write_graph(node_type: &str, output_port: &str, key: &str) -> VisualGraph {

@@ -74,7 +74,7 @@ reviewer.
 | `Start`, `End` | flow bookkeeping only |
 | `Add`, `Subtract`, `Multiply`, `Divide` | `CheckedBinOp` statements on `u128` values (inputs from connections or non-negative integer properties) |
 | `And`, `Or`, `Not` | eager boolean `ExprKind::And`/`Or`/`Not` statements with `CoreType::Bool`; inputs are boolean properties or connected boolean values (for example `ReadStorage` of a `Map<text, bool>` key or another logic node) |
-| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch-exclusive nodes run inside the `If` and a shared merge node and its tail are emitted once after it, while branch-specific nodes after a merge are refused. Branch-local value-producing nodes (arithmetic/logic/`ReadStorage`) lower inside the branch when a shared-tail value-producing node provides the final `GraphResult`; branch values whose data outputs escape the branch, or branches that would determine the final result without a shared-tail value node, are refused |
+| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch-exclusive nodes run inside the `If` and a shared merge node and its tail are emitted once after it, while branch-specific nodes after a merge are refused. Branch-local value-producing nodes (arithmetic/logic/`ReadStorage`) lower inside the branch: if a shared-tail value-producing node exists it supplies the final `GraphResult`, otherwise each branch appends a conditional `GraphResult` with that branch's last value (or the prior outer last value if the branch adds none). Branch values whose data outputs escape the branch are refused |
 | `WriteStorage` | `storage.put(<key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; `<key>` is a constant string property or a connected dynamic `text` value (dynamic keys are allowed for scalar `text`/`bool` maps, where `put` overwrites in both engines, and refused for amount maps); mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
 | `GetSender` | `bind vN = CallerAddress` with type `CoreType::Address`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `unauthorized` when the caller has no address |
@@ -90,7 +90,11 @@ reviewer.
 
 - The final value-producing node (the value legacy WASM `main` returned) is
   reported through an `emit GraphResult(<value>)` event so the handler's output
-  is observable and comparable with `GraphExecutor`.
+  is observable and comparable with `GraphExecutor`. When dynamic branch arms
+  contain the final value-producing nodes and no later shared/outer result node
+  exists, the `GraphResult` event is emitted conditionally inside each branch
+  (using the branch's last value, or the prior outer last value when that
+  branch produces none) instead of after the `If`.
 - `uses` collects `write(storage)`, `read(storage)`, `send(route)` and
   `emit(GraphResult)` as used; the lowered contract passes the Lean per-build
   checker.
@@ -135,12 +139,13 @@ reviewer.
   supported; connected/dynamic or invalid proof JSON is refused.
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **branch-specific nodes
-  after a shared merge**, **branch value outputs used by a node outside the
-  branch**, and **branch value-producing nodes when no shared-tail value node
-  determines the final `GraphResult`**. A shared merge node and tail (not only
-  `End`) lower once after the `If`; branch-local value-producing nodes lower
-  when the shared tail supplies the final result and their values stay inside
-  the branch.
+  after a shared merge**, and **branch value outputs used by a node outside
+  the branch**. A shared merge node and tail (not only `End`) lower once after
+  the `If`; branch-local value-producing nodes lower with either a shared-tail
+  final result or conditional branch-local `GraphResult` events, provided
+  their values stay inside the branch. Branch value nodes are still refused if
+  a later non-branch result-producing node exists outside the branch tail
+  (ambiguous final-result ordering).
 - **Hash inputs**: `HashSha256` requires a string `input` property or a
   connected `bytes`/`text`/`address` value; missing inputs, non-string
   properties and connected values of other CoreIR types (e.g. `u128`
@@ -159,8 +164,8 @@ reviewer.
   properties, missing inputs and connected values whose CoreIR type is not
   `bool` (for example text storage) are refused. Logic nodes inside dynamic
   branches follow the branch-local value rules above (allowed when their
-  values stay in the branch and a shared-tail value node supplies the final
-  result; otherwise refused).
+  values stay in the branch, with shared-tail or conditional branch-local
+  `GraphResult` final results).
 - **Message lowering limitations**: `CallContract` methods must be constant
   identifiers; connected method inputs, connected `arguments`, non-empty
   `arguments` properties, and `CallContract`/`TransferValue` nodes inside
@@ -208,8 +213,10 @@ stored boolean flag (both true/false outcomes, shared `End`, nested CCL
 (emitted once after the `If`, both outcomes, CCL round-trip), dynamic `If`
 branches with branch-local arithmetic/`ReadStorage` value nodes consumed
 inside the branch while a shared-tail read supplies the final result (both
-outcomes, GraphExecutor/Lean/CCL fidelity) and branch-value escape refusal,
-connected
+outcomes, GraphExecutor/Lean/CCL fidelity), dynamic branches whose final
+result is produced by arithmetic/`Not` nodes inside the arms with conditional
+branch-local `GraphResult` events (both outcomes, GraphExecutor/Lean/CCL
+fidelity) and branch-value escape refusal, connected
 dynamic text write keys on scalar maps (both `GraphExecutor` engines agree on
 storage), boolean/string scalar writes, repeated scalar overwrite,
 mixed-type refusal, dynamic-key/amount-map and non-text-key refusals, a read →
@@ -275,15 +282,13 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   `TransferValue`, since `baals-wasm-v1` has no send host function) fail the
   build with a back-end reason instead of falling back. Retiring the legacy
   path waits for the remaining nodes and back-end features.
-- Converting the remaining nodes (`VerifySignature` signature verification,
-  external Chrono/Resurgence nodes, and final-result-producing dynamic
-  branches without a shared-tail value node) comes with the back-end and
-  library work; those graphs are refused by both `lower_graph` and
-  `graph_to_ccl` with reasons. Dynamic branches with shared non-`End` tails
-  and branch-local value nodes (keeping values inside the branch when a
-  shared-tail value node supplies the final result) now lower, and connected
-  dynamic text write keys work for scalar storage maps. Constant `DecodeProof`
-  graphs lower to CoreIR
+- Converting the remaining nodes (`VerifySignature` signature verification
+  and external Chrono/Resurgence nodes) comes with the back-end and library
+  work; those graphs are refused by both `lower_graph` and `graph_to_ccl` with
+  reasons. Dynamic branches with shared non-`End` tails, branch-local value
+  nodes (under a shared-tail result or with conditional branch-local
+  `GraphResult` events) now lower, and connected dynamic text write keys work
+  for scalar storage maps. Constant `DecodeProof` graphs lower to CoreIR
   `Const` binds. The CoreIR WASM back end supports multiple handlers, typed
   parameters (`uint`/`int`/`bool`/`text`/`address`/`bytes`), linear amount
   operations (`StorageTake`/`AssetMerge`), typestate (`in_state`/`next_state`/

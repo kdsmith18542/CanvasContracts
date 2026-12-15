@@ -228,11 +228,13 @@ signatures never satisfy `--trusted-signers`.
   `if <expr> { ... } else { ... }`; sends inside branches are refused. Graph
   lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; a shared
   merge node and its tail lower once after the `If`. Branch-local
-  value-producing nodes lower inside the branch when a shared-tail
-  value-producing node supplies the final `GraphResult` and branch values do
-  not escape through data connections; branch-specific nodes after a merge,
-  escaping branch values, and branches whose values would be the final result
-  without a shared-tail value node are refused.
+  value-producing nodes lower inside the branch when branch values do not
+  escape through data connections: a shared-tail value-producing node supplies
+  the final `GraphResult` when present, otherwise each branch appends a
+  conditional branch-local `GraphResult` with its last value (or the prior
+  outer last value if it produces none). Branch-specific nodes after a merge,
+  escaping branch values, and branch value nodes with a later non-shared
+  result node are refused.
 - **Logic connectives**: `ExprKind::And { left, right }`, `Or { left, right }`
   and `Not { operand }` evaluate operands eagerly (both `And`/`Or` operands
   are evaluated and consumed; no short-circuiting) and abort with
@@ -242,7 +244,8 @@ signatures never satisfy `--trusted-signers`.
   lowering converts `And`/`Or`/`Not` from bool properties or connected bool
   values to `CoreType::Bool` binds and refuses non-bool/missing inputs; logic
   nodes inside dynamic branches follow branch-local value rules (allowed when
-  branch-local and a shared-tail value node supplies the final result).
+  branch-local, with shared-tail or conditional branch-local `GraphResult`
+  final results).
 - **SHA-256 (`HashSha256`)**: `ExprKind::HashSha256 { input }` hashes raw
   `Bytes` or the UTF-8 bytes of `Text` and returns the 32-byte digest as
   `Bytes`; other runtime values abort `type_mismatch` (`expected: "bytes or
@@ -458,11 +461,11 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.
-- Remaining graph node families (`VerifySignature` signature verification,
-  ChronoNode/Resurgence) and final-result-producing dynamic branches without a
-  shared-tail value node are still refused by graph lowering; non-`End` merges
-  and branch-local value nodes under a shared-tail result lower, and scalar
-  `WriteStorage` accepts connected dynamic text keys. Constant `DecodeProof`
+- Remaining graph node families (`VerifySignature` signature verification and
+  ChronoNode/Resurgence) are still refused by graph lowering; non-`End` merges
+  and branch-local value nodes (under a shared-tail result or with conditional
+  branch-local `GraphResult` events) lower, and scalar `WriteStorage` accepts
+  connected dynamic text keys. Constant `DecodeProof`
   graphs lower now; dynamic `proof_json` remains refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.

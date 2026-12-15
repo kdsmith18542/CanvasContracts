@@ -308,7 +308,7 @@ impl Lowerer<'_> {
         label: &str,
         branch_name: &str,
         allow_value_nodes: bool,
-    ) -> Result<Vec<Stmt>, GraphLoweringError> {
+    ) -> Result<(Vec<Stmt>, Option<Operand>), GraphLoweringError> {
         self.flow
             .insert((if_id, "true_flow".to_string()), port == "true_flow");
         self.flow
@@ -316,7 +316,7 @@ impl Lowerer<'_> {
         let outer_statements = std::mem::take(&mut self.statements);
         let outer_last = self.last_value.clone();
         self.branch_depth += 1;
-        let result = (|| -> Result<Vec<Stmt>, GraphLoweringError> {
+        let result = (|| -> Result<(Vec<Stmt>, Option<Operand>), GraphLoweringError> {
             for node_id in branch_nodes {
                 if self.handled_nodes.contains(node_id) {
                     continue;
@@ -333,12 +333,13 @@ impl Lowerer<'_> {
                 }
                 self.lower_node(&node)?;
             }
-            if self.last_value != outer_last && !allow_value_nodes {
+            let branch_last = self.last_value.clone();
+            if branch_last != outer_last && !allow_value_nodes {
                 return Err(GraphLoweringError::new(format!(
                     "{label}: branch `{branch_name}` contains a value-producing node; dynamic branches with result values are not lowered yet"
                 )));
             }
-            Ok(std::mem::take(&mut self.statements))
+            Ok((std::mem::take(&mut self.statements), branch_last))
         })();
         self.branch_depth -= 1;
         self.statements = outer_statements;
@@ -385,22 +386,77 @@ impl Lowerer<'_> {
         self.check_branch_value_escapes(&then_nodes, label, "then")?;
         self.check_branch_value_escapes(&else_nodes, label, "else")?;
 
-        let then_body = self.lower_branch_nodes(
+        let branch_has_result = then_nodes.iter().chain(else_nodes.iter()).any(|id| {
+            self.ir
+                .nodes
+                .get(id)
+                .is_some_and(|branch_node| node_produces_result(&branch_node.node_type))
+        });
+        let branch_exclusive: HashSet<NodeId> = then_nodes
+            .iter()
+            .chain(else_nodes.iter())
+            .copied()
+            .collect();
+        let if_position = self
+            .topo_order
+            .iter()
+            .position(|id| *id == node.id)
+            .unwrap_or(usize::MAX);
+        let later_other_result = self
+            .topo_order
+            .iter()
+            .skip(if_position.saturating_add(1))
+            .any(|id| {
+                !branch_exclusive.contains(id)
+                    && !shared.contains(id)
+                    && self
+                        .ir
+                        .nodes
+                        .get(id)
+                        .is_some_and(|later| node_produces_result(&later.node_type))
+            });
+        let branch_result_mode = branch_has_result && !shared_has_result && !later_other_result;
+        let allow_value_nodes = shared_has_result || branch_result_mode;
+
+        let (mut then_body, then_last) = self.lower_branch_nodes(
             node.id,
             "true_flow",
             &then_nodes,
             label,
             "then",
-            shared_has_result,
+            allow_value_nodes,
         )?;
-        let else_body = self.lower_branch_nodes(
+        let (mut else_body, else_last) = self.lower_branch_nodes(
             node.id,
             "false_flow",
             &else_nodes,
             label,
             "else",
-            shared_has_result,
+            allow_value_nodes,
         )?;
+        if branch_result_mode {
+            let mut emitted = false;
+            if let Some(value) = then_last {
+                then_body.push(Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![value],
+                });
+                emitted = true;
+            }
+            if let Some(value) = else_last {
+                else_body.push(Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![value],
+                });
+                emitted = true;
+            }
+            if emitted {
+                self.add_effect(Effect::Emit(RESULT_EVENT.to_string()));
+            }
+            // Branch arms emit their own conditional GraphResult; there is no
+            // single outer last value to report after the If.
+            self.last_value = None;
+        }
         // Both arms are emitted, so the shared tail after the If is reachable
         // whichever run-time condition holds.
         self.flow.insert((node.id, "true_flow".to_string()), true);
