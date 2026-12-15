@@ -17,8 +17,10 @@
 //! pre-body `old(...)` snapshots), contract-level storage `invariant` clauses,
 //! `limit ... per call|day` clauses, the linear `payment` call value and
 //! capability-gated `Asset.burn` lower to CoreIR checks/counters/expressions
-//! (with generated daily counters for per-day limits).
-//! `docs/reference/ccl-text.md` documents the accepted grammar.
+//! (with generated daily counters for per-day limits). [`spec`] adds a
+//! conservative linear-arithmetic symbolic checker for requires/ensures and
+//! invariant clauses. `docs/reference/ccl-text.md` documents the accepted
+//! grammar.
 
 pub mod ast;
 pub mod from_core;
@@ -27,6 +29,7 @@ pub mod lower;
 pub mod migrate;
 pub mod parser;
 pub mod printer;
+pub mod spec;
 pub mod value_flow;
 
 pub use ast::Contract;
@@ -35,6 +38,7 @@ pub use lower::lower;
 pub use migrate::{contract_identifier, graph_to_ccl, GraphToCclError, MigratedGraph};
 pub use parser::parse;
 pub use printer::format_contract;
+pub use spec::{analyze_specs, CclSpecReport, SpecCheck, SpecStatus};
 pub use value_flow::{analyze_value_flow, CclValueFlowReport, LimitStatus};
 
 use crate::core::CoreContract;

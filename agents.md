@@ -479,8 +479,13 @@ signatures never satisfy `--trusted-signers`.
   each occurrence to a pre-body `Expr` snapshot lowered after pre-body checks
   and before the body, stores it under an internal placeholder local, and uses
   it in the postcondition; nested `old`, `old` outside `ensures`, body locals
-  in `old`, linear values, and undeclared effects are refused. SMT proving
-  and general value-flow analysis remain unsupported.
+  in `old`, linear values, and undeclared effects are refused. Static spec
+  checking is wired as `ccl prove` / `ccl::analyze_specs`: a conservative
+  built-in linear-arithmetic symbolic checker (Fourier-Motzkin over rationals)
+  proves/refutes constant/linear `requires`/`ensures`/`invariant` clauses and
+  reports everything outside that fragment `unproven` (`canvas.ccl-spec.v1`);
+  full external SMT (nonlinear/bit-vector/model generation) remains
+  unsupported. General value-flow analysis is implemented in `ccl analyze`.
 - **Storage schema compatibility**: `src/core/schema.rs`
   (`check_schema_compatibility(&old, &new)`) compares lowered CoreIR contracts
   and allows only appended storage fields and states while preserving order,

@@ -17,8 +17,8 @@ use canvas_contracts::{
         verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus, TrustedSigners,
     },
     ccl::{
-        analyze_value_flow as analyze_ccl_value_flow, graph_to_ccl, parse_contract,
-        value_flow::LimitStatus,
+        analyze_specs as analyze_ccl_specs, analyze_value_flow as analyze_ccl_value_flow,
+        graph_to_ccl, parse_contract, value_flow::LimitStatus, SpecStatus,
     },
     chrononode::{
         resolve_archive_chrononode_url, submit_artifact_bundle, validate_content_hash_format,
@@ -338,6 +338,15 @@ enum CclCommands {
     },
     /// Run conservative static value-flow analysis on a CCL contract
     Analyze {
+        /// Input CCL file
+        #[arg(short, long)]
+        input: String,
+        /// Emit a machine-readable JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Check requires/ensures/invariant clauses with the linear-arithmetic spec checker
+    Prove {
         /// Input CCL file
         #[arg(short, long)]
         input: String,
@@ -770,6 +779,9 @@ fn main() -> CanvasResult<()> {
             CclCommands::Analyze { input, json } => {
                 ccl_analyze(input, *json)?;
             }
+            CclCommands::Prove { input, json } => {
+                ccl_prove(input, *json)?;
+            }
         },
 
         Some(Commands::Release { action }) => match action {
@@ -1084,6 +1096,46 @@ fn ccl_check_upgrade(old_path: &str, new_path: &str, json: bool) -> CanvasResult
             compatibility.violations.len()
         )))
     }
+}
+
+fn ccl_prove(input: &str, json: bool) -> CanvasResult<()> {
+    let source = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let contract = parse_contract(&source)
+        .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
+    let report = analyze_ccl_specs(&contract)
+        .map_err(|error| CanvasError::Validation(format!("CCL spec analysis failed: {error}")))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "contract {} ({} checks, {})",
+            report.contract,
+            report.checks.len(),
+            report.core_ir_hash
+        );
+        for check in &report.checks {
+            let handler = check.handler.as_deref().unwrap_or("contract");
+            let status = match check.status {
+                SpecStatus::Proven => "proven",
+                SpecStatus::Refuted => "refuted",
+                SpecStatus::Unproven => "unproven",
+            };
+            println!(
+                "  {} {}[{}] ({}) {}",
+                check.kind, handler, check.index, status, check.expression
+            );
+        }
+    }
+    if report
+        .checks
+        .iter()
+        .any(|check| check.status == SpecStatus::Refuted)
+    {
+        return Err(CanvasError::Validation(
+            "One or more CCL spec clauses are refuted".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn ccl_analyze(input: &str, json: bool) -> CanvasResult<()> {

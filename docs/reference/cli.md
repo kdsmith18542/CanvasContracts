@@ -604,6 +604,24 @@ canvas-contracts ccl analyze --input contract.ccl [--json]
 | `-i, --input <FILE>` | Input CCL file |
 | `--json` | Emit a `canvas.ccl-value-flow.v1` JSON report on stdout |
 
+### `ccl prove`
+
+Check `requires`, `ensures` and contract-level `invariant` clauses with the
+bundled conservative linear-arithmetic symbolic checker. Each check reports
+`proven`, `refuted` or `unproven` in `canvas.ccl-spec.v1` JSON; the command
+exits non-zero when any clause is `refuted` (truly false). Non-linear
+arithmetic, dynamic storage keys, hash/signature predicates and other forms
+outside the linear fragment are reported `unproven`, never silently passed.
+
+```bash
+canvas-contracts ccl prove --input contract.ccl [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input CCL file |
+| `--json` | Emit a `canvas.ccl-spec.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the

@@ -110,8 +110,11 @@ contract <Name> {
   environment reads, must satisfy the same `uses` effects and non-linearity
   rules, cannot see body locals, and cannot be nested; `old(...)` anywhere
   other than `ensures` is refused. `core_to_text` expands the snapshot as a
-  pre-body `let` binding/check and round-trips to the same CoreIR. SMT
-  proving/report status is not implemented yet.
+  pre-body `let` binding/check and round-trips to the same CoreIR. Static
+  checking is available through `ccl prove` / `analyze_specs`: a built-in
+  conservative linear-arithmetic symbolic checker proves or refutes constant
+  and linear spec clauses and reports everything outside that fragment as
+  `unproven` (see Spec checking below).
 - **Limits**: repeatable `limit <expr> <= <bound> per call|day` clauses
   (printed canonically after `ensures`) are checked before the body, after
   `when`/`requires`. A `per call` limit evaluates the expression and bound and
@@ -269,9 +272,11 @@ not part of CoreIR v1 and are reported as unsupported, not silently ignored.
 `when` guards, `requires`/`ensures` pre/postconditions (with `old(...)`
 pre-state snapshots), contract-level storage `invariant` clauses,
 `limit ... per call|day` clauses and `payment` linear call values are modeled
-and lowered (see above); specs are not sent to an SMT solver yet, general
-value-flow analysis is not implemented, and handler-level `invariant` is
-refused with a message to declare it at contract level. Payment and
+and lowered (see above). Spec clauses can be checked statically with the
+bundled conservative linear-arithmetic solver (`ccl prove`); general value-flow
+analysis is implemented as `ccl analyze`, while non-linear/bit-vector spec
+reasoning and handler-level `invariant` remain unsupported (`invariant` is
+contract-level and refused inside handlers with a message). Payment and
 asset-burning contracts are refused by the WASM back end until BaaLS provides
 call-value and capability host functions.
 
@@ -351,6 +356,7 @@ canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
 canvas-contracts ccl check-upgrade --old v1.ccl --new v2.ccl [--json]
 canvas-contracts ccl analyze --input contract.ccl [--json]
+canvas-contracts ccl prove --input contract.ccl [--json]
 ```
 
 `ccl compile` parses, lowers to CoreIR, compiles through the CoreIR WASM back
@@ -426,6 +432,33 @@ or straddle the bound are reported `unproven`, never silently passed. Graph
 artifacts that lower to CoreIR embed the CoreIR `value_flow` report in their
 signed `safety-report.json`; the CCL `limit` comparisons are attached by
 `ccl::value_flow` / `ccl analyze`.
+
+## Spec checking
+
+`canvas_contracts::ccl::analyze_specs(&Contract)` (CLI `ccl prove`) checks
+`requires`, `ensures` and contract-level `invariant` clauses. It lowers the
+contract to validate it and include the CoreIR hash, then symbolically executes
+each handler body over a bounded loop-free fragment: numeric parameters,
+locals, storage reads/writes (amount maps accumulate, scalar maps overwrite),
+`if` branches and `old(...)` pre-state snapshots become exact linear
+expressions where possible; assumptions come from `when`/`requires` and active
+path conditions.
+
+Each clause gets one of three statuses in `canvas.ccl-spec.v1`:
+
+- `proven`: the negation of the goal is unsatisfiable under the current
+  assumptions, decided by a Fourier-Motzkin linear-arithmetic satisfiability
+  procedure over rationals (sound for integers too);
+- `refuted`: the goal formula itself is unsatisfiable/constant false (the CLI
+  exits non-zero when any clause is refuted);
+- `unproven`: outside the supported fragment (non-linear arithmetic, dynamic
+  storage keys, hashing/signature predicates, overflow-abort reasoning), the
+  constraint/DNF cap was hit, or no proof was found. Unproven is never treated
+  as a pass.
+
+This is a solver-backed constant/linear spec check, not a full external SMT
+integration (no model generation, bit-vectors, quantifiers or nonlinear
+arithmetic).
 
 ## Tests
 
