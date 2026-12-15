@@ -24,7 +24,9 @@ use canvas_contracts::{
     config::{Config, ConfigManager},
     core::{
         lean_checker::{locate_core_cli, run_lean_checker},
+        schema::check_schema_compatibility,
         wasm_backend::compile_core_contract,
+        CoreContract,
     },
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
@@ -302,6 +304,18 @@ enum CclCommands {
         #[arg(short, long)]
         out: Option<String>,
         /// Emit a JSON report (contract, hashes, text, notes) instead of text only
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Check that a new CCL contract is a storage-compatible upgrade of an older one
+    CheckUpgrade {
+        /// Previous (old) CCL contract file
+        #[arg(long)]
+        old: String,
+        /// New CCL contract file
+        #[arg(long)]
+        new: String,
+        /// Emit a machine-readable JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -677,6 +691,9 @@ fn main() -> CanvasResult<()> {
             CclCommands::Migrate { input, out, json } => {
                 ccl_migrate(input, out.as_deref(), *json)?;
             }
+            CclCommands::CheckUpgrade { old, new, json } => {
+                ccl_check_upgrade(old, new, *json)?;
+            }
         },
 
         Some(Commands::Release { action }) => match action {
@@ -903,6 +920,69 @@ fn ccl_compile(
         }
     }
     Ok(())
+}
+
+fn ccl_check_upgrade(old_path: &str, new_path: &str, json: bool) -> CanvasResult<()> {
+    let load = |path: &str, label: &str| -> CanvasResult<CoreContract> {
+        let source = std::fs::read_to_string(path).map_err(CanvasError::Io)?;
+        let tree = parse_contract(&source).map_err(|error| {
+            CanvasError::Validation(format!("{label} CCL parse failed ({path}): {error}"))
+        })?;
+        tree.to_core().map_err(|error| {
+            CanvasError::Validation(format!("{label} CCL lowering failed ({path}): {error}"))
+        })
+    };
+    let old = load(old_path, "old")?;
+    let new = load(new_path, "new")?;
+    let compatibility = check_schema_compatibility(&old, &new);
+    let old_core_ir_hash = old
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("old CoreIR hash failed: {error}")))?;
+    let new_core_ir_hash = new
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("new CoreIR hash failed: {error}")))?;
+    let report = serde_json::json!({
+        "schema": "canvas.schema-compat.v1",
+        "old_contract": old.name,
+        "new_contract": new.name,
+        "old_core_ir_hash": old_core_ir_hash,
+        "new_core_ir_hash": new_core_ir_hash,
+        "compatible": compatibility.compatible,
+        "storage_fields_before": compatibility.storage_fields_before,
+        "storage_fields_after": compatibility.storage_fields_after,
+        "added_fields": compatibility.added_fields,
+        "added_states": compatibility.added_states,
+        "violations": compatibility.violations,
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if compatibility.compatible {
+        println!(
+            "compatible: {} -> {} ({} -> {} storage field(s))",
+            old.name,
+            new.name,
+            compatibility.storage_fields_before,
+            compatibility.storage_fields_after
+        );
+        for field in &compatibility.added_fields {
+            println!("added storage field: {field}");
+        }
+        for state in &compatibility.added_states {
+            println!("added state: {state}");
+        }
+    } else {
+        for violation in &compatibility.violations {
+            eprintln!("incompatible: {violation}");
+        }
+    }
+    if compatibility.compatible {
+        Ok(())
+    } else {
+        Err(CanvasError::Validation(format!(
+            "storage schema is not upgrade-compatible: {} violation(s)",
+            compatibility.violations.len()
+        )))
+    }
 }
 
 fn ccl_migrate(input: &str, out: Option<&str>, json: bool) -> CanvasResult<()> {

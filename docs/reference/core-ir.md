@@ -74,6 +74,19 @@ let hash = contract.core_ir_hash().unwrap();       // "sha256:..."
 Encoding primitives are tested against RFC 8949 Appendix A vectors; CoreIR hash
 tests check stability and sensitivity to contract changes.
 
+## Storage schema compatibility
+
+`core::schema::check_schema_compatibility(&old, &new)` checks that a new
+contract version preserves the old storage meaning: old storage fields must
+keep their exact order, names and types (new fields may only be appended at
+the end), old states must keep their exact order (new states may only be
+appended), the effective initial state (`initial_state`, or the first declared
+state when omitted) must stay the same, and duplicate field/state names are
+refused. It returns a deterministic `SchemaCompatibility` report with
+`compatible`, field counts, `added_fields`, `added_states` and `violations`.
+The CLI exposes the same check as `ccl check-upgrade --old <old.ccl> --new
+<new.ccl> [--json]`; the JSON report uses schema `canvas.schema-compat.v1`.
+
 ## Reference interpreter
 
 `core::Interpreter` executes one handler call at a time and enforces the core

@@ -328,6 +328,166 @@ fn cli_ccl_migrate_and_format_work_end_to_end() {
 }
 
 #[test]
+fn cli_ccl_check_upgrade_reports_compatibility_and_violations() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let old_source = r#"contract Vault {
+  states Open | Closed
+  initial Open
+
+  storage {
+    balances: Map<text, u128>
+  }
+
+  handler ping()
+    by anyone
+    uses
+  {
+  }
+}
+"#;
+    let new_source = r#"contract Vault {
+  states Open | Closed | Frozen
+  initial Open
+
+  storage {
+    balances: Map<text, u128>
+    fees: Map<text, u128>
+  }
+
+  handler ping()
+    by anyone
+    uses
+  {
+  }
+}
+"#;
+    let old_path = temp_path("upgrade-old.ccl");
+    let new_path = temp_path("upgrade-new.ccl");
+    std::fs::write(&old_path, old_source).unwrap();
+    std::fs::write(&new_path, new_source).unwrap();
+
+    let json_run = Command::new(exe)
+        .args([
+            "ccl",
+            "check-upgrade",
+            "--old",
+            old_path.to_str().unwrap(),
+            "--new",
+            new_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_run.status.success(),
+        "ccl check-upgrade failed: {}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let json_stdout = String::from_utf8(json_run.stdout).unwrap();
+    let json_start = json_stdout.find('{').expect("JSON report on stdout");
+    let report: serde_json::Value = serde_json::from_str(&json_stdout[json_start..]).unwrap();
+    assert_eq!(report["schema"], "canvas.schema-compat.v1");
+    assert_eq!(report["compatible"], true);
+    assert_eq!(report["old_contract"], "Vault");
+    assert_eq!(report["new_contract"], "Vault");
+    assert_eq!(report["storage_fields_before"], 1);
+    assert_eq!(report["storage_fields_after"], 2);
+    assert_eq!(report["added_fields"], serde_json::json!(["fees"]));
+    assert_eq!(report["added_states"], serde_json::json!(["Frozen"]));
+    assert_eq!(report["violations"], serde_json::json!([]));
+    assert!(report["old_core_ir_hash"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert!(report["new_core_ir_hash"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+
+    let text_run = Command::new(exe)
+        .args([
+            "ccl",
+            "check-upgrade",
+            "--old",
+            old_path.to_str().unwrap(),
+            "--new",
+            new_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        text_run.status.success(),
+        "ccl check-upgrade (text) failed: {}",
+        String::from_utf8_lossy(&text_run.stderr)
+    );
+    let text = String::from_utf8(text_run.stdout).unwrap();
+    assert!(
+        text.contains("compatible: Vault -> Vault (1 -> 2 storage field(s))"),
+        "{text}"
+    );
+    assert!(text.contains("added storage field: fees"), "{text}");
+    assert!(text.contains("added state: Frozen"), "{text}");
+
+    let bad_source = new_source.replace("balances: Map<text, u128>", "balances: Map<text, text>");
+    let bad_path = temp_path("upgrade-bad.ccl");
+    std::fs::write(&bad_path, bad_source).unwrap();
+    let bad_run = Command::new(exe)
+        .args([
+            "ccl",
+            "check-upgrade",
+            "--old",
+            old_path.to_str().unwrap(),
+            "--new",
+            bad_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_run.status.success(), "incompatible schema must fail");
+    let bad_stdout = String::from_utf8(bad_run.stdout).unwrap();
+    let bad_start = bad_stdout.find('{').expect("JSON report on stdout");
+    let bad_report: serde_json::Value = serde_json::from_str(&bad_stdout[bad_start..]).unwrap();
+    assert_eq!(bad_report["compatible"], false);
+    assert!(
+        bad_report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|violation| violation.as_str().unwrap().contains(
+                "storage field `balances` changed type from Map<text, u128> to Map<text, text>"
+            )),
+        "{bad_report}"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_run.stderr);
+    assert!(
+        bad_stderr.contains("storage schema is not upgrade-compatible"),
+        "{bad_stderr}"
+    );
+
+    let bad_text_run = Command::new(exe)
+        .args([
+            "ccl",
+            "check-upgrade",
+            "--old",
+            old_path.to_str().unwrap(),
+            "--new",
+            bad_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_text_run.status.success());
+    let bad_text_stderr = String::from_utf8_lossy(&bad_text_run.stderr);
+    assert!(
+        bad_text_stderr.contains("incompatible: storage field `balances` changed type"),
+        "{bad_text_stderr}"
+    );
+
+    let _ = std::fs::remove_file(&old_path);
+    let _ = std::fs::remove_file(&new_path);
+    let _ = std::fs::remove_file(&bad_path);
+}
+
+#[test]
 fn cli_simulate_calls_named_handlers_with_typed_args_storage_and_json() {
     let exe = env!("CARGO_BIN_EXE_canvas-contracts");
     let source = r#"contract Counter {

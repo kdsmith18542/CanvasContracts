@@ -395,6 +395,15 @@ signatures never satisfy `--trusted-signers`.
   it in the postcondition; nested `old`, `old` outside `ensures`, body locals
   in `old`, linear values, and undeclared effects are refused. SMT proving
   and general value-flow analysis remain unsupported.
+- **Storage schema compatibility**: `src/core/schema.rs`
+  (`check_schema_compatibility(&old, &new)`) compares lowered CoreIR contracts
+  and allows only appended storage fields and states while preserving order,
+  names, types, effective initial state and uniqueness; violations are
+  deterministic messages. CLI `ccl check-upgrade --old <old.ccl> --new
+  <new.ccl> [--json]` lowers and checks both files, prints added fields/states
+  or `incompatible:` lines, emits `canvas.schema-compat.v1` JSON with both
+  CoreIR hashes, and exits non-zero on violations. Generated per-day limit
+  counter maps are real lowered storage fields and participate in the layout.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

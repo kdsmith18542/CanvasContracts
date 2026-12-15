@@ -341,6 +341,7 @@ canvas-contracts ccl compile --input contract.ccl --out contract.wasm [--check]
 canvas-contracts ccl format --input contract.ccl
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
+canvas-contracts ccl check-upgrade --old v1.ccl --new v2.ccl [--json]
 ```
 
 `ccl compile` parses, lowers to CoreIR, compiles through the CoreIR WASM back
@@ -352,6 +353,31 @@ prints a report with the CoreIR/WASM hashes, exports, imports and size.
 prints canonical CCL text and writes notes to stderr; `--out` also writes the
 text to a file, and `--json` emits `{ "contract", "handler", "text",
 "text_hash", "core_ir_hash", "notes" }`.
+
+## Upgrade compatibility
+
+`canvas_contracts::core::schema::check_schema_compatibility(&old, &new)`
+(CLI `ccl check-upgrade --old old.ccl --new new.ccl [--json]`) compares two
+lowered CoreIR contracts and accepts only storage/typestate-compatible
+upgrades:
+
+- old storage fields must keep their exact order, names and types; new fields
+  may only be appended after all old fields;
+- old states must keep their exact order and names; new states may only be
+  appended at the end;
+- the effective initial state (`initial <State>`, or the first declared state
+  when omitted) must not change;
+- duplicate storage field or state names in the new schema are refused.
+
+Any removal, reorder, rename, retype, duplicate or initial-state change is a
+violation: the library sets `compatible: false` and lists violation messages,
+text CLI mode prints `incompatible: ...` on stderr and exits non-zero, and
+JSON mode prints `{ "schema": "canvas.schema-compat.v1", "old_contract",
+"new_contract", "old_core_ir_hash", "new_core_ir_hash", "compatible",
+"storage_fields_before", "storage_fields_after", "added_fields",
+"added_states", "violations" }` before exiting non-zero. Generated per-day
+limit counter maps are part of the lowered CoreIR storage and therefore take
+part in the same ordering rules.
 
 ## Tests
 
@@ -381,7 +407,7 @@ capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
 statements after `send`, non-linear sends, malformed send syntax, duplicate
 handlers and unsupported clauses.
 
-`tests/ccl_migration_tests.rs` (7 tests) checks graph → CCL migration for
+`tests/ccl_migration_tests.rs` (8 tests) checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
 `branching_false` (canonical text, parser fixed point, CoreIR equality with
 direct lowering, notes preserved, Lean checker acceptance; the branching
@@ -392,7 +418,12 @@ commands (text, `--json`, `--out`, errors). It also runs `ccl compile` on a
 two-handler, parameterised, typestate CCL contract (with and without
 `--check`), executes the emitted WASM for both handlers, checks the
 fail-closed `main` fallback, and verifies that a back-end refusal fails
-without writing a WASM file. It also drives `simulate --method --arg
+without writing a WASM file. It also runs `ccl check-upgrade` on compatible
+(appended field/state, JSON/text reports) and incompatible (retyped field, JSON
+report plus non-zero exit and stderr) contract pairs; `src/core/schema.rs`
+unit tests cover identical, appended, reordered/renamed/retyped/removed
+storage fields, reordered/removed/duplicated states, initial-state changes and
+CCL-style type descriptions. It also drives `simulate --method --arg
 --storage --json` over a compiled CCL contract across both handlers, feeding
 the first call's emitted storage into the second call and checking typed
 argument decoding and rejection paths. The CCL tests also cover `let` binds of

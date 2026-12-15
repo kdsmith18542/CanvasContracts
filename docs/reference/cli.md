@@ -546,6 +546,26 @@ canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json [--out stora
 
 See [CCL text syntax](ccl-text.md) and [Graph → CoreIR migration](graph-migration.md).
 
+### `ccl check-upgrade`
+
+Check that a new CCL contract is a storage- and typestate-compatible upgrade of
+an older one. Both files are parsed and lowered to CoreIR, then compared by
+`core::schema::check_schema_compatibility`: existing storage fields must keep
+their order, names and types with new fields appended; existing states must
+keep their order with new states appended; and the effective initial state must
+not change. Violations are printed as `incompatible: ...` on stderr (or in the
+JSON `violations` array) and the command exits non-zero.
+
+```bash
+canvas-contracts ccl check-upgrade --old v1.ccl --new v2.ccl [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--old <FILE>` | Previous CCL contract file |
+| `--new <FILE>` | New CCL contract file |
+| `--json` | Emit a `canvas.schema-compat.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the
