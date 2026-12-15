@@ -63,6 +63,7 @@ contract <Name> {
   handler <name>(<param>: <Type>, ...) [in <State> [-> <State>]]
     by <anyone | role <Role> | actor <name>>
     uses [<effect> [, <effect> ...]]
+    [when <expr>]
   {
     <statement> ...
   }
@@ -77,6 +78,16 @@ contract <Name> {
 - **Effects**: `read(map)`, `write(map)`, `send(route)`, `emit(Event)`, `now`.
   Effect-free handlers may write `uses` with no effects (canonical) before the
   body block; `uses now` declares the `Now` effect.
+- **Guard**: optional `when <expr>` (printed canonically after `uses`, accepted
+  before or after `by`/`uses`) is evaluated before the handler body and must
+  yield `bool`. A false guard aborts atomically with
+  `Reverted("when guard failed")` before any body statement or `next_state`
+  runs; a non-boolean guard aborts with `type_mismatch` before the body.
+  Guards cannot consume linear asset values (`when` must be non-linear), and
+  expressions such as `now` still require their `uses` effect. CoreIR has no
+  separate guard node, so lowering emits a leading `Not` bind plus
+  `if !guard { revert "when guard failed" } else { }`; `core_to_text` prints
+  that equivalent CoreIR form.
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
@@ -172,11 +183,11 @@ checker over the canonical CBOR (`core_cli check`, see
 ## Not in CoreIR v1 yet
 
 The design document's sketches include `ensures`/`requires`/`invariant` specs,
-`limit ... per day`, `when` guards, `payment` (incoming value), scalar storage
+`limit ... per day`, `payment` (incoming value), scalar storage
 fields with actor names (`by buyer` without `actor`).
 These are not part of CoreIR v1 and are reported as unsupported (parser
 errors such as `` `ensures` clauses are not part of CoreIR v1 yet ``), not
-silently ignored.
+silently ignored. `when` handler guards lower to an early revert (see above).
 
 ## Printing CoreIR back to text
 
@@ -264,7 +275,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (23 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (24 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -308,5 +319,7 @@ argument decoding and rejection paths. The CCL tests also cover `let` binds of
 literals/parameters (`Bind` `Const`/`Param` round-trip), `take_all()`
 linear-asset desugaring/execution, explicit `state <- <State>` transitions
 (including a storage map named `state`, round-trip, interpreter state change
-and undeclared-state refusal), and `()`/`int(N)` literals (storage/events,
-compiler range errors and CoreIR round-trip).
+and undeclared-state refusal), `()`/`int(N)` literals (storage/events,
+compiler range errors and CoreIR round-trip), and `when` guards (canonical
+printing, early-revert CoreIR shape/round-trip, atomic false-guard abort,
+non-boolean `type_mismatch`, missing `now` effect and linear-guard refusals).

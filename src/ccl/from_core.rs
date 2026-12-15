@@ -797,6 +797,7 @@ fn handler_to_contract(
         next_state: handler.next_state.clone(),
         by: caller_clause(&handler.by)?,
         uses,
+        when_guard: None,
         body: converter.statements,
     })
 }

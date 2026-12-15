@@ -1177,13 +1177,13 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
     let error = parse_contract(
-        "contract X {\n  handler h() in Open\n    by actor buyer when now > deadline\n    uses now\n  {\n  }\n}\n",
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n    requires true\n  {\n  }\n}\n",
     )
     .unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("`when` clauses are not part of CoreIR v1 yet"),
+            .contains("`requires` clauses are not part of CoreIR v1 yet"),
         "{error}"
     );
 
@@ -1962,6 +1962,137 @@ contract Literals {
         let error = parse_contract(&source).unwrap_err().to_string();
         assert!(error.contains(expected), "{literal}: {error}");
     }
+}
+
+#[test]
+fn when_guard_lowers_to_early_revert_and_checks_before_body() {
+    let source = r#"
+contract Guarded {
+  states Open | Closed
+
+  storage {
+    marks: Map<text, bool>
+  }
+
+  handler act(allowed: bool) in Open -> Closed
+    by anyone
+    uses write(marks)
+    when allowed
+  {
+    marks.put("ran", true)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(canonical.contains("    when allowed\n"), "{canonical}");
+    let core = tree.to_core().unwrap();
+    let body = &core.handler("act").unwrap().body;
+    assert_eq!(body.len(), 3);
+    assert!(matches!(
+        &body[0],
+        Stmt::Bind {
+            result: ValueId(0),
+            linear: false,
+            expr: ExprKind::Not {
+                operand: Operand::Param(0)
+            }
+        }
+    ));
+    assert!(matches!(
+        &body[1],
+        Stmt::If {
+            condition: Operand::Var(ValueId(0)),
+            then_body,
+            else_body,
+        } if then_body
+            == &vec![Stmt::Revert {
+                reason: "when guard failed".to_string()
+            }]
+            && else_body.is_empty()
+    ));
+    assert!(matches!(&body[2], Stmt::PutStorage { map, .. } if map == "marks"));
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let printed = core_to_text(&core).unwrap();
+    assert!(printed.contains("if v0 {"), "{printed}");
+    assert!(
+        printed.contains("revert \"when guard failed\""),
+        "{printed}"
+    );
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("when_guard", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    let error = interpreter
+        .call("act", &[Value::Bool(false)], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AbortReason::Reverted("when guard failed".to_string())
+    );
+    assert!(interpreter.storage().is_empty());
+    assert_eq!(interpreter.state(), Some("Open"));
+
+    let outcome = interpreter
+        .call("act", &[Value::Bool(true)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Closed"));
+    assert_eq!(
+        interpreter
+            .storage_value("marks", &Value::Text("ran".to_string()))
+            .unwrap(),
+        Value::Bool(true)
+    );
+
+    // A non-boolean guard aborts with type_mismatch before the body runs.
+    let non_bool = parse_contract(
+        "contract BadGuard {\n  handler h(amount: u128)\n    by anyone\n    uses\n    when amount\n  {\n  }\n}\n",
+    )
+    .unwrap()
+    .to_core()
+    .unwrap();
+    let mut interpreter = Interpreter::new(non_bool);
+    assert_eq!(
+        interpreter
+            .call("h", &[Value::UInt(1)], &Caller::anyone())
+            .unwrap_err(),
+        AbortReason::TypeMismatch {
+            expected: "bool",
+            found: "uint",
+        }
+    );
+
+    // Reading `now` in a guard still requires `uses now`.
+    let missing_now = parse_contract(
+        "contract BadGuard {\n  handler h()\n    by anyone\n    uses\n    when now > 0\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_now.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("use `now`") || error.contains("`now`"),
+        "{error}"
+    );
+
+    // Linear assets cannot be consumed by a guard.
+    let linear_guard = parse_contract(
+        "contract LinearGuard {\n  asset Coin: u128\n  role Minter\n  storage {\n    balances: Map<text, Coin>\n  }\n  handler h()\n    by role Minter\n    uses write(balances)\n    when Coin.mint(cap, 1)\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = linear_guard.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`when` guard cannot use linear value"),
+        "{error}"
+    );
+
+    let duplicate = parse_contract(
+        "contract DupGuard {\n  handler h(a: bool, b: bool)\n    by anyone\n    uses\n    when a\n    when b\n  {\n  }\n}\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        duplicate.contains("more than one `when` clause"),
+        "{duplicate}"
+    );
 }
 
 #[test]

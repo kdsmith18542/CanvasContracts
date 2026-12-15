@@ -337,7 +337,12 @@ signatures never satisfy `--trusted-signers`.
   `state <- <State>` (`Stmt::SetState`, state must be declared; a storage map
   named `state` still parses `state.put(...)`); `map.take_all(key)` is sugar
   lowering to `StorageGet` + linear `StorageTake` (prints back as the
-  equivalent `get`+`take`, so CoreIR round-trips exactly).
+  equivalent `get`+`take`, so CoreIR round-trips exactly). Optional handler
+  guards use `when <expr>` (printed after `uses`): lowering emits a leading
+  `Not` bind plus `if !guard { revert "when guard failed" } else { }`, so a
+  false guard aborts atomically before the body/`next_state` and a non-boolean
+  guard aborts with `type_mismatch`; guards cannot consume linear values and
+  `now` in a guard still requires `uses now`.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

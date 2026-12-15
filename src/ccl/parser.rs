@@ -213,7 +213,8 @@ impl Parser {
 
         let mut by: Option<CallerClause> = None;
         let mut uses: Option<Vec<EffectClause>> = None;
-        while self.is_ident("by") || self.is_ident("uses") {
+        let mut when_guard: Option<Expr> = None;
+        loop {
             if self.is_ident("by") {
                 if by.is_some() {
                     return self.error(format!("handler `{name}` has more than one `by` clause"));
@@ -232,12 +233,15 @@ impl Parser {
                     return self
                         .error("expected `anyone`, `role <Name>` or `actor <name>` after `by`");
                 }
-            } else {
+            } else if self.is_ident("uses") {
                 if uses.is_some() {
                     return self.error(format!("handler `{name}` has more than one `uses` clause"));
                 }
                 self.bump();
-                if matches!(self.peek_kind(), TokenKind::LBrace) || self.is_ident("by") {
+                if matches!(self.peek_kind(), TokenKind::LBrace)
+                    || self.is_ident("by")
+                    || self.is_ident("when")
+                {
                     uses = Some(Vec::new());
                 } else {
                     let mut effects = vec![self.parse_effect()?];
@@ -247,10 +251,18 @@ impl Parser {
                     }
                     uses = Some(effects);
                 }
+            } else if self.is_ident("when") {
+                if when_guard.is_some() {
+                    return self.error(format!("handler `{name}` has more than one `when` clause"));
+                }
+                self.bump();
+                when_guard = Some(self.parse_expr()?);
+            } else {
+                break;
             }
         }
 
-        for unsupported in ["when", "ensures", "requires", "invariant", "limit"] {
+        for unsupported in ["ensures", "requires", "invariant", "limit"] {
             if self.is_ident(unsupported) {
                 return self.error(format!(
                     "`{unsupported}` clauses are not part of CoreIR v1 yet"
@@ -274,6 +286,7 @@ impl Parser {
             next_state,
             by,
             uses,
+            when_guard,
             body,
         })
     }

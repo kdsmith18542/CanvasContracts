@@ -68,6 +68,9 @@ pub fn format_contract(contract: &Contract) -> String {
         } else {
             let _ = writeln!(out, "    uses {}", uses.join(", "));
         }
+        if let Some(guard) = &handler.when_guard {
+            let _ = writeln!(out, "    when {}", format_expr(guard, 0));
+        }
         let _ = writeln!(out, "  {{");
         write_statements(&mut out, &handler.body, 4);
         let _ = writeln!(out, "  }}");

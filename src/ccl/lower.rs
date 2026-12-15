@@ -16,6 +16,7 @@ use crate::core::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const RESERVED_EXPR_NAMES: &[&str] = &["sender", "cap", "contract_id", "block_height", "now"];
+const WHEN_GUARD_REASON: &str = "when guard failed";
 
 fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
     Err(CclError::new(0, 0, message))
@@ -400,6 +401,28 @@ impl LowerCtx<'_> {
 
     fn is_asset(&self, name: &str) -> bool {
         self.asset_names.iter().any(|asset| asset == name)
+    }
+
+    fn lower_when_guard(&mut self, guard: &Expr) -> Result<(), CclError> {
+        let operand = self.lower_expr(guard)?;
+        if let Operand::Var(id) = &operand {
+            if let Some(entry) = self.linear_live.get(id) {
+                return self.error(format!(
+                    "handler `{}`: `when` guard cannot use linear value `{}`",
+                    self.handler.name, entry.name
+                ));
+            }
+        }
+        self.consume(&operand)?;
+        let negated = self.bind(false, ExprKind::Not { operand });
+        self.statements.push(CoreStmt::If {
+            condition: Operand::Var(negated),
+            then_body: vec![CoreStmt::Revert {
+                reason: WHEN_GUARD_REASON.to_string(),
+            }],
+            else_body: Vec::new(),
+        });
+        Ok(())
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CclError> {
@@ -1112,6 +1135,9 @@ fn lower_handler(
         seen_revert: false,
         branch_depth: 0,
     };
+    if let Some(guard) = &handler.when_guard {
+        ctx.lower_when_guard(guard)?;
+    }
     for stmt in &handler.body {
         ctx.lower_stmt(stmt)?;
     }

@@ -37,6 +37,9 @@ pub struct Handler {
     pub next_state: Option<String>,
     pub by: CallerClause,
     pub uses: Vec<EffectClause>,
+    /// Optional `when <expr>` guard evaluated before the handler body; a
+    /// false (or non-boolean) guard aborts the call before any body effect.
+    pub when_guard: Option<Expr>,
     pub body: Vec<Stmt>,
 }
 
