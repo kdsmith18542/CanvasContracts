@@ -88,6 +88,58 @@ contract Refuted {
 }
 
 #[test]
+fn ccl_prove_bmc_attaches_concrete_counterexample() {
+    let source = r#"
+contract Witness {
+  handler h(amount: u128)
+    by anyone
+    uses
+    ensures amount <= 10
+  {
+  }
+}
+"#;
+    let output = run_prove(source, true);
+    assert!(
+        !output.status.success(),
+        "counterexample must refute the clause"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = &report["checks"][0];
+    assert_eq!(check["kind"], "ensures");
+    assert_eq!(check["status"], "refuted");
+    assert_eq!(check["counterexample"]["handler"], "h");
+    assert_eq!(check["counterexample"]["abort_reason"], "ensures failed");
+    assert_eq!(check["counterexample"]["args"][0]["kind"], "uint");
+    assert_eq!(check["counterexample"]["args"][0]["value"], "11");
+}
+
+#[test]
+fn ccl_prove_nonlinear_unfalsified_clause_is_unproven_not_failure() {
+    let source = r#"
+contract Nonlinear {
+  handler h(amount: u128)
+    by anyone
+    uses
+    ensures amount * amount >= 0
+  {
+  }
+}
+"#;
+    let output = run_prove(source, true);
+    assert!(
+        output.status.success(),
+        "unproven must not fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = &report["checks"][0];
+    assert_eq!(check["kind"], "ensures");
+    assert_eq!(check["status"], "unproven");
+    assert!(check.get("counterexample").is_none());
+}
+
+#[test]
 fn ccl_prove_rejects_invalid_contract() {
     let output = run_prove("contract Bad { handler h() by anyone { } }", true);
     assert!(!output.status.success(), "invalid CCL must fail");

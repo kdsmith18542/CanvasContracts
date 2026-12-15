@@ -38,7 +38,7 @@ pub use lower::lower;
 pub use migrate::{contract_identifier, graph_to_ccl, GraphToCclError, MigratedGraph};
 pub use parser::parse;
 pub use printer::format_contract;
-pub use spec::{analyze_specs, CclSpecReport, SpecCheck, SpecStatus};
+pub use spec::{analyze_specs, CclSpecReport, SpecCheck, SpecCounterexample, SpecStatus};
 pub use value_flow::{analyze_value_flow, CclValueFlowReport, LimitStatus};
 
 use crate::core::CoreContract;

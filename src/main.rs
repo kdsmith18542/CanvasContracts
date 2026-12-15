@@ -1124,6 +1124,13 @@ fn ccl_prove(input: &str, json: bool) -> CanvasResult<()> {
                 "  {} {}[{}] ({}) {}",
                 check.kind, handler, check.index, status, check.expression
             );
+            if let Some(witness) = &check.counterexample {
+                let args = serde_json::to_string(&witness.args).unwrap_or_default();
+                println!(
+                    "    counterexample: handler={} args={} caller_roles={:?} abort={}",
+                    witness.handler, args, witness.caller_roles, witness.abort_reason
+                );
+            }
         }
     }
     if report

@@ -609,9 +609,14 @@ canvas-contracts ccl analyze --input contract.ccl [--json]
 Check `requires`, `ensures` and contract-level `invariant` clauses with the
 bundled conservative linear-arithmetic symbolic checker. Each check reports
 `proven`, `refuted` or `unproven` in `canvas.ccl-spec.v1` JSON; the command
-exits non-zero when any clause is `refuted` (truly false). Non-linear
-arithmetic, dynamic storage keys, hash/signature predicates and other forms
-outside the linear fragment are reported `unproven`, never silently passed.
+exits non-zero when any clause is `refuted` (truly false or refuted by a
+concrete interpreter counterexample). For `unproven` `ensures`/`invariant`
+clauses a bounded model-checking pass samples deterministic handler arguments
+and runs the CoreIR interpreter; a failing isolated clause adds a
+`counterexample` object (`handler`, `args`, `caller_roles`, `abort_reason`) to
+the check. Non-linear arithmetic, dynamic storage keys, hash/signature
+predicates and other forms outside the linear fragment without a concrete
+counterexample remain `unproven`, never silently passed.
 
 ```bash
 canvas-contracts ccl prove --input contract.ccl [--json]

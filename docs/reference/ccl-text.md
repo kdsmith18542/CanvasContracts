@@ -449,16 +449,32 @@ Each clause gets one of three statuses in `canvas.ccl-spec.v1`:
 - `proven`: the negation of the goal is unsatisfiable under the current
   assumptions, decided by a Fourier-Motzkin linear-arithmetic satisfiability
   procedure over rationals (sound for integers too);
-- `refuted`: the goal formula itself is unsatisfiable/constant false (the CLI
-  exits non-zero when any clause is refuted);
+- `refuted`: either the goal formula itself is unsatisfiable/constant false,
+  or the bounded model-checking pass found a concrete `SpecCounterexample`
+  (`handler`, `args`, `caller_roles`, `abort_reason`) on an `ensures` or
+  `invariant` clause (the CLI exits non-zero when any clause is refuted);
 - `unproven`: outside the supported fragment (non-linear arithmetic, dynamic
   storage keys, hashing/signature predicates, overflow-abort reasoning), the
-  constraint/DNF cap was hit, or no proof was found. Unproven is never treated
-  as a pass.
+  constraint/DNF cap was hit, no counterexample was found in the bounded
+  sample, or no proof was found. Unproven is never treated as a pass.
 
-This is a solver-backed constant/linear spec check, not a full external SMT
-integration (no model generation, bit-vectors, quantifiers or nonlinear
-arithmetic).
+For each `unproven` `ensures`/`invariant` clause, a bounded model-checking
+pass clones the contract keeping only that clause, lowers it to CoreIR, and
+runs the reference interpreter over up to 64 deterministic parameter samples
+(`uint` values `0,1,2,3,5,10,11`, signed values around zero, booleans, common
+text/address/bytes values, role callers for `by role` handlers) starting from
+empty/default storage and standard block environment values. Inputs that stop
+at `when`/`requires` or other aborts are ignored; reaching the isolated clause
+with its failure revert reason yields `refuted` with the concrete interpreter
+witness. `requires` clauses are assumptions and are only checked for
+constant-false/tautology, not refuted by sampling. Limits: no initial-storage
+sampling, no `by actor` handler sampling, bounded parameter domains, and BMC is
+skipped for a clause kind if a handler body itself reverts with that exact
+reserved reason.
+
+This is a solver-backed constant/linear spec check plus bounded concrete
+interpreter counterexample search, not a full external SMT integration (no
+model generation for reals, bit-vectors, quantifiers or nonlinear arithmetic).
 
 ## Tests
 

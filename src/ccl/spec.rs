@@ -21,10 +21,12 @@
 //! hashing/signature predicates, overflow-abort reasoning and model generation
 //! are outside the fragment and reported as `unproven`.
 
-use super::ast::{BinOp, CmpOp, Contract, Expr, Handler, Stmt, TypeArg, TypeExpr};
+use super::ast::{BinOp, CallerClause, CmpOp, Contract, Expr, Handler, Stmt, TypeArg, TypeExpr};
 use super::lower;
 use super::printer::format_expr;
 use super::CclError;
+use crate::core::interp::{AbortReason, Caller, Interpreter, Value};
+use crate::core::CoreContract;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +34,7 @@ pub const CCL_SPEC_SCHEMA: &str = "canvas.ccl-spec.v1";
 const MAX_DNF_CLAUSES: usize = 128;
 const MAX_LINEAR_CONSTRAINTS: usize = 256;
 const MAX_PATHS: usize = 16;
+const MAX_BMC_SAMPLES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +44,16 @@ pub enum SpecStatus {
     Unproven,
 }
 
+/// Concrete interpreter witness found by the bounded model-checking pass for
+/// a previously unproven clause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecCounterexample {
+    pub handler: String,
+    pub args: Vec<Value>,
+    pub caller_roles: Vec<String>,
+    pub abort_reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecCheck {
     pub kind: String,
@@ -48,6 +61,8 @@ pub struct SpecCheck {
     pub index: usize,
     pub expression: String,
     pub status: SpecStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<SpecCounterexample>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,26 +914,91 @@ impl<'a> SpecAnalyzer<'a> {
         }
     }
 
-    fn analyze_contract(&self) -> CclSpecReport {
-        let core = match lower::lower(self.contract) {
-            Ok(core) => core,
-            Err(error) => {
-                return CclSpecReport {
-                    schema: CCL_SPEC_SCHEMA.to_string(),
-                    contract: self.contract.name.clone(),
-                    text_hash: self.contract.text_hash(),
-                    core_ir_hash: String::new(),
-                    checks: vec![SpecCheck {
-                        kind: "error".to_string(),
-                        handler: None,
-                        index: 0,
-                        expression: error.to_string(),
-                        status: SpecStatus::Unproven,
-                    }],
-                };
+    fn contract_reverts_with(&self, reason: &str) -> bool {
+        self.contract
+            .handlers
+            .iter()
+            .any(|handler| stmts_revert_with(&handler.body, reason))
+    }
+
+    fn bmc_ensures(&self, handler_name: &str, target_index: usize) -> Option<SpecCounterexample> {
+        if self.contract_reverts_with("ensures failed") {
+            return None;
+        }
+        let mut modified = self.contract.clone();
+        let handler = modified
+            .handlers
+            .iter_mut()
+            .find(|handler| handler.name == handler_name)?;
+        let target = handler.ensures.get(target_index)?.clone();
+        handler.ensures = vec![target];
+        let core = lower::lower(&modified).ok()?;
+        let handler = modified
+            .handlers
+            .iter()
+            .find(|handler| handler.name == handler_name)?;
+        self.search_handler_witness(&core, handler, "ensures failed")
+    }
+
+    fn bmc_invariant(&self, target_index: usize) -> Option<SpecCounterexample> {
+        if self.contract_reverts_with("invariant failed") {
+            return None;
+        }
+        let mut modified = self.contract.clone();
+        let target = modified.invariants.get(target_index)?.clone();
+        modified.invariants = vec![target];
+        let core = lower::lower(&modified).ok()?;
+        for handler in &modified.handlers {
+            if let Some(witness) = self.search_handler_witness(&core, handler, "invariant failed") {
+                return Some(witness);
             }
+        }
+        None
+    }
+
+    fn search_handler_witness(
+        &self,
+        core: &CoreContract,
+        handler: &Handler,
+        expected_abort: &str,
+    ) -> Option<SpecCounterexample> {
+        let caller_roles = match &handler.by {
+            CallerClause::Anyone => Vec::new(),
+            CallerClause::Role(role) => vec![role.clone()],
+            CallerClause::Actor(_) => return None,
         };
-        let core_ir_hash = core.core_ir_hash().unwrap_or_default();
+        let samples = sample_arg_vectors(handler, self.contract)?;
+        let caller = {
+            let mut caller = Caller::anyone()
+                .with_address("0xcaller")
+                .with_contract_id("contract")
+                .with_block_height(1)
+                .with_block_timestamp(1_000_000)
+                .with_payment(0);
+            for role in &caller_roles {
+                caller = caller.with_role(role);
+            }
+            caller
+        };
+        for args in samples {
+            let mut interpreter = Interpreter::new(core.clone());
+            if let Err(AbortReason::Reverted(reason)) =
+                interpreter.call(&handler.name, &args, &caller)
+            {
+                if reason == expected_abort {
+                    return Some(SpecCounterexample {
+                        handler: handler.name.clone(),
+                        args,
+                        caller_roles: caller_roles.clone(),
+                        abort_reason: reason,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn analyze_contract(&self, core: &CoreContract) -> CclSpecReport {
         let mut checks = Vec::new();
         let mut invariant_statuses = vec![SpecStatus::Proven; self.contract.invariants.len()];
         if self.contract.handlers.is_empty() {
@@ -940,6 +1020,7 @@ impl<'a> SpecAnalyzer<'a> {
                     index,
                     expression: format_expr(requirement, 0),
                     status,
+                    counterexample: None,
                 });
                 if let Some(formula) = self.eval_formula(requirement, &base, &[]) {
                     entry_assumptions.push(formula);
@@ -967,6 +1048,7 @@ impl<'a> SpecAnalyzer<'a> {
                     index,
                     expression: format_expr(guarantee, 0),
                     status,
+                    counterexample: None,
                 });
             }
             for (index, invariant) in self.contract.invariants.iter().enumerate() {
@@ -1000,8 +1082,32 @@ impl<'a> SpecAnalyzer<'a> {
                 index,
                 expression: format_expr(invariant, 0),
                 status: invariant_statuses[index],
+                counterexample: None,
             });
         }
+        for check in &mut checks {
+            if check.status != SpecStatus::Unproven {
+                continue;
+            }
+            match check.kind.as_str() {
+                "ensures" => {
+                    if let Some(handler_name) = &check.handler {
+                        if let Some(witness) = self.bmc_ensures(handler_name, check.index) {
+                            check.status = SpecStatus::Refuted;
+                            check.counterexample = Some(witness);
+                        }
+                    }
+                }
+                "invariant" => {
+                    if let Some(witness) = self.bmc_invariant(check.index) {
+                        check.status = SpecStatus::Refuted;
+                        check.counterexample = Some(witness);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let core_ir_hash = core.core_ir_hash().unwrap_or_default();
         CclSpecReport {
             schema: CCL_SPEC_SCHEMA.to_string(),
             contract: self.contract.name.clone(),
@@ -1010,6 +1116,89 @@ impl<'a> SpecAnalyzer<'a> {
             checks,
         }
     }
+}
+
+fn stmts_revert_with(stmts: &[Stmt], reason: &str) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Revert { reason: actual } => actual == reason,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_revert_with(then_body, reason) || stmts_revert_with(else_body, reason),
+        _ => false,
+    })
+}
+
+fn candidate_values(ty: &TypeExpr, contract: &Contract) -> Option<Vec<Value>> {
+    match ty {
+        TypeExpr::Address { .. } => Some(vec![
+            Value::Text(String::new()),
+            Value::Text("0x1".to_string()),
+        ]),
+        TypeExpr::Named(name) if is_integer_type(name) => {
+            if name.starts_with('u') {
+                Some(vec![
+                    Value::UInt(0),
+                    Value::UInt(1),
+                    Value::UInt(2),
+                    Value::UInt(3),
+                    Value::UInt(5),
+                    Value::UInt(10),
+                    Value::UInt(11),
+                ])
+            } else {
+                Some(vec![
+                    Value::Int(-2),
+                    Value::Int(-1),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Int(3),
+                    Value::Int(5),
+                    Value::Int(10),
+                    Value::Int(11),
+                ])
+            }
+        }
+        TypeExpr::Named(name) if name == "bool" => {
+            Some(vec![Value::Bool(false), Value::Bool(true)])
+        }
+        TypeExpr::Named(name) if name == "text" => Some(vec![
+            Value::Text(String::new()),
+            Value::Text("a".to_string()),
+            Value::Text("total".to_string()),
+            Value::Text("ready".to_string()),
+        ]),
+        TypeExpr::Named(name) if name == "bytes" => {
+            Some(vec![Value::Bytes(Vec::new()), Value::Bytes(vec![1])])
+        }
+        TypeExpr::Named(name) if name == "unit" => Some(vec![Value::Unit]),
+        TypeExpr::Named(name) if contract.assets.iter().any(|asset| &asset.name == name) => {
+            Some(vec![Value::UInt(0), Value::UInt(1), Value::UInt(10)])
+        }
+        _ => None,
+    }
+}
+
+fn sample_arg_vectors(handler: &Handler, contract: &Contract) -> Option<Vec<Vec<Value>>> {
+    let mut samples = vec![Vec::new()];
+    for param in &handler.params {
+        let values = candidate_values(&param.ty, contract)?;
+        let mut next = Vec::new();
+        'outer: for prefix in &samples {
+            for value in &values {
+                if next.len() >= MAX_BMC_SAMPLES {
+                    break 'outer;
+                }
+                let mut args = prefix.clone();
+                args.push(value.clone());
+                next.push(args);
+            }
+        }
+        samples = next;
+    }
+    Some(samples)
 }
 
 fn merge_handler_status(current: SpecStatus, next: SpecStatus) -> SpecStatus {
@@ -1063,7 +1252,7 @@ pub fn analyze_specs(contract: &Contract) -> Result<CclSpecReport, CclError> {
         .core_ir_hash()
         .map_err(|error| CclError::new(0, 0, format!("CoreIR hashing failed: {error}")))?;
     let analyzer = SpecAnalyzer::new(contract);
-    let mut report = analyzer.analyze_contract();
+    let mut report = analyzer.analyze_contract(&core);
     report.core_ir_hash = core_ir_hash;
     Ok(report)
 }
@@ -1150,8 +1339,8 @@ contract SpecProve {
     }
 
     #[test]
-    fn requires_without_assumption_is_unproven_and_false_spec_is_refuted() {
-        let statuses = check_statuses(
+    fn bounded_model_check_finds_concrete_ensures_counterexample() {
+        let contract = parse_contract(
             r#"
 contract SpecStatuses {
   storage {
@@ -1167,13 +1356,75 @@ contract SpecStatuses {
   }
 }
 "#,
-        );
-        let ensures: Vec<_> = statuses
+        )
+        .unwrap();
+        let report = analyze_specs(&contract).unwrap();
+        let ensures: Vec<_> = report
+            .checks
             .iter()
-            .filter(|(kind, _, _)| kind == "ensures")
+            .filter(|check| check.kind == "ensures")
             .collect();
-        assert_eq!(ensures[0].2, SpecStatus::Unproven, "{statuses:?}");
-        assert_eq!(ensures[1].2, SpecStatus::Refuted, "{statuses:?}");
+        assert_eq!(ensures[0].status, SpecStatus::Refuted);
+        let witness = ensures[0]
+            .counterexample
+            .as_ref()
+            .expect("bounded model check must attach a concrete witness");
+        assert_eq!(witness.handler, "h");
+        assert_eq!(witness.args, vec![Value::UInt(11)]);
+        assert_eq!(witness.abort_reason, "ensures failed");
+        assert_eq!(ensures[1].status, SpecStatus::Refuted);
+        assert!(ensures[1].counterexample.is_none());
+    }
+
+    #[test]
+    fn nonlinear_unfalsified_clause_stays_unproven() {
+        let statuses = check_statuses(
+            r#"
+contract NonlinearSpec {
+  handler h(amount: u128)
+    by anyone
+    uses
+    ensures amount * amount >= 0
+  {
+  }
+}
+"#,
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].2, SpecStatus::Unproven, "{statuses:?}");
+    }
+
+    #[test]
+    fn bounded_model_check_finds_concrete_invariant_counterexample() {
+        let contract = parse_contract(
+            r#"
+contract InvariantBmc {
+  storage {
+    flags: Map<text, bool>
+  }
+  invariant flags.get("ready")
+  handler h()
+    by anyone
+    uses read(flags)
+  {
+  }
+}
+"#,
+        )
+        .unwrap();
+        let report = analyze_specs(&contract).unwrap();
+        let invariant = report
+            .checks
+            .iter()
+            .find(|check| check.kind == "invariant")
+            .expect("invariant check");
+        assert_eq!(invariant.status, SpecStatus::Refuted);
+        let witness = invariant
+            .counterexample
+            .as_ref()
+            .expect("bounded model check must attach an invariant witness");
+        assert_eq!(witness.handler, "h");
+        assert_eq!(witness.abort_reason, "invariant failed");
     }
 
     #[test]
