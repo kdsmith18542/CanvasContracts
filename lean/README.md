@@ -137,6 +137,9 @@ truncated CBOR is refused before checking.
   (`checkContract contract = []` implies the schema, initial/storage assets,
   handler roles/states, linear/send/duplicate/branch/body-step invariants,
   aggregated in `checkContract_accepts_core_invariants` and
-  `checkContract_accepts_handler_invariants`).
+  `checkContract_accepts_handler_invariants`); and duplicate-name
+  completeness/soundness for handlers and storage fields
+  (`duplicateNames_mem_of_occurs_twice`, `duplicateNames_sound`, reject and
+  acceptance-uniqueness lemmas).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

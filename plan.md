@@ -1514,6 +1514,32 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+76. **Lean checker completeness/soundness: duplicate handler/storage names** - done:
+    - Added `lean/CanvasCore/Proofs.lean` duplicate-string fold invariants and
+      `duplicateNames_mem_of_occurs_twice` / `duplicateNames_sound` (membership
+      in `duplicateNames` iff the list decomposes around two occurrences).
+    - Added contract rejection lemmas
+      `checkContract_rejects_duplicate_handler_name_in_names`,
+      `checkContract_rejects_duplicate_handler_names`,
+      `checkContract_rejects_duplicate_storage_name_in_names` and
+      `checkContract_rejects_duplicate_storage_field_names`.
+    - Added acceptance uniqueness:
+      `checkContract_accepts_no_duplicate_handler_names`,
+      `checkContract_accepts_no_duplicate_storage_names`,
+      `checkContract_accepts_handler_names_distinct` and
+      `checkContract_accepts_storage_names_distinct`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker polish: standalone completeness lemmas for
+      some expression-level operand violations; remaining plan gaps: SMT
+      proving, ChronoNode/Resurgence/dynamic `DecodeProof` lowering,
+      CLI/Tauri deployment and monitoring wiring.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

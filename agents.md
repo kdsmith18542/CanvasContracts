@@ -281,7 +281,11 @@ signatures never satisfy `--trusted-signers`.
   drop, send effect/asset, duplicate-binding, branch balance/local drop and
   body-step invariants, with aggregates `checkContract_accepts_core_invariants`
   and `checkContract_accepts_handler_invariants`. Duplicate
-  handler/storage-name completeness remains future work.
+  handler/storage-name checking is proved complete and sound
+  (`duplicateNames_mem_of_occurs_twice`, `duplicateNames_sound`,
+  `checkContract_rejects_duplicate_handler_names`/`_storage_field_names`, and
+  acceptance uniqueness theorems). Remaining checker polish: standalone
+  completeness lemmas for some expression-level operand violations.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

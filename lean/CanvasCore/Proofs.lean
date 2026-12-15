@@ -2837,4 +2837,238 @@ theorem checkContract_accepts_handler_invariants (contract : CoreContract)
       checkContract_accepts_handler_send_asset contract handler send transfer hcontract hmem hsend hval,
     checkContract_accepts_handler_no_duplicate_bindings contract handler hcontract hmem⟩
 
+/-! ## Duplicate handler/storage-name completeness and soundness -/
+
+private def dupNameStep (seenAndDups : List String × List String) (name : String) :
+    List String × List String :=
+  let (seen, dups) := seenAndDups
+  if seen.contains name then (seen, name :: dups) else (name :: seen, dups)
+
+private theorem dupNameStep_seen_subset (acc : List String × List String)
+    (name x : String) (hx : x ∈ acc.1) : x ∈ (dupNameStep acc name).1 := by
+  rcases acc with ⟨seen, dups⟩
+  simp only [dupNameStep]
+  split
+  · exact hx
+  · exact List.mem_cons.mpr (Or.inr hx)
+
+private theorem fold_dupNameStep_seen_subset (names : List String)
+    (acc : List String × List String) (x : String) (hx : x ∈ acc.1) :
+    x ∈ (names.foldl dupNameStep acc).1 := by
+  induction names generalizing acc with
+  | nil => exact hx
+  | cons name rest ih =>
+      simp only [List.foldl_cons]
+      exact ih (dupNameStep acc name) (dupNameStep_seen_subset acc name x hx)
+
+private theorem dupNameStep_seen_self (acc : List String × List String) (name : String) :
+    name ∈ (dupNameStep acc name).1 := by
+  rcases acc with ⟨seen, dups⟩
+  simp only [dupNameStep]
+  split
+  · rename_i h
+    exact List.contains_iff_mem.mp h
+  · exact List.mem_cons.mpr (Or.inl rfl)
+
+private theorem fold_dupNameStep_dups_subset (names : List String)
+    (acc : List String × List String) (x : String) (hx : x ∈ acc.2) :
+    x ∈ (names.foldl dupNameStep acc).2 := by
+  induction names generalizing acc with
+  | nil => exact hx
+  | cons name rest ih =>
+      simp only [List.foldl_cons]
+      apply ih
+      rcases acc with ⟨seen, dups⟩
+      simp only [dupNameStep]
+      split
+      · exact List.mem_cons.mpr (Or.inr hx)
+      · exact hx
+
+private theorem fold_dupNameStep_dups_of_mem_seen (names : List String)
+    (acc : List String × List String) (x : String)
+    (hseen : x ∈ acc.1) (hmem : x ∈ names) :
+    x ∈ (names.foldl dupNameStep acc).2 := by
+  induction names generalizing acc with
+  | nil => simp at hmem
+  | cons name rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hmem with rfl | htail
+      · rcases acc with ⟨seen, dups⟩
+        have hcont : seen.contains x = true := List.contains_iff_mem.mpr hseen
+        simp only [dupNameStep, hcont]
+        apply fold_dupNameStep_dups_subset
+        exact List.mem_cons.mpr (Or.inl rfl)
+      · exact ih (dupNameStep acc name) (dupNameStep_seen_subset acc name x hseen) htail
+
+theorem duplicateNames_mem_of_occurs_twice (pre mid post : List String) (name : String) :
+    name ∈ duplicateNames (pre ++ name :: (mid ++ name :: post)) := by
+  let acc0 := pre.foldl dupNameStep ([], [])
+  have hfold :
+      (pre ++ name :: (mid ++ name :: post)).foldl dupNameStep ([], []) =
+        (name :: (mid ++ name :: post)).foldl dupNameStep acc0 := by
+    rw [List.foldl_append]
+  have htail : name ∈ mid ++ name :: post := by
+    simp
+  have hdups : name ∈ ((mid ++ name :: post).foldl dupNameStep (dupNameStep acc0 name)).2 :=
+    fold_dupNameStep_dups_of_mem_seen (mid ++ name :: post) (dupNameStep acc0 name) name
+      (dupNameStep_seen_self acc0 name) htail
+  change name ∈ (((pre ++ name :: (mid ++ name :: post)).foldl dupNameStep ([], [])).2.reverse)
+  rw [hfold]
+  simp only [List.foldl_cons]
+  rw [List.mem_reverse]
+  exact hdups
+
+private def OccursTwice (name : String) (names : List String) : Prop :=
+  ∃ pre mid post, names = pre ++ name :: (mid ++ name :: post)
+
+private theorem fold_dupNameStep_sound (suffix : List String)
+    (pref seen dups : List String)
+    (hseen : ∀ x, x ∈ seen → x ∈ pref)
+    (hdups : ∀ x, x ∈ dups → OccursTwice x (pref ++ suffix)) :
+    ∀ x, x ∈ (suffix.foldl dupNameStep (seen, dups)).2 →
+      OccursTwice x (pref ++ suffix) := by
+  induction suffix generalizing pref seen dups with
+  | nil =>
+      intro x hx
+      exact hdups x (by simpa using hx)
+  | cons head tail ih =>
+      intro x hx
+      simp only [List.foldl_cons] at hx
+      have hseen' : ∀ y, y ∈ (dupNameStep (seen, dups) head).1 →
+          y ∈ pref ++ [head] := by
+        intro y hy
+        simp only [dupNameStep] at hy
+        split at hy
+        · exact List.mem_append.mpr (Or.inl (hseen y hy))
+        · rcases List.mem_cons.mp hy with rfl | hmem
+          · exact List.mem_append.mpr (Or.inr (by simp))
+          · exact List.mem_append.mpr (Or.inl (hseen y hmem))
+      have hdups' : ∀ y, y ∈ (dupNameStep (seen, dups) head).2 →
+          OccursTwice y ((pref ++ [head]) ++ tail) := by
+        intro y hy
+        simp only [dupNameStep] at hy
+        split at hy
+        · rename_i hcont
+          rcases List.mem_cons.mp hy with rfl | hmem
+          · have hheadSeen : y ∈ seen := List.contains_iff_mem.mp hcont
+            have hheadPrefix : y ∈ pref := hseen y hheadSeen
+            rcases List.append_of_mem hheadPrefix with ⟨pre, post, hpre⟩
+            refine ⟨pre, post, tail, ?_⟩
+            simp [hpre, List.append_assoc]
+          · rcases hdups y hmem with ⟨pre, mid, post, heq⟩
+            refine ⟨pre, mid, post, ?_⟩
+            rw [← heq]
+            simp [List.append_assoc]
+        · rcases hdups y hy with ⟨pre, mid, post, heq⟩
+          refine ⟨pre, mid, post, ?_⟩
+          rw [← heq]
+          simp [List.append_assoc]
+      have hx' := ih (pref ++ [head])
+        (dupNameStep (seen, dups) head).1
+        (dupNameStep (seen, dups) head).2 hseen' hdups' x hx
+      simpa [List.append_assoc] using hx'
+
+theorem duplicateNames_sound (names : List String) (name : String)
+    (h : name ∈ duplicateNames names) :
+    ∃ pre mid post, names = pre ++ name :: (mid ++ name :: post) := by
+  change name ∈ ((names.foldl dupNameStep ([], [])).2.reverse) at h
+  rw [List.mem_reverse] at h
+  have hfold := fold_dupNameStep_sound names [] [] []
+    (by intro x hx; simp at hx)
+    (by intro x hx; simp at hx)
+    name h
+  simpa [OccursTwice] using hfold
+
+theorem checkContract_rejects_duplicate_handler_name_in_names (contract : CoreContract)
+    (name : String)
+    (hdup : name ∈ duplicateNames (contract.handlers.map (fun handler => handler.name))) :
+    Violation.duplicateHandler name ∈ checkContract contract := by
+  have hmap : Violation.duplicateHandler name ∈
+      (duplicateNames (contract.handlers.map (fun handler => handler.name))).map
+        (fun name => Violation.duplicateHandler name) :=
+    List.mem_map.mpr ⟨name, hdup, rfl⟩
+  unfold checkContract
+  simp only [List.mem_append]
+  simp [hmap]
+
+theorem checkContract_rejects_duplicate_handler_names (contract : CoreContract)
+    (pre mid post : List Handler) (first second : Handler)
+    (hhandlers : contract.handlers = pre ++ first :: (mid ++ second :: post))
+    (hname : first.name = second.name) :
+    Violation.duplicateHandler first.name ∈ checkContract contract := by
+  apply checkContract_rejects_duplicate_handler_name_in_names
+  have hnames : contract.handlers.map (fun handler => handler.name) =
+      pre.map (fun handler => handler.name) ++ first.name ::
+        (mid.map (fun handler => handler.name) ++ first.name ::
+          post.map (fun handler => handler.name)) := by
+    rw [hhandlers]
+    simp only [List.map_append, List.map_cons]
+    rw [← hname]
+  rw [hnames]
+  exact duplicateNames_mem_of_occurs_twice _ _ _ first.name
+
+theorem checkContract_rejects_duplicate_storage_name_in_names (contract : CoreContract)
+    (name : String)
+    (hdup : name ∈ duplicateNames (contract.storage.map (fun field => field.name))) :
+    Violation.duplicateStorageField name ∈ checkContract contract := by
+  have hmap : Violation.duplicateStorageField name ∈
+      (duplicateNames (contract.storage.map (fun field => field.name))).map
+        (fun name => Violation.duplicateStorageField name) :=
+    List.mem_map.mpr ⟨name, hdup, rfl⟩
+  unfold checkContract
+  simp only [List.mem_append]
+  simp [hmap]
+
+theorem checkContract_rejects_duplicate_storage_field_names (contract : CoreContract)
+    (pre mid post : List StorageField) (first second : StorageField)
+    (hstorage : contract.storage = pre ++ first :: (mid ++ second :: post))
+    (hname : first.name = second.name) :
+    Violation.duplicateStorageField first.name ∈ checkContract contract := by
+  apply checkContract_rejects_duplicate_storage_name_in_names
+  have hnames : contract.storage.map (fun field => field.name) =
+      pre.map (fun field => field.name) ++ first.name ::
+        (mid.map (fun field => field.name) ++ first.name ::
+          post.map (fun field => field.name)) := by
+    rw [hstorage]
+    simp only [List.map_append, List.map_cons]
+    rw [← hname]
+  rw [hnames]
+  exact duplicateNames_mem_of_occurs_twice _ _ _ first.name
+
+theorem checkContract_accepts_no_duplicate_handler_names (contract : CoreContract)
+    (h : checkContract contract = []) :
+    duplicateNames (contract.handlers.map (fun handler => handler.name)) = [] := by
+  rw [List.eq_nil_iff_forall_not_mem]
+  intro name hdup
+  have hv := checkContract_rejects_duplicate_handler_name_in_names contract name hdup
+  rw [h] at hv
+  exact absurd hv (by simp)
+
+theorem checkContract_accepts_no_duplicate_storage_names (contract : CoreContract)
+    (h : checkContract contract = []) :
+    duplicateNames (contract.storage.map (fun field => field.name)) = [] := by
+  rw [List.eq_nil_iff_forall_not_mem]
+  intro name hdup
+  have hv := checkContract_rejects_duplicate_storage_name_in_names contract name hdup
+  rw [h] at hv
+  exact absurd hv (by simp)
+
+theorem checkContract_accepts_handler_names_distinct (contract : CoreContract)
+    (h : checkContract contract = []) (pre mid post : List Handler)
+    (first second : Handler)
+    (hhandlers : contract.handlers = pre ++ first :: (mid ++ second :: post))
+    (hname : first.name = second.name) : False := by
+  have hv := checkContract_rejects_duplicate_handler_names contract pre mid post first second hhandlers hname
+  rw [h] at hv
+  exact absurd hv (by simp)
+
+theorem checkContract_accepts_storage_names_distinct (contract : CoreContract)
+    (h : checkContract contract = []) (pre mid post : List StorageField)
+    (first second : StorageField)
+    (hstorage : contract.storage = pre ++ first :: (mid ++ second :: post))
+    (hname : first.name = second.name) : False := by
+  have hv := checkContract_rejects_duplicate_storage_field_names contract pre mid post first second hstorage hname
+  rw [h] at hv
+  exact absurd hv (by simp)
+
 end CanvasCore

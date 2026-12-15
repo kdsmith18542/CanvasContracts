@@ -307,11 +307,17 @@ plus `checkContract_accepts_handler_role`, `_handler_in_state`/`_next_state`,
 `checkContract_accepts_ite_no_local_linear_dropped_then`/`_else`,
 `checkContract_accepts_no_body_step_violation`, and aggregated
 `checkContract_accepts_core_invariants` /
-`checkContract_accepts_handler_invariants`.
-`CanvasCore.Semantics` proves the arithmetic and contract facts
-(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Duplicate
-handler/storage-name completeness remains future work.
+`checkContract_accepts_handler_invariants`. Duplicate-name checking is also
+covered: `duplicateNames_mem_of_occurs_twice` and `duplicateNames_sound`
+(decomposition into two occurrences), reject lemmas
+`checkContract_rejects_duplicate_handler_names`/`_storage_field_names`, and
+acceptance uniqueness `checkContract_accepts_no_duplicate_handler_names`/
+`_storage_names` plus `checkContract_accepts_handler_names_distinct`/
+`_storage_names_distinct`. `CanvasCore.Semantics` proves the arithmetic and
+contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Remaining checker
+polish: standalone completeness lemmas for some expression-level operand
+violations (e.g. `paramOutOfRange`, `capabilityNotGranted`).
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain
