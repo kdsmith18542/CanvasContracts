@@ -128,6 +128,9 @@ truncated CBOR is refused before checking.
   missing send effects and undeclared send assets, lifted to `checkContract`
   via `checkContract_rejects_handler_violation`; duplicate-binding
   completeness over total `stmtBindIds`/`stmtBindIdsList` (two bind locations
-  with the same ID, including nested branches, yield `duplicateBinding`).
+  with the same ID, including nested branches, yield `duplicateBinding`); and
+  branch linear-balance completeness (`branchOuterBalanced` false yields
+  `unbalancedBranchLinear` for then/else in `checkStmt`, `checkHandler` and
+  `checkContract`).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

@@ -267,9 +267,14 @@ signatures never satisfy `--trusted-signers`.
   shows two bind locations sharing a value ID yield `duplicateBinding`
   (`duplicateNatIds_mem_of_occurs_twice`,
   `checkHandler_duplicate_binding_of_two_binds`,
-  `checkContract_rejects_handler_duplicate_binding`). Full checker
-  soundness/completeness (branch linear balance, acceptance soundness) remains
-  future work.
+  `checkContract_rejects_handler_duplicate_binding`). Branch linear-balance
+  completeness shows a then/else branch failing `branchOuterBalanced` yields
+  `unbalancedBranchLinear` (`branchOuterLinearLive`/`_Consumed`,
+  `branchLinearViolations`, `checkStmt_ite_unbalanced_then`/`_else`,
+  `checkHandler_ite_unbalanced_then`/`_else`,
+  `checkContract_rejects_ite_unbalanced_then`/`_else`). Full checker
+  soundness/completeness (branch-local linear-drop completeness, acceptance
+  soundness) remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

@@ -1446,6 +1446,29 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+73. **Lean checker completeness: branch linear-balance violations** - done:
+    - Factored branch checking in `lean/CanvasCore/Checker.lean` into
+      `branchOuterIds`, `branchOuterLinearLive`/`branchOuterLinearConsumed`,
+      `branchOuterBalanced` and `branchLinearViolations`, with identical
+      `Stmt.ite` behavior.
+    - Added `lean/CanvasCore/Proofs.lean` branch-balance lemmas:
+      `branchOuterBalanced_eq_false_of_live`/`_of_consumed`,
+      `mem_branchLinearViolations_unbalanced`,
+      `mem_checkStmt_ite_thenExtra`/`_elseExtra`,
+      `checkStmt_ite_unbalanced_then`/`_else`,
+      `checkHandler_of_body_step_violation`,
+      `checkHandler_ite_unbalanced_then`/`_else`, and contract-level
+      `checkContract_rejects_ite_unbalanced_then`/`_else`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: branch-local linear-drop completeness
+      and acceptance soundness.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

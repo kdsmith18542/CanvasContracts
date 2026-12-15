@@ -281,11 +281,20 @@ definitions; duplicate-binding completeness (`duplicateNatIds_mem_of_occurs_twic
 `checkHandler_duplicate_binding_of_two_binds` and
 `checkContract_rejects_handler_duplicate_binding`) shows two bind locations
 (including nested branches) with the same value ID produce
-`Violation.duplicateBinding`. `CanvasCore.Semantics` proves the arithmetic and
-contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`Violation.duplicateBinding`. Branch checking is factored into
+`branchOuterIds`, `branchOuterLinearLive`/`_Consumed`, `branchOuterBalanced`
+and `branchLinearViolations`; branch linear-balance completeness
+(`branchOuterBalanced_eq_false_of_live`/`_of_consumed`,
+`checkStmt_ite_unbalanced_then`/`_else`,
+`checkHandler_ite_unbalanced_then`/`_else`,
+`checkContract_rejects_ite_unbalanced_then`/`_else`) shows a then/else
+branch whose filtered outer linear state fails `branchOuterBalanced` yields
+`Violation.unbalancedBranchLinear` in `checkStmt`/`checkHandler`/`checkContract`.
+`CanvasCore.Semantics` proves the arithmetic and contract facts
+(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
-soundness/completeness (notably branch linear-balance and acceptance implies
-absence of every violation class) remains future work.
+soundness/completeness (notably branch-local linear-drop completeness and
+acceptance implies absence of every violation class) remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

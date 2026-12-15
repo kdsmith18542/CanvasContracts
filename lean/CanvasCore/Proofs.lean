@@ -2312,4 +2312,141 @@ theorem checkContract_rejects_handler_duplicate_binding (contract : CoreContract
   checkContract_rejects_handler_violation contract handler _ hmem
     (checkHandler_duplicate_binding_of_allBindIds contract handler id hdup)
 
+/-! ## Branch linear-balance completeness -/
+
+theorem branchOuterBalanced_eq_false_of_live (state1 branch : HandlerCheck)
+    (h : listEqNat (branchOuterLinearLive state1 branch) state1.linearLive = false) :
+    branchOuterBalanced state1 branch = false := by
+  simp [branchOuterBalanced, h]
+
+theorem branchOuterBalanced_eq_false_of_consumed (state1 branch : HandlerCheck)
+    (h : listEqNat (branchOuterLinearConsumed state1 branch) state1.linearConsumed = false) :
+    branchOuterBalanced state1 branch = false := by
+  simp [branchOuterBalanced, h]
+
+theorem mem_branchLinearViolations_unbalanced (state1 branch : HandlerCheck)
+    (label : String) (h : branchOuterBalanced state1 branch = false) :
+    Violation.unbalancedBranchLinear state1.handler.name label ∈
+      branchLinearViolations state1 branch label := by
+  unfold branchLinearViolations
+  dsimp only
+  apply List.mem_append.mpr
+  apply Or.inr
+  simp [h]
+
+theorem mem_checkStmt_ite_thenExtra (state1 : HandlerCheck)
+    (thenExtra elseExtra : List Violation) (v : Violation)
+    (hv : v ∈ thenExtra) :
+    v ∈ (elseExtra ++ thenExtra).reverse ++ state1.violations := by
+  simp [List.mem_append, List.mem_reverse, hv]
+
+theorem mem_checkStmt_ite_elseExtra (state1 : HandlerCheck)
+    (thenExtra elseExtra : List Violation) (v : Violation)
+    (hv : v ∈ elseExtra) :
+    v ∈ (elseExtra ++ thenExtra).reverse ++ state1.violations := by
+  simp [List.mem_append, List.mem_reverse, hv]
+
+theorem checkStmt_ite_unbalanced_then (state : HandlerCheck) (condition : Operand)
+    (thenBody elseBody : List Stmt)
+    (h : branchOuterBalanced (useOperand state condition)
+      (checkStmts thenBody (useOperand state condition)) = false) :
+    Violation.unbalancedBranchLinear state.handler.name "then" ∈
+      (checkStmt state (.ite condition thenBody elseBody)).violations := by
+  have hviol := mem_branchLinearViolations_unbalanced
+    (useOperand state condition)
+    (checkStmts thenBody (useOperand state condition)) "then" h
+  have hname : (useOperand state condition).handler.name = state.handler.name := by
+    rw [useOperand_handler]
+  rw [hname] at hviol
+  simp only [checkStmt]
+  exact mem_checkStmt_ite_thenExtra (useOperand state condition) _ _ _ hviol
+
+theorem checkStmt_ite_unbalanced_else (state : HandlerCheck) (condition : Operand)
+    (thenBody elseBody : List Stmt)
+    (h : branchOuterBalanced (useOperand state condition)
+      (checkStmts elseBody (useOperand state condition)) = false) :
+    Violation.unbalancedBranchLinear state.handler.name "else" ∈
+      (checkStmt state (.ite condition thenBody elseBody)).violations := by
+  have hviol := mem_branchLinearViolations_unbalanced
+    (useOperand state condition)
+    (checkStmts elseBody (useOperand state condition)) "else" h
+  have hname : (useOperand state condition).handler.name = state.handler.name := by
+    rw [useOperand_handler]
+  rw [hname] at hviol
+  simp only [checkStmt]
+  exact mem_checkStmt_ite_elseExtra (useOperand state condition) _ _ _ hviol
+
+theorem checkHandler_of_body_step_violation (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (stmt : Stmt) (v : Violation)
+    (hbody : handler.body = pre ++ stmt :: post)
+    (hv : v ∈ (checkStmt (pre.foldl checkStmt (handlerStart contract handler)) stmt).violations) :
+    v ∈ checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  apply finalizeHandlerCheck_preserves_violations
+  unfold handlerAfterSends
+  apply foldl_checkSend_preserves_violations
+  unfold handlerAfterBody
+  rw [hbody]
+  rw [List.foldl_append]
+  simp only [List.foldl_cons]
+  exact foldl_checkStmt_preserves_violations post _ v hv
+
+theorem checkHandler_ite_unbalanced_then (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (h : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = false) :
+    Violation.unbalancedBranchLinear handler.name "then" ∈ checkHandler contract handler := by
+  apply checkHandler_of_body_step_violation contract handler pre post
+    (.ite condition thenBody elseBody) _ hbody
+  have hstateHandler : (pre.foldl checkStmt (handlerStart contract handler)).handler = handler := by
+    rw [foldl_checkStmt_handler]
+    simp [handlerStart]
+  have hv := checkStmt_ite_unbalanced_then
+    (pre.foldl checkStmt (handlerStart contract handler)) condition thenBody elseBody h
+  simpa [hstateHandler] using hv
+
+theorem checkHandler_ite_unbalanced_else (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (h : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = false) :
+    Violation.unbalancedBranchLinear handler.name "else" ∈ checkHandler contract handler := by
+  apply checkHandler_of_body_step_violation contract handler pre post
+    (.ite condition thenBody elseBody) _ hbody
+  have hstateHandler : (pre.foldl checkStmt (handlerStart contract handler)).handler = handler := by
+    rw [foldl_checkStmt_handler]
+    simp [handlerStart]
+  have hv := checkStmt_ite_unbalanced_else
+    (pre.foldl checkStmt (handlerStart contract handler)) condition thenBody elseBody h
+  simpa [hstateHandler] using hv
+
+theorem checkContract_rejects_ite_unbalanced_then (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt)
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (h : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = false) :
+    Violation.unbalancedBranchLinear handler.name "then" ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_ite_unbalanced_then contract handler pre post condition thenBody elseBody hbody h)
+
+theorem checkContract_rejects_ite_unbalanced_else (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt)
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (h : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = false) :
+    Violation.unbalancedBranchLinear handler.name "else" ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_ite_unbalanced_else contract handler pre post condition thenBody elseBody hbody h)
+
 end CanvasCore

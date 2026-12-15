@@ -591,6 +591,36 @@ def stmtBindIdsList (stmts : List Stmt) : List Nat :=
 termination_by sizeOf stmts
 end
 
+def branchOuterIds (state1 : HandlerCheck) : List Nat :=
+  state1.bound.map (fun entry => entry.1)
+
+def branchOuterLinearLive (state1 branch : HandlerCheck) : List Nat :=
+  let outerIds := branchOuterIds state1
+  branch.linearLive.filter (fun id => outerIds.contains id)
+
+def branchOuterLinearConsumed (state1 branch : HandlerCheck) : List Nat :=
+  let outerIds := branchOuterIds state1
+  branch.linearConsumed.filter (fun id => outerIds.contains id)
+
+def branchOuterBalanced (state1 branch : HandlerCheck) : Bool :=
+  listEqNat (branchOuterLinearLive state1 branch) state1.linearLive &&
+    listEqNat (branchOuterLinearConsumed state1 branch) state1.linearConsumed
+
+def branchLinearViolations (state1 branch : HandlerCheck) (label : String) : List Violation :=
+  let outerIds := branchOuterIds state1
+  let newViolations :=
+    branch.violations.filter (fun violation => !state1.violations.contains violation)
+  let localIds : List Nat :=
+    (branch.bound.filter (fun entry => !outerIds.contains entry.1)).map
+      (fun entry => entry.1)
+  let dropped : List Violation :=
+    (localIds.filter (fun id => branch.linearLive.contains id)).map
+      (fun id => Violation.linearDropped state1.handler.name id)
+  let imbalance : List Violation :=
+    if branchOuterBalanced state1 branch then []
+    else [.unbalancedBranchLinear state1.handler.name label]
+  newViolations.reverse ++ dropped ++ imbalance
+
 mutual
 def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
   match stmt with
@@ -623,25 +653,8 @@ def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
       let state1 := useOperand state condition
       let thenState := checkStmts thenBody state1
       let elseState := checkStmts elseBody state1
-      let outerIds : List Nat := state1.bound.map (fun entry => entry.1)
-      let branchExtra (branch : HandlerCheck) (label : String) : List Violation :=
-        let newViolations :=
-          branch.violations.filter (fun violation => !state1.violations.contains violation)
-        let localIds : List Nat :=
-          (branch.bound.filter (fun entry => !outerIds.contains entry.1)).map
-            (fun entry => entry.1)
-        let dropped : List Violation :=
-          (localIds.filter (fun id => branch.linearLive.contains id)).map
-            (fun id => Violation.linearDropped state.handler.name id)
-        let outerLive := branch.linearLive.filter (fun id => outerIds.contains id)
-        let outerConsumed := branch.linearConsumed.filter (fun id => outerIds.contains id)
-        let imbalance : List Violation :=
-          if listEqNat outerLive state1.linearLive &&
-              listEqNat outerConsumed state1.linearConsumed then []
-          else [.unbalancedBranchLinear state.handler.name label]
-        newViolations.reverse ++ dropped ++ imbalance
-      let thenExtra := branchExtra thenState "then"
-      let elseExtra := branchExtra elseState "else"
+      let thenExtra := branchLinearViolations state1 thenState "then"
+      let elseExtra := branchLinearViolations state1 elseState "else"
       -- Branch-local bindings are scoped to the branch; outer bindings and
       -- linear state are restored for statements after the `if`.
       { state1 with
