@@ -13,7 +13,7 @@ import { ProofExplorer } from './components/ProofExplorer'
 import { AuditExport } from './components/AuditExport'
 import { useCanvasStore } from './store/useCanvasStore'
 import { ProjectService } from './services/projectService'
-import { DeployResult } from './services/tauriService'
+import { DeployResult, TauriService } from './services/tauriService'
 import { VisualNode } from './types'
 import { Routes, Route, useLocation, Link } from 'react-router-dom'
 import { ProjectsPage, GraphDetailPage, ArtifactDetailPage, ManifestDetailPage, DeploymentDetailPage, ProjectDetailPage, WitInterfaceDetailPage, SecurityReportDetailPage, TemplatesPage, NodePacksPage } from './components/RegistryPages'
@@ -99,13 +99,44 @@ function EditorApp() {
             txHash: result.transaction_hash,
             gasUsed: result.gas_used,
             timestamp: Date.now(),
+            isMock: result.is_mock ?? false,
         }
         setDeployedContracts(prev => [...prev, contract])
     }, [deployedContracts.length])
 
-    const handleContractRefresh = useCallback((address: string) => {
-        // Future: query chain for status update
-        console.log('Refresh requested for:', address)
+    const handleContractRefresh = useCallback(async (address: string) => {
+        try {
+            const snapshot = await TauriService.monitorContractState(address)
+            setDeployedContracts(prev => prev.map(contract => {
+                if (contract.address !== address) return contract
+                if (!snapshot.success) {
+                    return {
+                        ...contract,
+                        status: 'failed',
+                        isMock: snapshot.is_mock,
+                        lastChecked: Date.now(),
+                        error: snapshot.error || 'Contract state query failed',
+                    }
+                }
+                return {
+                    ...contract,
+                    status: 'confirmed',
+                    isMock: snapshot.is_mock,
+                    balance: snapshot.balance,
+                    codeHash: snapshot.code_hash,
+                    storageKeys: Object.keys(snapshot.storage).length,
+                    lastChecked: Date.now(),
+                    error: undefined,
+                }
+            }))
+        } catch (e) {
+            const message = e instanceof Error ? e.message : 'Contract state query failed'
+            setDeployedContracts(prev => prev.map(contract => (
+                contract.address === address
+                    ? { ...contract, status: 'failed', lastChecked: Date.now(), error: message }
+                    : contract
+            )))
+        }
     }, [])
 
     const handleSave = useCallback(async () => {
@@ -181,6 +212,7 @@ function EditorApp() {
                         {activeSidebar === 'debugger' && <Debugger />}
                         {activeSidebar === 'monitor' && (
                             <ContractMonitor
+                                graph={graph}
                                 contracts={deployedContracts}
                                 onRefresh={handleContractRefresh}
                                 onClose={() => setActiveSidebar('none')}

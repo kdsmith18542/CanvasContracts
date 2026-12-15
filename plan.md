@@ -31,7 +31,7 @@ Tauri desktop editor.
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
-| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile` commands and TS `tauriService` wrappers are wired; blue-green/canary rollouts remain in-memory library operations and there are no dashboards |
+| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); blue-green/canary rollouts remain in-memory library operations with no cloud/IaC backend |
 | DormancyOracle | ✅ Validates, simulates, lowers end to end to CoreIR (`ExprKind::VerifySignature` -> `env.baals_verify_signature`, constant `DecodeProof` folding, dynamic `If` guarding `WriteStorage`), migrates to CCL (`verify_signature(...)`), builds a verified artifact (`tests/golden/dormancy_oracle/`) through the CoreIR WASM back end and deployed to a local BaaLS node. Local Resurgence nodes (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower and build through CoreIR; ChronoNode, network/external Resurgence nodes and dynamic proof JSON still need BaaLS host functions |
 | Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
@@ -85,7 +85,7 @@ inline `role="alert"` message.
 | Phase | Scope | Status |
 |-------|-------|--------|
 | 0 | Freeze adapter, ChronoNode, manifest and DormancyOracle schemas | ✅ Interfaces in `src/adapter`, `src/artifact/manifest.rs`, `wit/` |
-| 1 | BaaLS reference integration (deploy, query state, events, monitor, gas visualizer) | ⚠️ Partial: deploy/call/state/finality HTTP methods + ContractMonitor/GasVisualizer UI exist; WebSocket events not implemented |
+| 1 | BaaLS reference integration (deploy, query state, events, monitor, gas visualizer) | ⚠️ Partial: deploy/call/state/finality HTTP methods + real Monitor dashboard (compile-backed plan/profile, BaaLS contract-state refresh) and GasVisualizer UI exist; WebSocket events not implemented |
 | 2 | ChronoNode proof/history integration | ⚠️ Partial: archive submit (with `X-API-Key` from `CHRONONODE_API_KEY`) + history panel + proof verify (request body aligned with ChronoNode `proof_json`), ChronoNode client config (`[chrononode] api_url` / `CANVAS_CHRONONODE_URL`) and checkpoint/dormancy/evidence/attestation endpoints wired in the adapter; live deployment archive not yet recorded |
 | 3 | Resurgence DormancyOracle pack | ⚠️ Partial: DormancyOracle template lowers end to end through CoreIR (`VerifySignature` -> `env.baals_verify_signature`, constant-folded `DecodeProof`, dynamic `If`), builds, verifies, migrates to CCL and deploys to a local BaaLS node; local Resurgence nodes (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower and build through CoreIR; runtime proof JSON, ChronoNode and network/external Resurgence nodes still need BaaLS host functions |
 | 4 | Hardening and release (malicious WASM tests, fuzzing, versioned schemas, signed releases) | ✅ Done: malicious-WASM corpus, deterministic property/mutation fuzz, cargo-fuzz targets (`fuzz/`), versioned schemas, signed release manifests (`canvas.release.v1`), signature-tamper and CSP/allowlist hardening |
@@ -1699,6 +1699,42 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`
       (clean), `cargo check --manifest-path fuzz/Cargo.toml` (clean), markdown
       links (107 checked, 0 bad) and `git diff --check` clean.
+
+82. **Desktop deployment & monitoring dashboard** - done:
+    - `frontend/src/components/ContractMonitor.tsx` is now a real dashboard
+      consuming existing Tauri data: editable replicas/min/max inputs call
+      `deployment_plan` for a local compile-backed `canvas.deployment-plan.v1`
+      result; `monitor_compile_profile` shows measured duration/memory/CPU/gas
+      and compile metadata from `PerformanceProfiler`; both sections display
+      errors and warn when the graph changed since the snapshot. Neither is
+      presented as a deployment receipt.
+    - Added Tauri `monitor_contract_state` command querying
+      `BaalsClient::get_contract_state` for the configured BaaLS node and
+      returning address/balance/code hash/storage plus `is_mock`; added TS
+      `ContractStateSnapshot`/`monitorContractState` wrappers. `DeployResponse`
+      now includes `is_mock`, and the dashboard labels mock deployments `MOCK`
+      and mock state as not real node data.
+    - `frontend/src/App.tsx` wires the dashboard to the current graph and
+      replaces the placeholder contract refresh `console.log` with the real
+      `monitor_contract_state` call, persisting checked state/balance/storage
+      key count/error on each deployed contract card.
+    - Updated `docs/deployment/README.md`, `docs/user-guide/visual-editor.md`,
+      `docs/README.md`, `agents.md` and `plan.md` status rows. Remaining plan
+      gaps: ChronoNode/network Resurgence and dynamic `DecodeProof` lowering
+      (BaaLS host functions still absent after inspecting BaaLS source), full
+      external SMT/nonlinear/bit-vector solving, and real blue-green/canary
+      cloud/IaC rollout backends.
+    - Inspected sibling BaaLS/ChronoNode/Resurgence repos and live
+      `baals.resurge.cc`/`chrono.resurge.cc` read endpoints; no new BaaLS
+      contract host functions exist upstream yet.
+    - Verified with `cd frontend && npm run build` (clean, pre-existing
+      module-typeless/chunk-size warnings only), Tauri crate
+      `cargo fmt --check`, `cargo check` and
+      `cargo clippy --all-targets --all-features -- -D warnings`, full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **508 Rust tests passed,
+      0 failed, 13 ignored**, `lake build` (27 jobs, 0 warnings),
+      `cargo fmt --all -- --check`, root `cargo clippy`, fuzz check, markdown
+      links (107 checked, 0 bad) and `git diff --check`.
 
 ## Working Agreements
 

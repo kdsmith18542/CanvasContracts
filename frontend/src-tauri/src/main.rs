@@ -212,6 +212,7 @@ struct DeployResponse {
     contract_address: String,
     transaction_hash: String,
     gas_used: u64,
+    is_mock: bool,
     error: Option<String>,
 }
 
@@ -222,6 +223,7 @@ async fn deploy_contract(
 ) -> Result<DeployResponse, String> {
     let client = lock_client(&state)?;
     let client = client.as_ref().ok_or("BaaLS client not initialized")?;
+    let is_mock = client.is_mock();
 
     match client.deploy_contract(
         &request.wasm_bytes,
@@ -233,6 +235,7 @@ async fn deploy_contract(
             contract_address: result.contract_address,
             transaction_hash: result.transaction_hash,
             gas_used: result.gas_used,
+            is_mock,
             error: None,
         }),
         Err(e) => Ok(DeployResponse {
@@ -240,6 +243,52 @@ async fn deploy_contract(
             contract_address: String::new(),
             transaction_hash: String::new(),
             gas_used: 0,
+            is_mock,
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ContractStateSnapshot {
+    success: bool,
+    address: String,
+    is_mock: bool,
+    balance: u64,
+    code_hash: String,
+    storage: std::collections::HashMap<String, serde_json::Value>,
+    error: Option<String>,
+}
+
+/// Reads a deployed contract's state from the configured BaaLS node for the
+/// monitoring dashboard. A mock client is explicitly flagged in the response
+/// so the UI never presents mock state as a real node query.
+#[tauri::command]
+async fn monitor_contract_state(
+    state: State<'_, AppState>,
+    contract_address: String,
+) -> Result<ContractStateSnapshot, String> {
+    let client = lock_client(&state)?;
+    let client = client.as_ref().ok_or("BaaLS client not initialized")?;
+    let is_mock = client.is_mock();
+
+    match client.get_contract_state(&contract_address) {
+        Ok(snapshot) => Ok(ContractStateSnapshot {
+            success: true,
+            address: snapshot.address,
+            is_mock,
+            balance: snapshot.balance,
+            code_hash: snapshot.code_hash,
+            storage: snapshot.storage,
+            error: None,
+        }),
+        Err(e) => Ok(ContractStateSnapshot {
+            success: false,
+            address: contract_address,
+            is_mock,
+            balance: 0,
+            code_hash: String::new(),
+            storage: std::collections::HashMap::new(),
             error: Some(e.to_string()),
         }),
     }
@@ -456,6 +505,7 @@ fn main() {
             archive_artifact,
             deployment_plan,
             monitor_compile_profile,
+            monitor_contract_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

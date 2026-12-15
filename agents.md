@@ -664,6 +664,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 - Deployment/monitoring are wired into CLI (`deployment plan` emits a local
   compile-backed plan with no receipt; `monitor profile` reports measured
   compile duration/memory/CPU/gas) and Tauri (`deployment_plan`,
-  `monitor_compile_profile` plus TS service wrappers). Blue-green/canary rollout
-  managers remain in-memory library operations with no cloud/IaC backend; SDK
-  and marketplace modules still have no CLI/Tauri wiring.
+  `monitor_compile_profile`, `monitor_contract_state` plus TS service wrappers).
+  The desktop **Monitor** panel (`ContractMonitor.tsx`) is a real dashboard:
+  editable replica bounds run the compile-backed plan, measured profile cards
+  show duration/memory/CPU/gas/metadata, and deployed-contract refresh queries
+  BaaLS state and explicitly marks mock-client results `MOCK`. Blue-green/canary
+  rollout managers remain in-memory library operations with no cloud/IaC
+  backend; SDK and marketplace modules still have no CLI/Tauri wiring.

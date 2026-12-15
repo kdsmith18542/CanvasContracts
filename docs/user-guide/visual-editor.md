@@ -29,7 +29,7 @@
 | **Registry** | Opens the registry layout (`/canvas/projects`) with Projects, Templates, Node Packs and BaaLS Explorer navigation |
 | **Marketplace** | Toggles the sample marketplace view |
 | **Custom Node** | Opens the custom-node creator dialog |
-| **AI Assistant / Debug / Monitor / History / Proofs / Audit** | Toggle the corresponding right-hand panel. **AI Assistant** runs the local rule-based pre-audit (`analyze_patterns`) on the current graph when you click **Analyze**; results are advisory and outside the signed safety report |
+| **AI Assistant / Debug / Monitor / History / Proofs / Audit** | Toggle the corresponding right-hand panel. **AI Assistant** runs the local rule-based pre-audit (`analyze_patterns`) on the current graph when you click **Analyze**; results are advisory and outside the signed safety report. **Monitor** runs the real compile-backed deployment plan and measured compile profile for the current graph (replica bounds editable) and refreshes deployed contract state via Tauri `monitor_contract_state`; mock client results are marked `MOCK` |
 | **Validate** | Calls Tauri `validate_graph` for the current graph |
 | **Simulate** | Calls Tauri `compile_contract` and reports WASM size/gas estimate |
 | **Compile** | Compiles the graph via Tauri `compile_contract` and reports success/errors |

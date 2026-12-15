@@ -49,11 +49,11 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 | Node-pack registry | ✅ 8 official packs, per-graph `node-pack.lock`, verify-time validation |
 | BaaLS integration | ✅ Trait + Mock + HTTP client + Ed25519 request signing; live deploy receipts |
 | Artifact signing | ✅ Hybrid Ed25519 + ML-DSA-65 manifests with `--trusted-signers` |
-| Frontend | ✅ Toolbar, undo/redo, save/load, deploy, ContractMonitor |
+| Frontend | ✅ Toolbar, undo/redo, save/load, deploy, Monitor dashboard (deployment plan, measured compile profile, contract-state refresh) |
 | Debugger | ✅ Breakpoints, step-through (library + desktop panel) |
-| Dormancy Oracle | ⚠️ Validates and simulates end-to-end; cannot build for BaaLS yet (no host functions for proof/crypto/Resurgence nodes) |
+| Dormancy Oracle | ✅ Template lowers end to end through CoreIR (constant `DecodeProof`, `VerifySignature`, dynamic `If`), builds and migrates; runtime proof JSON and network Resurgence/ChronoNode nodes still need BaaLS host functions |
 | AI assistant | ✅ Library module with tests, serialized `PatternAnalysis`, and Tauri `analyze_patterns` wired to the desktop AI panel (opt-in advisory pre-audit, outside the signed safety report) |
-| Deployment library (blue-green, canary, monitoring) | ⚠️ Library module compiles with unit tests; no CLI subcommands |
+| Deployment library (blue-green, canary, monitoring) | ⚠️ Library module compiles with unit tests; CLI `deployment plan`/`monitor profile` and desktop Monitor dashboard are wired; blue-green/canary remain in-memory operations with no cloud rollout backend |
 
 ## Artifact Consumers
 

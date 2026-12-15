@@ -92,6 +92,16 @@ export interface ProfileSummary {
     metadata: Record<string, string>
 }
 
+export interface ContractStateSnapshot {
+    success: boolean
+    address: string
+    is_mock: boolean
+    balance: number
+    code_hash: string
+    storage: Record<string, any>
+    error: string | null
+}
+
 export type AiSeverity = 'low' | 'medium' | 'high' | 'critical'
 export type AiPatternCategory = 'token' | 'voting' | 'escrow' | 'marketplace' | 'governance' | 'custom'
 
@@ -430,6 +440,16 @@ export class TauriService {
             throw new Error(`Compile profile failed: ${error}`)
         }
     }
+
+    static async monitorContractState(contractAddress: string): Promise<ContractStateSnapshot> {
+        try {
+            return await invoke('monitor_contract_state', {
+                contractAddress,
+            }) as ContractStateSnapshot
+        } catch (error) {
+            throw new Error(`Contract state query failed: ${error}`)
+        }
+    }
 }
 
 export interface NodePackSecuritySummary {
@@ -454,5 +474,6 @@ export interface DeployResult {
     contract_address: string
     transaction_hash: string
     gas_used: number
+    is_mock?: boolean
     error?: string | null
 }

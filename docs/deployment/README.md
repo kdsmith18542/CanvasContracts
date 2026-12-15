@@ -4,10 +4,12 @@ This guide covers deploying Canvas Contracts artifacts to BaaLS and archiving
 them with ChronoNode. It reflects the current CLI and library; for capability
 status see [plan.md](../../plan.md).
 
-> The `src/deployment/` library module (deployment manager, blue-green and
-> canary simulations, monitoring) compiles and has unit tests, but there are no
-> `blue-green`, `canary`, `scale`, `metrics`, `logs` or `health` CLI commands.
-> Only the flow below is wired end to end.
+> The CLI exposes `deployment plan` (local compile-backed plan, no receipt) and
+> `monitor profile` (measured compile timing/memory/CPU/gas), and the desktop
+> **Monitor** panel shows those real results plus BaaLS contract-state refreshes.
+> The `src/deployment/` blue-green/canary managers remain in-memory library
+> operations; there are no `blue-green`, `canary`, `scale`, `metrics`, `logs`,
+> `health` CLI commands or cloud/IaC rollout back end yet.
 
 ## Supported Flow
 
@@ -86,6 +88,13 @@ canvas-contracts deploy \
 
 See [Ecosystem Endpoints & Live Testnet](../reference/ecosystem-endpoints.md)
 for canonical URLs (`https://baals.resurge.cc`, local `127.0.0.1:18080`).
+
+The desktop **Monitor** panel calls the Tauri `deployment_plan` and
+`monitor_compile_profile` commands for the current graph, showing the local
+`canvas.deployment-plan.v1` result (not a receipt) and measured compile
+profile; it also refreshes deployed contract state via
+`monitor_contract_state`. Results from the explicit in-memory mock client are
+labelled `MOCK` and never presented as real node state.
 
 ## 4. Archive with ChronoNode
 
