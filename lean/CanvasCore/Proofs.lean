@@ -1150,4 +1150,165 @@ theorem execStmt_ite_ok (frame frame' : Frame) (condition : Operand)
       | text _ => simp at h
       | bytes _ => simp at h
 
+/-! ## Statement-level effects: statements preserve contract/capabilities/sends -/
+
+/-- Fields of the frame that no statement ever changes (storage, typestate,
+events, env and linear bookkeeping may change, but contract, granted
+capabilities and the queued send list do not). -/
+def Meta (frame frame' : Frame) : Prop :=
+  frame'.contract = frame.contract ∧
+  frame'.capabilities = frame.capabilities ∧
+  frame'.sends = frame.sends
+
+theorem PreservesWorld.toMeta {a b : Frame} (h : PreservesWorld a b) : Meta a b :=
+  ⟨h.1, h.2.1, h.2.2.2.1⟩
+
+theorem Meta.refl (frame : Frame) : Meta frame frame := ⟨rfl, rfl, rfl⟩
+
+theorem Meta.trans {a b c : Frame} (hab : Meta a b) (hbc : Meta b c) : Meta a c :=
+  ⟨hbc.1.trans hab.1, hbc.2.1.trans hab.2.1, hbc.2.2.trans hab.2.2⟩
+
+theorem evalOperands_preserves_world_fields (frame : Frame) (operands : List Operand)
+    (values : List Value) (frame' : Frame)
+    (h : evalOperands frame operands = .ok (values, frame')) :
+    PreservesWorld frame frame' := by
+  induction operands generalizing frame values frame' with
+  | nil =>
+      simp [evalOperands] at h
+      rcases h with ⟨_, hf⟩
+      rw [← hf]
+      exact PreservesWorld.refl frame
+  | cons op rest ih =>
+      simp only [evalOperands, bind, Except.bind] at h
+      cases ho : evalOperand frame op with
+      | error e => simp [ho] at h
+      | ok pair =>
+          rcases pair with ⟨v, f1⟩
+          simp only [ho] at h
+          cases hr : evalOperands f1 rest with
+          | error e => simp [hr] at h
+          | ok rpair =>
+              rcases rpair with ⟨vs, f2⟩
+              simp only [hr, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨_, hf⟩
+              rw [← hf]
+              exact (evalOperand_preserves_world_fields frame op v f1 ho).trans (ih f1 vs f2 hr)
+
+mutual
+/-- A successful statement never changes the contract, granted capabilities or
+queued sends (only storage, typestate, events, env and linear bookkeeping). -/
+theorem execStmt_preserves_meta (frame : Frame) (stmt : Stmt) (frame' : Frame)
+    (h : execStmt frame stmt = .ok frame') : Meta frame frame' := by
+  cases stmt with
+  | bind result linear expr =>
+      simp only [execStmt] at h
+      split at h
+      · simp at h
+      · cases he : evalExpr frame expr with
+        | error e => simp [he, bind, Except.bind] at h
+        | ok pair =>
+            rcases pair with ⟨v, f1⟩
+            simp only [he, bind, Except.bind] at h
+            simp only [Except.ok.injEq] at h
+            rw [← h]
+            exact PreservesWorld.toMeta (evalExpr_preserves_world_fields frame expr v f1 he)
+  | putStorage map key value =>
+      simp only [execStmt] at h
+      cases hmap : ensureMap frame.contract map with
+      | error e => simp [hmap, bind, Except.bind] at h
+      | ok _ =>
+          simp only [hmap, bind, Except.bind] at h
+          cases hk : evalOperand frame key with
+          | error e => simp [hk, bind, Except.bind] at h
+          | ok kpair =>
+              rcases kpair with ⟨kv, f1⟩
+              simp only [hk, bind, Except.bind] at h
+              cases hkb : keyBytesOrError kv with
+              | error e => simp [hkb, bind, Except.bind] at h
+              | ok keyBytes =>
+                  simp only [hkb, bind, Except.bind] at h
+                  cases hv : evalOperand f1 value with
+                  | error e => simp [hv, bind, Except.bind] at h
+                  | ok vpair =>
+                      rcases vpair with ⟨vv, f2⟩
+                      simp only [hv, bind, Except.bind] at h
+                      have p : PreservesWorld frame f2 :=
+                        (evalOperand_preserves_world_fields frame key kv f1 hk).trans
+                          (evalOperand_preserves_world_fields f1 value vv f2 hv)
+                      split at h
+                      · split at h
+                        · split at h
+                          · simp at h
+                          · split at h
+                            · simp at h
+                            · simp only [pure, Except.pure, Except.ok.injEq] at h
+                              rw [← h]
+                              exact PreservesWorld.toMeta p
+                        · simp at h
+                      · split at h
+                        · split at h
+                          · simp at h
+                          · simp only [pure, Except.pure, Except.ok.injEq] at h
+                            rw [← h]
+                            exact PreservesWorld.toMeta p
+                        · simp at h
+  | setState state =>
+      simp only [execStmt] at h
+      split at h
+      · simp only [Except.ok.injEq] at h
+        rw [← h]
+        exact Meta.refl frame
+      · simp at h
+  | emit event data =>
+      simp only [execStmt] at h
+      cases he : evalOperands frame data with
+      | error e => simp [he, bind, Except.bind] at h
+      | ok pair =>
+          rcases pair with ⟨values, f1⟩
+          simp only [he, bind, Except.bind] at h
+          simp only [pure, Except.pure, Except.ok.injEq] at h
+          rw [← h]
+          have p := evalOperands_preserves_world_fields frame data values f1 he
+          exact ⟨p.1, p.2.1, p.2.2.2.1⟩
+  | revert reason =>
+      simp [execStmt] at h
+  | ite condition thenBody elseBody =>
+      simp only [execStmt] at h
+      cases hc : evalOperand frame condition with
+      | error e => simp [hc, bind, Except.bind] at h
+      | ok cpair =>
+          rcases cpair with ⟨cv, f1⟩
+          simp only [hc, bind, Except.bind] at h
+          cases cv with
+          | bool taken =>
+              simp only [bind, Except.bind] at h
+              exact (PreservesWorld.toMeta (evalOperand_preserves_world_fields frame condition _ f1 hc)).trans
+                (execStatements_preserves_meta f1 _ frame' h)
+          | unit => simp at h
+          | uint _ => simp at h
+          | int _ => simp at h
+          | text _ => simp at h
+          | bytes _ => simp at h
+termination_by sizeOf stmt
+decreasing_by
+  cases taken <;> simp_all <;> omega
+
+theorem execStatements_preserves_meta (frame : Frame) (statements : List Stmt) (frame' : Frame)
+    (h : execStatements frame statements = .ok frame') : Meta frame frame' := by
+  cases statements with
+  | nil =>
+      simp [execStatements] at h
+      cases h
+      exact Meta.refl frame
+  | cons stmt rest =>
+      simp only [execStatements] at h
+      cases hs : execStmt frame stmt with
+      | error e => simp [hs, bind, Except.bind] at h
+      | ok f1 =>
+          simp only [hs, bind, Except.bind] at h
+          exact (execStmt_preserves_meta frame stmt f1 hs).trans
+            (execStatements_preserves_meta f1 rest frame' h)
+termination_by sizeOf statements
+end
+
 end CanvasCore

@@ -1307,6 +1307,28 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+67. **Lean statement-level effect preservation (`Meta`) proofs** - done:
+    - Extended `lean/CanvasCore/Proofs.lean` with `Meta frame frame'`
+      (contract, capabilities and queued sends unchanged),
+      `PreservesWorld.toMeta`/`Meta.refl`/`Meta.trans`, and
+      `evalOperands_preserves_world_fields`.
+    - Proved mutually recursive `execStmt_preserves_meta` and
+      `execStatements_preserves_meta` (by well-founded termination on
+      `sizeOf`, covering bind, putStorage, setState, emit, revert and run-time
+      `If`): any successful statement or statement list preserves the
+      contract, granted capabilities and queued sends, leaving only storage,
+      typestate, events, env and linear bookkeeping mutable. Combined with
+      expression-level `PreservesWorld` and messages-after-commit, effectful
+      fields are confined to explicit statement forms.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining proof work: full checker soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

@@ -241,8 +241,12 @@ signatures never satisfy `--trusted-signers`.
   `execStatements` are total well-founded definitions on `sizeOf` (no
   `partial`), with `ite_branch_size_lt`, `execStatements_nil`,
   `execStatements_cons_ok` and `execStmt_ite_ok` showing loop-free execution
-  and single-branch `If` semantics. Full statement-level effect preservation
-  and checker soundness/completeness remain future work.
+  and single-branch `If` semantics. Statement-level effect preservation is
+  proved by `Meta` with `evalOperands_preserves_world_fields`,
+  `execStmt_preserves_meta` and `execStatements_preserves_meta`: successful
+  statements never change contract, capabilities or queued sends (only
+  storage, typestate, events, env and linear bookkeeping may change). Full
+  checker soundness/completeness remain future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls
