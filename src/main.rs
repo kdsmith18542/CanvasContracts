@@ -22,6 +22,10 @@ use canvas_contracts::{
     },
     compiler::{Compiler, GraphExecutor},
     config::{Config, ConfigManager},
+    core::{
+        lean_checker::{locate_core_cli, run_lean_checker},
+        wasm_backend::compile_core_contract,
+    },
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
@@ -249,6 +253,21 @@ enum CclCommands {
         /// Input CCL file
         #[arg(short, long)]
         input: String,
+    },
+    /// Compile a CCL file to a baals-wasm-v1 WASM module
+    Compile {
+        /// Input CCL file
+        #[arg(short, long)]
+        input: String,
+        /// Output WASM file
+        #[arg(short, long)]
+        out: String,
+        /// Require the Lean CoreIR checker to accept the canonical CoreIR
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Emit a JSON report (hashes, size, imports, exports) on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Convert a legacy canvas graph JSON file to canonical CCL text
     Migrate {
@@ -571,6 +590,12 @@ fn main() -> CanvasResult<()> {
 
         Some(Commands::Ccl { action }) => match action {
             CclCommands::Format { input } => ccl_format(input)?,
+            CclCommands::Compile {
+                input,
+                out,
+                check,
+                json,
+            } => ccl_compile(input, out, *check, *json, &config_manager)?,
             CclCommands::Migrate { input, out, json } => {
                 ccl_migrate(input, out.as_deref(), *json)?;
             }
@@ -714,6 +739,91 @@ fn ccl_format(input: &str) -> CanvasResult<()> {
     let contract = parse_contract(&source)
         .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
     print!("{}", contract.canonical_text());
+    Ok(())
+}
+
+fn ccl_compile(
+    input: &str,
+    out: &str,
+    check: bool,
+    json: bool,
+    _config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let source = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let contract = parse_contract(&source)
+        .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
+    let text_hash = contract.text_hash();
+    let core = contract
+        .to_core()
+        .map_err(|error| CanvasError::Validation(format!("CCL lowering failed: {error}")))?;
+    let core_bytes = core.canonical_bytes().map_err(|error| {
+        CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
+    })?;
+    let core_ir_hash = core
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("CoreIR hashing failed: {error}")))?;
+    let lean_checked = if check {
+        let cli = locate_core_cli().ok_or_else(|| {
+            CanvasError::Validation(
+                "Lean CoreIR checker (core_cli) is required for --check; \
+                 run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI"
+                    .to_string(),
+            )
+        })?;
+        let run = run_lean_checker(&cli, &core_bytes).map_err(|error| {
+            CanvasError::Validation(format!("CoreIR checker failed to run: {error}"))
+        })?;
+        if !run.report.accepted() {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR checker refused the contract: {}",
+                serde_json::to_string(&run.report).unwrap_or_else(|_| format!("{:?}", run.report))
+            )));
+        }
+        true
+    } else {
+        false
+    };
+    let module = compile_core_contract(&core).map_err(|error| {
+        CanvasError::Compilation(format!("CoreIR WASM back end failed: {error}"))
+    })?;
+    let validation = validate_wasm_against_profile(&module.wasm_bytes, &baals_wasm_v1_profile())?;
+    if validation.status != "pass" {
+        return Err(CanvasError::Validation(format!(
+            "compiled WASM failed baals-wasm-v1 profile validation: {}",
+            validation.errors.join("; ")
+        )));
+    }
+    std::fs::write(out, &module.wasm_bytes).map_err(CanvasError::Io)?;
+    let wasm_hash = hash_bytes_prefixed(&module.wasm_bytes);
+    if json {
+        let handlers: Vec<&str> = core
+            .handlers
+            .iter()
+            .map(|handler| handler.name.as_str())
+            .collect();
+        let report = serde_json::json!({
+            "contract": core.name,
+            "handlers": handlers,
+            "text_hash": text_hash,
+            "core_ir_hash": core_ir_hash,
+            "core_size_bytes": core_bytes.len(),
+            "wasm_hash": wasm_hash,
+            "wasm_size_bytes": module.wasm_bytes.len(),
+            "wasm_path": out,
+            "imports": module.imports,
+            "exports": module.exports,
+            "lean_checked": lean_checked,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!("Compiled CCL contract '{}' to {}", core.name, out);
+        info!("CoreIR hash: {}", core_ir_hash);
+        info!("WASM hash: {}", wasm_hash);
+        info!("WASM size: {} bytes", module.wasm_bytes.len());
+        if lean_checked {
+            info!("Lean CoreIR checker: accepted");
+        }
+    }
     Ok(())
 }
 

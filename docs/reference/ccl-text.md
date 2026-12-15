@@ -230,11 +230,17 @@ contract Storage_Read_Write {
 CLI:
 
 ```bash
+canvas-contracts ccl compile --input contract.ccl --out contract.wasm [--check]
 canvas-contracts ccl format --input contract.ccl
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
 ```
 
+`ccl compile` parses, lowers to CoreIR, compiles through the CoreIR WASM back
+end (multiple handlers, typed parameters, typestate and storage maps) and
+validates the module against `baals-wasm-v1`; `--check` additionally requires
+the Lean `core_cli` checker to accept the canonical CoreIR, and `--json`
+prints a report with the CoreIR/WASM hashes, exports, imports and size.
 `ccl format` parses a CCL file and prints its canonical text. `ccl migrate`
 prints canonical CCL text and writes notes to stderr; `--out` also writes the
 text to a file, and `--json` emits `{ "contract", "handler", "text",
@@ -268,11 +274,15 @@ capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
 statements after `send`, non-linear sends, malformed send syntax, duplicate
 handlers and unsupported clauses.
 
-`tests/ccl_migration_tests.rs` checks graph → CCL migration for
+`tests/ccl_migration_tests.rs` (6 tests) checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
 `branching_false` (canonical text, parser fixed point, CoreIR equality with
 direct lowering, notes preserved, Lean checker acceptance; the branching
 fixtures produce `storage: Map<text, text>` with `storage.put("branch_result",
 "true_path" | "false_path")`), refusal of `dormancy_oracle` with its lowering
 reason, contract-name sanitization, and the `ccl migrate` / `ccl format` CLI
-commands (text, `--json`, `--out`, errors).
+commands (text, `--json`, `--out`, errors). It also runs `ccl compile` on a
+two-handler, parameterised, typestate CCL contract (with and without
+`--check`), executes the emitted WASM for both handlers, checks the
+fail-closed `main` fallback, and verifies that a back-end refusal fails
+without writing a WASM file.

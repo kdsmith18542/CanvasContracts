@@ -293,6 +293,17 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
 
 /// True when `main` uses the BaaLS calling convention
 /// `(args_ptr: i32, args_len: i32) -> result_len: i32`.
+/// Encodes raw argument bytes as BaaLS's bincode `Vec<Vec<u8>>`.
+fn encode_baals_args(args: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(args.len() as u64).to_le_bytes());
+    for arg in args {
+        out.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+        out.extend_from_slice(arg);
+    }
+    out
+}
+
 fn is_baals_entry(ty: &wasmtime::FuncType) -> bool {
     let params: Vec<_> = ty.params().collect();
     let results: Vec<_> = ty.results().collect();
@@ -425,6 +436,45 @@ impl WasmRuntime {
     pub fn simulate_with_storage(
         &self,
         wasm_bytes: &[u8],
+        input_data: serde_json::Value,
+        gas_limit: Gas,
+        initial_storage: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> CanvasResult<SimulationResult> {
+        self.call_with_storage(
+            wasm_bytes,
+            "main",
+            &[],
+            input_data,
+            gas_limit,
+            initial_storage,
+        )
+    }
+
+    /// Calls the exported BaaLS handler `method` with raw argument bytes,
+    /// matching BaaLS dispatch (`method`, then `_method`, then `main`).
+    pub fn call(
+        &self,
+        wasm_bytes: &[u8],
+        method: &str,
+        args: &[Vec<u8>],
+        gas_limit: Gas,
+    ) -> CanvasResult<SimulationResult> {
+        self.call_with_storage(
+            wasm_bytes,
+            method,
+            args,
+            serde_json::json!({}),
+            gas_limit,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Like [`WasmRuntime::call`], with pre-seeded contract storage.
+    pub fn call_with_storage(
+        &self,
+        wasm_bytes: &[u8],
+        method: &str,
+        args: &[Vec<u8>],
         _input_data: serde_json::Value,
         gas_limit: Gas,
         initial_storage: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
@@ -450,27 +500,36 @@ impl WasmRuntime {
             .get_fuel()
             .map_err(|e| CanvasError::Wasm(format!("Failed to get fuel: {}", e)))?;
 
-        let main = instance
-            .get_func(&mut store, "main")
-            .ok_or_else(|| CanvasError::Wasm("Failed to get main function: not exported".into()))?;
-        let main_ty = main.ty(&store);
-        let result = if is_baals_entry(&main_ty) {
+        let entry_func = match instance.get_func(&mut store, method) {
+            Some(func) => func,
+            None => match instance.get_func(&mut store, &format!("_{method}")) {
+                Some(func) => func,
+                None => instance.get_func(&mut store, "main").ok_or_else(|| {
+                    CanvasError::Wasm(format!("Failed to get '{}' function: not exported", method))
+                })?,
+            },
+        };
+        let entry_ty = entry_func.ty(&store);
+        let result = if is_baals_entry(&entry_ty) {
             // BaaLS convention: bincode-encoded Vec<Vec<u8>> args at offset 0,
-            // result bytes read back from offset 0. No args = u64 length 0.
+            // result bytes read back from offset 0.
             let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
                 CanvasError::Wasm(
                     "Contract uses the BaaLS entry point but exports no memory".into(),
                 )
             })?;
-            let args = 0u64.to_le_bytes();
+            let args_bytes = encode_baals_args(args);
+            let args_len = i32::try_from(args_bytes.len()).map_err(|_| {
+                CanvasError::Wasm("Encoded call arguments exceed the i32 ABI limit".into())
+            })?;
             memory
-                .write(&mut store, 0, &args)
+                .write(&mut store, 0, &args_bytes)
                 .map_err(|e| CanvasError::Wasm(format!("Failed to write call args: {}", e)))?;
-            let entry = main
+            let entry = entry_func
                 .typed::<(i32, i32), i32>(&store)
-                .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
+                .map_err(|e| CanvasError::Wasm(format!("Failed to get entry function: {}", e)))?;
             let result_len = entry
-                .call(&mut store, (0, args.len() as i32))
+                .call(&mut store, (0, args_len))
                 .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?;
             if let Some(reason) = store.data().reverted.clone() {
                 return Err(CanvasError::ExecutionError(format!(
@@ -489,12 +548,17 @@ impl WasmRuntime {
                 .read(&store, 0, &mut out)
                 .map_err(|e| CanvasError::Wasm(format!("Failed to read result: {}", e)))?;
             i64::from_le_bytes(out)
-        } else {
-            let main = main
+        } else if method == "main" && args.is_empty() {
+            let main = entry_func
                 .typed::<(), i64>(&store)
                 .map_err(|e| CanvasError::Wasm(format!("Failed to get main function: {}", e)))?;
             main.call(&mut store, ())
                 .map_err(|e| CanvasError::Wasm(format!("Execution failed: {}", e)))?
+        } else {
+            return Err(CanvasError::Wasm(format!(
+                "Function '{}' does not use the BaaLS (i32, i32) -> i32 entry ABI",
+                method
+            )));
         };
 
         let fuel_after = store.get_fuel().unwrap_or(0);

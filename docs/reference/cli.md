@@ -472,6 +472,28 @@ canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json [--out nod
 
 See [Node Packs](node-packs.md) for the manifest and lock-file formats.
 
+### `ccl compile`
+
+Parse a CCL text contract, lower it to CoreIR, compile it with the CoreIR WASM
+back end and validate the resulting module against the `baals-wasm-v1` profile.
+The emitted module can export multiple handlers by name and decode BaaLS
+bincode `Vec<Vec<u8>>` handler arguments (see [CoreIR](core-ir.md)). With
+`--check`, the Lean `core_cli` checker must accept the canonical CoreIR first
+(it is located like `artifact build` locates it: `CANVAS_LEAN_CORE_CLI`, next
+to the CLI, or `lean/.lake/build/bin/core_cli`). Back-end refusals fail with
+`CoreIR WASM back end failed: <reason>` instead of emitting partial WASM.
+
+```bash
+canvas-contracts ccl compile --input contract.ccl --out contract.wasm [--check] [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input CCL file |
+| `-o, --out <FILE>` | Output WASM file |
+| `--check` | Require the Lean CoreIR checker to accept the canonical CoreIR |
+| `--json` | Emit a JSON report (`contract`, `handlers`, `text_hash`, `core_ir_hash`, `core_size_bytes`, `wasm_hash`, `wasm_size_bytes`, `wasm_path`, `imports`, `exports`, `lean_checked`) on stdout |
+
 ### `ccl format`
 
 Parse a CCL text contract and print its canonical form (stable formatting and
@@ -617,6 +639,7 @@ canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
 canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json --key my-key
 canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
 canvas-contracts archive verify --content-hash sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+canvas-contracts ccl compile --input contract.ccl --out contract.wasm --check
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
 canvas-contracts ccl format --input storage_rw.ccl
 canvas-contracts release manifest --version 0.1.0 --out dist/release.json --file dist/canvas-contracts --file dist/README.md

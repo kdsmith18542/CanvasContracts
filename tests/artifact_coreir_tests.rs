@@ -15,11 +15,12 @@ use canvas_contracts::artifact::{ArtifactBuildOutput, SafetyReport, CORE_CHECK_S
 use canvas_contracts::config::Config;
 use canvas_contracts::core::graph_lowering::lower_graph;
 use canvas_contracts::core::CoreType;
-use canvas_contracts::types::VisualGraph;
+use canvas_contracts::types::{Connection, Port, Position, ValueType, VisualGraph, VisualNode};
 use canvas_contracts::{
     build_artifact_bundle, inspect_artifact_manifest, verify_artifact_manifest, CoreCheckReport,
 };
 use std::process::Command;
+use uuid::Uuid;
 
 fn load_fixture(name: &str) -> VisualGraph {
     let path = format!("tests/fixtures/{}.json", name);
@@ -68,6 +69,7 @@ fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
         .push("contract.wasm was emitted by the CoreIR WASM back end (baals-wasm-v1)".to_string());
     assert_eq!(report.core_ir.notes, expected_notes);
     assert_eq!(report.core_ir.reason, None);
+    assert!(report.trust_assumptions.is_empty());
 
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
     let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
@@ -165,6 +167,10 @@ fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
         serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
             .unwrap();
     assert_eq!(report.core_ir.status, "not_lowerable");
+    assert_eq!(
+        report.trust_assumptions,
+        vec!["Ed25519 signature verification (classical)".to_string()]
+    );
     assert!(report.core_ir.core_ir_hash.is_none());
     assert!(report.core_ir.contract.is_none());
     assert!(report.core_ir.notes.is_empty());
@@ -620,4 +626,144 @@ fn cli_artifact_build_and_verify_report_coreir() {
         String::from_utf8_lossy(&verify.stderr)
     );
     assert!(output.contains("CoreIR hash: sha256:"), "{output}");
+}
+
+fn hash_sha256_graph() -> VisualGraph {
+    // Start -> HashSha256(input="abc") -> WriteStorage(digest=hash) -> End
+    let mut graph = VisualGraph::new("Hash");
+    let start = Uuid::new_v4();
+    let hash_node = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        VisualNode::new(hash_node, "HashSha256", Position::new(200.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("input", "Input", ValueType::Bytes).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("hash", "Hash", ValueType::Bytes),
+            ])
+            .with_property("input", serde_json::json!("abc")),
+    );
+    graph.add_node(
+        VisualNode::new(write, "WriteStorage", Position::new(400.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)])
+            .with_property("key", serde_json::json!("digest")),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(600.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    for (source, source_port, target, target_port) in [
+        (start, "flow_out", hash_node, "flow_in"),
+        (hash_node, "flow_out", write, "flow_in"),
+        (hash_node, "hash", write, "value"),
+        (write, "flow_out", end, "flow_in"),
+    ] {
+        graph.add_connection(Connection::new(
+            Uuid::new_v4(),
+            source,
+            source_port,
+            target,
+            target_port,
+        ));
+    }
+    graph
+}
+
+#[test]
+fn hash_sha256_artifact_lists_and_verifies_trust_assumption() {
+    let graph = hash_sha256_graph();
+    let tmp = tempfile::tempdir().unwrap();
+    let output = build_artifact_bundle(&graph, &Config::default(), tmp.path()).unwrap();
+    let report: SafetyReport =
+        serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
+            .unwrap();
+    assert_eq!(
+        report.trust_assumptions,
+        vec!["SHA-256 hashing".to_string()]
+    );
+    assert_eq!(report.core_ir.status, "lowered");
+    let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(verified.status, "pass");
+}
+
+#[test]
+fn verify_rejects_tampered_or_missing_trust_assumptions() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let report_path = &output.safety_report_path;
+    let original = std::fs::read_to_string(report_path).unwrap();
+
+    let mut report: serde_json::Value = serde_json::from_str(&original).unwrap();
+    report["trust_assumptions"] = serde_json::json!(["SHA-256 hashing"]);
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("trust assumptions"),
+        "unexpected error: {error}"
+    );
+
+    let mut report: serde_json::Value = serde_json::from_str(&original).unwrap();
+    report.as_object_mut().unwrap().remove("trust_assumptions");
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing the trust_assumptions array"),
+        "unexpected error: {error}"
+    );
+
+    // Tampering DormancyOracle's assumption list is rejected too.
+    let (_tmp, oracle) = build_fixture("dormancy_oracle");
+    let oracle_report_path = &oracle.safety_report_path;
+    let mut oracle_report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(oracle_report_path).unwrap()).unwrap();
+    oracle_report["trust_assumptions"] = serde_json::json!([]);
+    std::fs::write(
+        oracle_report_path,
+        serde_json::to_string_pretty(&oracle_report).unwrap(),
+    )
+    .unwrap();
+    let mut oracle_manifest = inspect_artifact_manifest(&oracle.manifest_path).unwrap();
+    oracle_manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&oracle_report)).unwrap();
+    oracle_manifest
+        .write_to_path(&oracle.manifest_path)
+        .unwrap();
+    let error = verify_artifact_manifest(&oracle.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("trust assumptions") && error.contains("Ed25519"),
+        "unexpected error: {error}"
+    );
 }

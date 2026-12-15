@@ -87,8 +87,13 @@ the unsupported import; they still execute through `GraphExecutor`.
   contract with fuel metering and an in-memory BaaLS `env` host implementation
   (including `env.baals_verify_signature`).
 - `simulate_with_storage(&self, wasm_bytes, input, gas_limit, &BTreeMap<Vec<u8>, Vec<u8>>)`
-  — same, with pre-seeded contract storage for multi-call flows such as
+  - same, with pre-seeded contract storage for multi-call flows such as
   typestate transitions.
+- `call(&self, wasm_bytes, method, args: &[Vec<u8>], gas_limit)` and
+  `call_with_storage(..., &BTreeMap<Vec<u8>, Vec<u8>>)` - call an exported
+  handler using BaaLS dispatch (`method`, then `_method`, then `main`) with raw
+  argument bytes encoded as bincode `Vec<Vec<u8>>` (16-byte LE uint, 1-byte
+  bool, raw UTF-8 text/address, raw bytes per parameter type).
 - `validate_module(&self, wasm_bytes)` — structural + wasmtime validation.
 - `execute_function(&self, wasm_bytes, name, args)` — call an exported function
   directly in tests/tools.
@@ -117,6 +122,10 @@ the unsupported import; they still execute through `GraphExecutor`.
   present, validate node-pack lock against the registry, validate WIT and WASM
   profile, verify all signatures and optionally enforce trust.
 - `CoreIrReport`, `CoreCheckReport`, `CORE_CHECK_SCHEMA` (`canvas.core-check.v1`).
+- `SafetyReport::trust_assumptions` - deterministic, sorted assumptions
+  derived from crypto graph nodes and WASM imports (`Ed25519 signature
+  verification (classical)`, `SHA-256 hashing`); `verify_artifact_manifest`
+  requires the field and rejects any list that does not match the graph/WASM.
 - `inspect_artifact_manifest(&Path) -> CanvasResult<ContractManifest>`
 - `sign_artifact_bundle(&Path, ed_hex, Option<pq_seed_hex>)` — hybrid signs the
   manifest and writes `safety-report.sig.json`; `sign_artifact_manifest` and

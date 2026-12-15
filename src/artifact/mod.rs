@@ -123,6 +123,11 @@ pub struct SafetyReport {
     pub gas: GasReport,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Deterministic, sorted assumptions the contract relies on (for example
+    /// classical Ed25519 signature verification or SHA-256 hashing), derived
+    /// from the graph's nodes and the compiled WASM imports.
+    #[serde(default)]
+    pub trust_assumptions: Vec<String>,
     #[serde(default)]
     pub core_ir: CoreIrReport,
 }
@@ -357,6 +362,7 @@ pub fn build_artifact_bundle(
         },
         warnings,
         errors,
+        trust_assumptions: expected_trust_assumptions(graph, &imports),
         core_ir: core_ir_report,
     };
 
@@ -911,6 +917,21 @@ pub fn verify_artifact_manifest_with_trust(
             safety_report.wasm.forbidden_features.join(", ")
         )));
     }
+    if !safety_value
+        .get("trust_assumptions")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return Err(CanvasError::Validation(
+            "Safety report is missing the trust_assumptions array".to_string(),
+        ));
+    }
+    let expected_assumptions = expected_trust_assumptions(&graph, &inspection.imports);
+    if safety_report.trust_assumptions != expected_assumptions {
+        return Err(CanvasError::Validation(format!(
+            "Safety report trust assumptions do not match the graph/WASM: report={:?}, expected={:?}",
+            safety_report.trust_assumptions, expected_assumptions
+        )));
+    }
 
     let expected_storage_writes = count_graph_nodes(&graph, "WriteStorage");
     let expected_auth_guards = count_graph_nodes(&graph, "VerifySignature");
@@ -1106,6 +1127,24 @@ fn count_graph_nodes(graph: &VisualGraph, node_type: &str) -> usize {
         .iter()
         .filter(|node| node.node_type == node_type)
         .count()
+}
+
+/// Deterministic trust assumptions derived from the graph's cryptographic
+/// nodes and the compiled WASM's host imports. The result is sorted so the
+/// safety report stays reproducible.
+fn expected_trust_assumptions(graph: &VisualGraph, wasm_imports: &[String]) -> Vec<String> {
+    let mut assumptions = Vec::new();
+    let has_node = |node_type: &str| graph.nodes.iter().any(|node| node.node_type == node_type);
+    let has_import = |import: &str| wasm_imports.iter().any(|entry| entry == import);
+    if has_node("VerifySignature") || has_import("env.baals_verify_signature") {
+        assumptions.push("Ed25519 signature verification (classical)".to_string());
+    }
+    if has_node("HashSha256") || has_import("env.baals_hash_sha256") {
+        assumptions.push("SHA-256 hashing".to_string());
+    }
+    assumptions.sort();
+    assumptions.dedup();
+    assumptions
 }
 
 #[cfg(test)]
@@ -1517,5 +1556,43 @@ mod tests {
         let verified =
             verify_artifact_manifest_with_trust(&out.manifest_path, Some(&trust)).unwrap();
         assert_eq!(verified.signatures.status, SignatureStatus::Trusted);
+    }
+
+    #[test]
+    fn trust_assumptions_are_sorted_and_derived_from_nodes_and_imports() {
+        let mut graph = load_fixture("simple_arithmetic");
+        assert!(expected_trust_assumptions(&graph, &[]).is_empty());
+
+        graph.nodes[0].node_type = "VerifySignature".to_string();
+        assert_eq!(
+            expected_trust_assumptions(&graph, &[]),
+            vec!["Ed25519 signature verification (classical)".to_string()]
+        );
+
+        graph.nodes[0].node_type = "HashSha256".to_string();
+        assert_eq!(
+            expected_trust_assumptions(&graph, &[]),
+            vec!["SHA-256 hashing".to_string()]
+        );
+
+        let both_imports = vec![
+            "env.baals_hash_sha256".to_string(),
+            "env.baals_verify_signature".to_string(),
+        ];
+        assert_eq!(
+            expected_trust_assumptions(&load_fixture("simple_arithmetic"), &both_imports),
+            vec![
+                "Ed25519 signature verification (classical)".to_string(),
+                "SHA-256 hashing".to_string(),
+            ]
+        );
+        // Duplicate node/import signals still produce one sorted entry each.
+        let mut duplicate = graph.nodes[0].clone();
+        duplicate.id = uuid::Uuid::new_v4();
+        graph.nodes.push(duplicate);
+        assert_eq!(
+            expected_trust_assumptions(&graph, &["env.baals_hash_sha256".to_string()]),
+            vec!["SHA-256 hashing".to_string()]
+        );
     }
 }

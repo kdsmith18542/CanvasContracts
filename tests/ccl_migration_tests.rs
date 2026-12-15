@@ -11,10 +11,12 @@
 //! - CLI `ccl migrate` and `ccl format` work end to end.
 
 use canvas_contracts::ccl::{contract_identifier, graph_to_ccl, parse_contract};
+use canvas_contracts::config::Config;
 use canvas_contracts::core::graph_lowering::lower_graph;
 use canvas_contracts::core::lean_checker::run_lean_checker;
 use canvas_contracts::core::CoreContract;
 use canvas_contracts::types::VisualGraph;
+use canvas_contracts::wasm::WasmRuntime;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -323,6 +325,174 @@ fn cli_ccl_migrate_and_format_work_end_to_end() {
         canonical
     );
     let _ = std::fs::remove_file(&messy_path);
+}
+
+#[test]
+fn cli_ccl_compile_emits_runnable_wasm_for_handlers_params_and_typestate() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let source = r#"contract Counter {
+  states Open | Closed
+
+  storage {
+    counts: Map<text, u128>
+  }
+
+  handler bump(amount: u128, label: text) in Open -> Closed
+    by anyone
+    uses read(counts), write(counts)
+  {
+    let current = counts.get(label)
+    let total = current + amount
+    counts.put(label, total)
+  }
+
+  handler peek(label: text) in Closed
+    by anyone
+    uses read(counts), emit(GraphResult)
+  {
+    let current = counts.get(label)
+    emit GraphResult(current)
+  }
+}
+"#;
+    let ccl_path = temp_path("compile.ccl");
+    let wasm_path = temp_path("compile.wasm");
+    std::fs::write(&ccl_path, source).unwrap();
+
+    let run = Command::new(exe)
+        .args([
+            "ccl",
+            "compile",
+            "--input",
+            ccl_path.to_str().unwrap(),
+            "--out",
+            wasm_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "ccl compile failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let json_start = stdout.find('{').expect("JSON report on stdout");
+    let report: serde_json::Value = serde_json::from_str(&stdout[json_start..]).unwrap();
+    assert_eq!(report["contract"], "Counter");
+    assert_eq!(report["handlers"], serde_json::json!(["bump", "peek"]));
+    assert_eq!(
+        report["exports"],
+        serde_json::json!(["bump", "main", "memory", "peek"])
+    );
+    assert_eq!(report["lean_checked"], false);
+    let wasm = std::fs::read(&wasm_path).unwrap();
+    assert_eq!(report["wasm_size_bytes"], wasm.len());
+
+    let runtime = WasmRuntime::new(&Config::default()).unwrap();
+    let bump = runtime
+        .call(
+            &wasm,
+            "bump",
+            &[5u128.to_le_bytes().to_vec(), b"alice".to_vec()],
+            1_000_000,
+        )
+        .unwrap();
+    let stored = bump
+        .env_storage
+        .get(b"counts\0alice".as_slice())
+        .expect("amount stored under parameterised key");
+    assert_eq!(stored.len(), 16);
+    assert_eq!(
+        u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+        5
+    );
+    assert_eq!(
+        bump.env_storage
+            .get(b"\0canvas.typestate".as_slice())
+            .map(Vec::as_slice),
+        Some(b"Closed".as_slice())
+    );
+    let peek = runtime
+        .call_with_storage(
+            &wasm,
+            "peek",
+            &[b"alice".to_vec()],
+            serde_json::json!({}),
+            1_000_000,
+            &bump.env_storage,
+        )
+        .unwrap();
+    assert_eq!(peek.output["result"].as_i64(), Some(5));
+    // Unknown methods fall back to the fail-closed main export and trap.
+    assert!(runtime.call(&wasm, "missing", &[], 1_000_000).is_err());
+
+    if lean_cli().is_some() {
+        let checked_path = temp_path("compile-checked.wasm");
+        let run = Command::new(exe)
+            .args([
+                "ccl",
+                "compile",
+                "--input",
+                ccl_path.to_str().unwrap(),
+                "--out",
+                checked_path.to_str().unwrap(),
+                "--check",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "ccl compile --check failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        let json_start = stdout.find('{').expect("JSON report on stdout");
+        let report: serde_json::Value = serde_json::from_str(&stdout[json_start..]).unwrap();
+        assert_eq!(report["lean_checked"], true);
+        assert_eq!(std::fs::read(&checked_path).unwrap(), wasm);
+        let _ = std::fs::remove_file(&checked_path);
+    }
+
+    // CCL that lowers but hits an unsupported WASM back-end feature fails
+    // with the back-end reason instead of emitting partial WASM.
+    let refused_source = r#"contract Refused {
+  role Owner
+
+  handler main()
+    by role Owner
+    uses
+  {
+  }
+}
+"#;
+    let refused_path = temp_path("compile-refused.ccl");
+    let refused_wasm = temp_path("compile-refused.wasm");
+    std::fs::write(&refused_path, refused_source).unwrap();
+    let refused_run = Command::new(exe)
+        .args([
+            "ccl",
+            "compile",
+            "--input",
+            refused_path.to_str().unwrap(),
+            "--out",
+            refused_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused_run.status.success());
+    let stderr = String::from_utf8_lossy(&refused_run.stderr);
+    assert!(
+        stderr.contains("CoreIR WASM back end failed")
+            && stderr.contains("only supports handler guards"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!refused_wasm.exists());
+
+    let _ = std::fs::remove_file(&ccl_path);
+    let _ = std::fs::remove_file(&wasm_path);
+    let _ = std::fs::remove_file(&refused_path);
 }
 
 #[test]

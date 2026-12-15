@@ -255,9 +255,12 @@ Lean program re-checks the core form before a build is accepted.
 
 `core::wasm_backend::compile_core_contract` compiles a CoreIR contract into
 deterministic WASM bytes (generated WAT lowered with `wat::parse_str`). The
-supported subset is the shape graph lowering emits today:
+supported subset is:
 
-- one handler, no parameters, a `by anyone` guard and no queued sends;
+- one or more handlers with unique names (`memory` is reserved), each with a
+  `by anyone` guard and no queued sends;
+- handler parameters of type `uint`, `bool`, `text`, `address` or `bytes`
+  (other parameter types are refused with reasons);
 - storage maps with key types `text`/`address` (UTF-8), `bytes` (raw),
   `u128` (16-byte little-endian) or `bool` (one byte), values `u128`/asset,
   `text`/address, `bool` or `bytes`, and no `max_entries` (refused: BaaLS has
@@ -265,12 +268,12 @@ supported subset is the shape graph lowering emits today:
 - handler typestate: `states`/`initial_state`, `in_state` guards, `next_state`
   and `SetState` transitions persisted under the reserved key
   `\0canvas.typestate` (UTF-8 state names); wrong or undeclared states trap;
-- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare`
-  (equality across supported types; ordering on matching `uint`/`text`),
-  `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
-  `HashSha256`, `StorageGet`, `StorageTake` and `AssetMerge` (checked addition
-  for a declared asset), including `linear: true` binds, plus `PutStorage`,
-  `Emit`, `Revert` and run-time `If`.
+- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `Param`, `CheckedBinOp`,
+  `Compare` (equality across supported types; ordering on matching
+  `uint`/`text`), `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
+  `BlockHeight`, `Now`, `HashSha256`, `StorageGet`, `StorageTake` and
+  `AssetMerge` (checked addition for a declared asset), including
+  `linear: true` binds, plus `PutStorage`, `Emit`, `Revert` and run-time `If`.
 
 Values live in 24-byte slots in linear memory (16-byte payload plus tag:
 `1` bool, `2` uint, `4` text, `5` bytes). u128 values use two little-endian
@@ -289,15 +292,32 @@ then 16 bytes uint, 1 byte bool, or a 4-byte little-endian length followed by
 raw text/bytes). `Revert` calls `env.baals_revert` and returns from the handler
 so the runtime observes the recorded reason instead of a trap.
 
-`main(args_ptr, args_len) -> i32` writes the last top-level `GraphResult` uint
-or bool low limb (otherwise `0`) as an 8-byte little-endian i64 at offset 0 and
-returns `8`. Address reads (`CallerAddress`/`ContractId`) hex-encode the 32
-bytes written by the host into 64-character text. Unsupported CoreIR forms
-(parameters, `AssetMint`, multiple handlers, non-`anyone` guards, sends,
-`max_entries`, `int` keys/values, unit/int literals) are refused with reasons.
-The module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
-memory cap. Unit tests run compiled modules through wasmtime for arithmetic,
-typed storage (including linear `StorageTake`/`AssetMerge` and typed map keys),
+Each handler is exported under its CoreIR name with the BaaLS ABI
+`(args_ptr: i32, args_len: i32) -> i32`, writing the last top-level
+`GraphResult` uint or bool low limb (otherwise `0`) as an 8-byte little-endian
+i64 at offset 0 and returning `8`. A single parameterless handler named `main`
+keeps the original `$main_impl` module bytes; when no handler is named `main`,
+a fail-closed `main` export traps so BaaLS's fallback dispatch for unknown
+methods cannot run an unrelated handler.
+
+Call arguments use BaaLS's bincode encoding of `Vec<Vec<u8>>`: a little-endian
+`u64` count, then per argument a little-endian `u64` length followed by raw
+bytes. Each argument's raw bytes are canonical for its parameter type:
+16-byte little-endian limbs for `uint`, one byte `0`/`1` for `bool`, raw UTF-8
+for `text`/`address`, and raw bytes for `bytes`. The decoder traps on wrong
+argument count, wrong length, non-`0`/`1` bools, trailing bytes, arithmetic or
+bounds overflow, or arguments overlapping the static data region; `text` and
+`bytes` payloads are copied out of the argument buffer before the handler runs.
+
+Address reads (`CallerAddress`/`ContractId`) hex-encode the 32 bytes written by
+the host into 64-character text. Unsupported CoreIR forms (`AssetMint`,
+non-`anyone` guards, sends, `max_entries`, `int` keys/values, unit/int
+literals, unsupported parameter types) are refused with reasons. The module
+uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1` memory
+cap. Unit tests run compiled modules through wasmtime for multi-handler
+dispatch and the fail-closed fallback, parameter decoding and arity/width/bool
+traps, arithmetic, typed storage (including linear `StorageTake`/`AssetMerge`
+and typed map keys),
 typestate guards/transitions, branches, logic, environment reads, hashing,
 events, revert and refusal cases.
 
@@ -338,20 +358,28 @@ events, revert and refusal cases.
   `checker_sha256`, accepted/empty violations). A `not_lowerable` report is
   accepted only when lowering actually fails and its `reason` matches the
   lowering error, with no lowered metadata, notes or stray `core.cbor`.
+- `safety-report.json` carries a deterministic, sorted `trust_assumptions`
+  array derived from the graph nodes and compiled WASM imports:
+  `"Ed25519 signature verification (classical)"` for `VerifySignature` /
+  `env.baals_verify_signature` and `"SHA-256 hashing"` for `HashSha256` /
+  `env.baals_hash_sha256`.
 - `artifact verify` also performs a deterministic rebuild: it compiles the
   canonical graph through the CoreIR/legacy selection and requires
   `contract.wasm` to match byte for byte, re-derives `abi.json`'s canonical
   hash and the gas estimate, checks `node-pack.lock` still matches the graph's
-  node packs, and cross-checks safety-report/manifest status (`pass`),
+  node packs, cross-checks safety-report/manifest status (`pass`),
   warnings/errors, target profile, runtime limits, WASM size/imports/exports/
-  memory pages, forbidden features and graph summary counts.
-  `ArtifactVerifyOutput` exposes `core_ir_hash` and `core_check_hash`.
+  memory pages, forbidden features, graph summary counts and the
+  `trust_assumptions` list (which must be present and match the derived
+  sorted list). `ArtifactVerifyOutput` exposes `core_ir_hash` and
+  `core_check_hash`.
 
-`tests/artifact_coreir_tests.rs` (17 tests) covers the emitted CoreIR, the
+`tests/artifact_coreir_tests.rs` (19 tests) covers the emitted CoreIR, the
 checker sidecar/hash binding and checker binary hash, `not_lowerable`
 reporting/reason binding, reproducible WASM/ABI/graph rebuild rejections,
-safety-report status checks, tamper/missing/foreign-hash rejections, built WASM
-execution and the CLI build/verify flow.
+safety-report status checks, trust-assumption derivation/tamper refusals,
+tamper/missing/foreign-hash rejections, built WASM execution and the CLI
+build/verify flow.
 
 ### CLI compile integration
 

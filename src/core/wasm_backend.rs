@@ -1,11 +1,14 @@
 //! CoreIR v1 -> `baals-wasm-v1` WASM back end.
 //!
-//! Compiles the single-handler CoreIR contracts produced by graph lowering
-//! (and equivalent hand-written contracts) into deterministic WASM for the
-//! BaaLS node. The supported subset is:
+//! Compiles CoreIR contracts into deterministic WASM for the BaaLS node. The
+//! supported subset is:
 //!
-//! - one handler with no parameters, a `by anyone` guard and no queued sends
-//!   (graph lowering produces this shape);
+//! - one or more uniquely named handlers (`memory` is reserved) with a `by
+//!   anyone` guard and no queued sends (graph lowering produces a single
+//!   handler);
+//! - handler parameters of type `uint`, `bool`, `text`, `address` or `bytes`,
+//!   decoded from BaaLS's bincode `Vec<Vec<u8>>` arguments at
+//!   `(args_ptr, args_len)` (canonical bytes described below);
 //! - storage maps keyed by `text`, `address`, `bytes`, `u128` or `bool` with
 //!   value types `u128`/asset, `text`/address, `bool` or `bytes`;
 //! - handler typestate (`states`, `initial_state`, `in_state`, `next_state`
@@ -39,14 +42,26 @@
 //! `tag`, then 16 bytes for uint, 1 byte for bool, or a 4-byte little-endian
 //! length followed by raw bytes for text/bytes.
 //!
-//! The entry point follows the BaaLS ABI: `main(args_ptr, args_len) -> i32`
-//! writes an 8-byte little-endian i64 result at offset 0 and returns `8`. The
-//! result is the last top-level `GraphResult` operand when it is a `u128` or
-//! `bool` (otherwise 0), matching the legacy graph result convention.
+//! Each handler is exported under its CoreIR name with the BaaLS ABI
+//! `(args_ptr: i32, args_len: i32) -> i32`, writing an 8-byte little-endian
+//! i64 result at offset 0 and returning `8`. The result is the last top-level
+//! `GraphResult` operand when it is a `u128` or `bool` (otherwise 0), matching
+//! the legacy graph result convention. A single parameterless handler named
+//! `main` keeps the original `$main_impl` WASM bytes; when no handler is named
+//! `main`, a fail-closed `main` export traps so BaaLS's fallback dispatch for
+//! unknown methods cannot run an unrelated handler.
+//!
+//! Handler arguments use BaaLS's bincode encoding of `Vec<Vec<u8>>`: a
+//! little-endian `u64` count, then for each argument a little-endian `u64`
+//! length followed by raw bytes. Each argument's raw bytes are canonical for
+//! its parameter type: 16-byte little-endian limbs for `uint`, one byte `0`/`1`
+//! for `bool`, raw UTF-8 bytes for `text`/`address`, and raw bytes for
+//! `bytes`. The decoder traps on wrong argument count, wrong length, non-0/1
+//! bools, trailing bytes, integer/end overflow, or arguments overlapping the
+//! static data region; `text`/`bytes` payloads are copied out of the argument
+//! buffer before the handler runs.
 
-use super::{
-    CallerSpec, CoreContract, CoreType, ExprKind, Handler, Literal, Operand, Stmt, ValueId,
-};
+use super::{CallerSpec, CoreContract, CoreType, ExprKind, Literal, Operand, Stmt, ValueId};
 use crate::core::graph_lowering::RESULT_EVENT;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -157,42 +172,61 @@ struct StorageInfo {
 
 /// Compiles a CoreIR contract into a `baals-wasm-v1` WASM module.
 pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, String> {
-    if contract.handlers.len() != 1 {
-        return Err(format!(
-            "CoreIR WASM back end supports exactly one handler, contract has {}",
-            contract.handlers.len()
-        ));
-    }
-    let handler = &contract.handlers[0];
-    if !handler.params.is_empty() {
+    if contract.handlers.is_empty() {
         return Err(
-            "CoreIR WASM back end does not support handler parameters yet (graph-lowered contracts have none)"
-                .to_string(),
+            "CoreIR WASM back end requires at least one handler, contract has none".to_string(),
         );
     }
-    if !matches!(handler.by, CallerSpec::Anyone) {
-        return Err(
-            "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
-        );
-    }
-    if !handler.sends.is_empty() {
-        return Err(
-            "CoreIR WASM back end does not support queued outgoing sends yet (baals-wasm-v1 has no send host function)"
-                .to_string(),
-        );
+    let mut names = BTreeSet::new();
+    for handler in &contract.handlers {
+        if handler.name == "memory" {
+            return Err(
+                "CoreIR WASM back end refuses handler named `memory` because it collides with the memory export"
+                    .to_string(),
+            );
+        }
+        if !names.insert(handler.name.as_str()) {
+            return Err(format!(
+                "CoreIR WASM back end refuses duplicate handler name `{}`",
+                handler.name
+            ));
+        }
+        if !matches!(handler.by, CallerSpec::Anyone) {
+            return Err(
+                "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
+            );
+        }
+        if !handler.sends.is_empty() {
+            return Err(
+                "CoreIR WASM back end does not support queued outgoing sends yet (baals-wasm-v1 has no send host function)"
+                    .to_string(),
+            );
+        }
     }
 
-    let mut compiler = Backend::new(contract, handler);
+    let mut compiler = Backend::new(contract);
     compiler.scan_contract()?;
     compiler.generate()
 }
 
+fn param_type_supported(ty: &CoreType) -> bool {
+    matches!(
+        ty,
+        CoreType::UInt { .. }
+            | CoreType::Bool
+            | CoreType::Text
+            | CoreType::Bytes
+            | CoreType::Address { .. }
+    )
+}
+
 struct Backend<'a> {
     contract: &'a CoreContract,
-    handler: &'a Handler,
+    handler_index: usize,
     cursor: u32,
-    slots: BTreeMap<ValueId, u32>,
-    hash_buffers: BTreeMap<ValueId, u32>,
+    handler_slots: Vec<BTreeMap<ValueId, u32>>,
+    handler_hash_buffers: Vec<BTreeMap<ValueId, u32>>,
+    handler_params: Vec<Vec<u32>>,
     literals: Vec<(Literal, u32)>,
     blobs: Vec<(Vec<u8>, u32)>,
     writes: Vec<(u32, Vec<u8>)>,
@@ -211,13 +245,14 @@ struct Backend<'a> {
 }
 
 impl<'a> Backend<'a> {
-    fn new(contract: &'a CoreContract, handler: &'a Handler) -> Self {
+    fn new(contract: &'a CoreContract) -> Self {
         Self {
             contract,
-            handler,
+            handler_index: 0,
             cursor: SLOT_BASE,
-            slots: BTreeMap::new(),
-            hash_buffers: BTreeMap::new(),
+            handler_slots: Vec::new(),
+            handler_hash_buffers: Vec::new(),
+            handler_params: Vec::new(),
             literals: Vec::new(),
             blobs: Vec::new(),
             writes: Vec::new(),
@@ -234,6 +269,14 @@ impl<'a> Backend<'a> {
             initial_state_ptr: 0,
             initial_state_len: 0,
         }
+    }
+
+    fn param_slot(&self, index: u32) -> Result<u32, String> {
+        self.handler_params
+            .get(self.handler_index)
+            .and_then(|slots| slots.get(index as usize))
+            .copied()
+            .ok_or_else(|| format!("handler parameter index {index} is out of range"))
     }
 
     fn error<T>(&self, message: impl Into<String>) -> Result<T, String> {
@@ -329,9 +372,10 @@ impl<'a> Backend<'a> {
     fn scan_operand(&mut self, operand: &Operand) -> Result<(), String> {
         match operand {
             Operand::Var(_) => Ok(()),
-            Operand::Param(index) => self.error(format!(
-                "CoreIR WASM back end does not support parameters (found param {index})"
-            )),
+            Operand::Param(index) => {
+                let _ = self.param_slot(*index)?;
+                Ok(())
+            }
             Operand::Lit(literal) => {
                 self.intern_literal(literal)?;
                 Ok(())
@@ -401,14 +445,31 @@ impl<'a> Backend<'a> {
                 },
             );
         }
-        if self.handler.in_state.is_some() || self.handler.next_state.is_some() {
-            self.typestate_used = true;
-            self.hosts.insert(HostFn::StorageRead);
-            self.hosts.insert(HostFn::StorageWrite);
-        }
-        let body = self.handler.body.clone();
-        for stmt in &body {
-            self.scan_stmt(stmt)?;
+        let handlers = self.contract.handlers.clone();
+        for (index, handler) in handlers.iter().enumerate() {
+            self.handler_index = index;
+            self.handler_slots.push(BTreeMap::new());
+            self.handler_hash_buffers.push(BTreeMap::new());
+            let mut param_slots = Vec::with_capacity(handler.params.len());
+            for param in &handler.params {
+                if !param_type_supported(&param.ty) {
+                    return self.error(format!(
+                        "CoreIR WASM back end does not support handler parameter type {:?} (parameter `{}`)",
+                        param.ty, param.name
+                    ));
+                }
+                param_slots.push(self.alloc_static(SLOT_SIZE, 8)?);
+            }
+            self.handler_params.push(param_slots);
+            if handler.in_state.is_some() || handler.next_state.is_some() {
+                self.typestate_used = true;
+                self.hosts.insert(HostFn::StorageRead);
+                self.hosts.insert(HostFn::StorageWrite);
+            }
+            let body = handler.body.clone();
+            for stmt in &body {
+                self.scan_stmt(stmt)?;
+            }
         }
         if self.typestate_used {
             let state_key_ptr = self.intern_blob(TYPESTATE_KEY)?;
@@ -421,11 +482,13 @@ impl<'a> Backend<'a> {
                 .or_else(|| self.contract.states.first().cloned());
             let mut names: Vec<String> = Vec::new();
             names.extend(self.contract.states.iter().cloned());
-            if let Some(expected) = &self.handler.in_state {
-                names.push(expected.clone());
-            }
-            if let Some(next) = &self.handler.next_state {
-                names.push(next.clone());
+            for handler in &handlers {
+                if let Some(expected) = &handler.in_state {
+                    names.push(expected.clone());
+                }
+                if let Some(next) = &handler.next_state {
+                    names.push(next.clone());
+                }
             }
             if let Some(init) = &initial {
                 names.push(init.clone());
@@ -441,6 +504,7 @@ impl<'a> Backend<'a> {
             }
             self.initial_state = initial;
         }
+        self.handler_index = 0;
         Ok(())
     }
 
@@ -452,14 +516,14 @@ impl<'a> Backend<'a> {
                 expr,
             } => {
                 let _ = linear;
-                if self.slots.contains_key(result) {
+                if self.handler_slots[self.handler_index].contains_key(result) {
                     return self.error(format!("duplicate bind result v{}", result.0));
                 }
                 let addr = self.alloc_static(SLOT_SIZE, 8)?;
-                self.slots.insert(*result, addr);
+                self.handler_slots[self.handler_index].insert(*result, addr);
                 if matches!(expr, ExprKind::HashSha256 { .. }) {
                     let buf = self.alloc_static(32, 8)?;
-                    self.hash_buffers.insert(*result, buf);
+                    self.handler_hash_buffers[self.handler_index].insert(*result, buf);
                 }
                 self.scan_expr(expr)
             }
@@ -519,9 +583,10 @@ impl<'a> Backend<'a> {
                 self.intern_literal(value)?;
                 Ok(())
             }
-            ExprKind::Param { index } => self.error(format!(
-                "CoreIR WASM back end does not support parameters (found param {index})"
-            )),
+            ExprKind::Param { index } => {
+                let _ = self.param_slot(*index)?;
+                Ok(())
+            }
             ExprKind::CallerAddress => {
                 self.hosts.insert(HostFn::GetSender);
                 Ok(())
@@ -610,14 +675,11 @@ impl<'a> Backend<'a> {
 
     fn operand_addr(&self, operand: &Operand) -> Result<u32, String> {
         match operand {
-            Operand::Var(id) => self
-                .slots
+            Operand::Var(id) => self.handler_slots[self.handler_index]
                 .get(id)
                 .copied()
                 .ok_or_else(|| format!("value v{} is used before it is bound", id.0)),
-            Operand::Param(index) => Err(format!(
-                "CoreIR WASM back end does not support parameters (found param {index})"
-            )),
+            Operand::Param(index) => self.param_slot(*index),
             Operand::Lit(literal) => self.literal_addr(literal),
         }
     }
@@ -687,7 +749,37 @@ impl<'a> Backend<'a> {
             self.state_key_ptr,
             self.state_key_len,
         ));
-        wat.push_str(&self.wat_main()?);
+        let preserve_legacy = self.contract.handlers.len() == 1
+            && self.contract.handlers[0].name == "main"
+            && self.contract.handlers[0].params.is_empty();
+        let mut exports = Vec::new();
+        if preserve_legacy {
+            self.handler_index = 0;
+            wat.push_str(&self.wat_handler_legacy()?);
+            exports.push("main".to_string());
+        } else {
+            for index in 0..self.contract.handlers.len() {
+                wat.push_str(&self.wat_handler(index)?);
+                exports.push(self.contract.handlers[index].name.clone());
+            }
+            if !self
+                .contract
+                .handlers
+                .iter()
+                .any(|handler| handler.name == "main")
+            {
+                // BaaLS falls back to `main` for unknown methods; without a
+                // `main` handler the fallback must fail closed instead of
+                // running an unrelated handler.
+                wat.push_str(
+                    "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    unreachable\n  )\n",
+                );
+                exports.push("main".to_string());
+            }
+        }
+        exports.push("memory".to_string());
+        exports.sort();
+        exports.dedup();
         wat.push_str(")\n");
 
         let wasm_bytes = wat::parse_str(&wat)
@@ -695,15 +787,61 @@ impl<'a> Backend<'a> {
         Ok(CoreWasmModule {
             wasm_bytes,
             imports: import_names,
-            exports: vec!["main".to_string(), "memory".to_string()],
+            exports,
         })
     }
 
-    fn wat_main(&self) -> Result<String, String> {
+    /// Emits the exact single-handler/`main`/parameterless entry point shape
+    /// so existing golden WASM hashes remain stable.
+    fn wat_handler_legacy(&self) -> Result<String, String> {
         let mut out = String::new();
         out.push_str("  (func $main_impl (result i64)\n");
         out.push_str("    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32)\n");
-        if let Some(expected) = &self.handler.in_state {
+        self.emit_handler_body(&mut out, 0)?;
+        out.push_str("  )\n");
+        out.push_str(
+            "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const 0\n    call $main_impl\n    i64.store\n    i32.const 8\n  )\n",
+        );
+        Ok(out)
+    }
+
+    fn wat_handler(&mut self, index: usize) -> Result<String, String> {
+        self.handler_index = index;
+        let name = self.contract.handlers[index].name.clone();
+        let has_params = !self.contract.handlers[index].params.is_empty();
+        let mut out = String::new();
+        if has_params {
+            out.push_str(&format!(
+                "  (func $handler_{index}_impl (param $args_ptr i32) (param $args_len i32) (result i64)\n"
+            ));
+            out.push_str(
+                "    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32) (local $args_end i32) (local $arg_ptr i32) (local $arg_len i32)\n",
+            );
+            self.emit_param_decode(&mut out, index, "    ")?;
+        } else {
+            out.push_str(&format!("  (func $handler_{index}_impl (result i64)\n"));
+            out.push_str(
+                "    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32)\n",
+            );
+        }
+        self.emit_handler_body(&mut out, index)?;
+        out.push_str("  )\n");
+        out.push_str(&format!(
+            "  (func (export \"{}\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const 0\n",
+            wat_escape(name.as_bytes())
+        ));
+        if has_params {
+            out.push_str("    local.get $args_ptr\n    local.get $args_len\n");
+        }
+        out.push_str(&format!(
+            "    call $handler_{index}_impl\n    i64.store\n    i32.const 8\n  )\n"
+        ));
+        Ok(out)
+    }
+
+    fn emit_handler_body(&self, out: &mut String, index: usize) -> Result<(), String> {
+        let handler = &self.contract.handlers[index];
+        if let Some(expected) = &handler.in_state {
             let expected_ptr = self.blob_ptr(expected.as_bytes());
             let expected_len = expected.len() as u32;
             match &self.initial_state {
@@ -714,10 +852,10 @@ impl<'a> Backend<'a> {
                 None => out.push_str("    unreachable\n"),
             }
         }
-        for stmt in &self.handler.body {
-            self.emit_stmt(&mut out, stmt, 4)?;
+        for stmt in &handler.body {
+            self.emit_stmt(out, stmt, 4)?;
         }
-        if let Some(next) = &self.handler.next_state {
+        if let Some(next) = &handler.next_state {
             if self.contract.states.iter().any(|known| known == next) {
                 let ptr = self.blob_ptr(next.as_bytes());
                 let len = next.len() as u32;
@@ -729,7 +867,7 @@ impl<'a> Backend<'a> {
             }
         }
         // Return the last top-level GraphResult operand when it is a uint or bool.
-        let result_operand = self.handler.body.iter().rev().find_map(|stmt| match stmt {
+        let result_operand = handler.body.iter().rev().find_map(|stmt| match stmt {
             Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
                 Some(data[0].clone())
             }
@@ -744,12 +882,57 @@ impl<'a> Backend<'a> {
         } else {
             out.push_str("    i64.const 0\n");
         }
-        out.push_str("  )\n");
+        Ok(())
+    }
+
+    /// Decodes BaaLS's bincode `Vec<Vec<u8>>` call arguments into the
+    /// handler's parameter slots before the body runs. Each argument carries
+    /// canonical raw bytes for its parameter type (16-byte LE uint, 1-byte
+    /// bool, raw UTF-8 text/address, or raw bytes); arity, length, bool range,
+    /// trailing bytes and argument-buffer bounds all trap on violation.
+    fn emit_param_decode(&self, out: &mut String, index: usize, pad: &str) -> Result<(), String> {
+        let params = &self.contract.handlers[index].params;
+        if params.is_empty() {
+            return Ok(());
+        }
+        let slots = &self.handler_params[index];
         out.push_str(&format!(
-            "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const {}\n    call $main_impl\n    i64.store\n    i32.const 8\n  )\n",
-            0
+            "{pad}local.get $args_len\n{pad}i32.const 8\n{pad}i32.lt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $args_ptr\n{pad}local.get $args_len\n{pad}i32.add\n{pad}local.tee $args_end\n{pad}local.get $args_ptr\n{pad}i32.lt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $args_end\n{pad}i32.const {SLOT_BASE}\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $args_ptr\n{pad}i64.load\n{pad}i64.const {}\n{pad}i64.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $args_ptr\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.set $arg_ptr\n",
+            params.len()
         ));
-        Ok(out)
+        for (param, slot) in params.iter().zip(slots.iter()) {
+            out.push_str(&format!(
+                "{pad}local.get $arg_ptr\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.get $args_end\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}i32.load offset=4\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}i32.load\n{pad}local.set $arg_len\n{pad}local.get $arg_ptr\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.set $t1\n{pad}local.get $t1\n{pad}local.get $arg_len\n{pad}i32.add\n{pad}local.tee $arg_ptr\n{pad}local.get $t1\n{pad}i32.lt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}local.get $args_end\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n"
+            ));
+            match &param.ty {
+                CoreType::UInt { .. } => {
+                    out.push_str(&format!(
+                        "{pad}local.get $arg_len\n{pad}i32.const 16\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {slot}\n{pad}local.get $t1\n{pad}i32.const 16\n{pad}call $copy\n{pad}i32.const {slot}\n{pad}i32.const {TAG_UINT}\n{pad}i32.store offset=16\n"
+                    ));
+                }
+                CoreType::Bool => {
+                    out.push_str(&format!(
+                        "{pad}local.get $arg_len\n{pad}i32.const 1\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $t1\n{pad}i32.load8_u\n{pad}local.tee $t0\n{pad}i32.const 1\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {slot}\n{pad}local.get $t0\n{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {slot}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
+                    ));
+                }
+                CoreType::Text | CoreType::Address { .. } => {
+                    emit_param_bytes_decode(out, pad, *slot, TAG_TEXT);
+                }
+                CoreType::Bytes => {
+                    emit_param_bytes_decode(out, pad, *slot, TAG_BYTES);
+                }
+                other => {
+                    return self.error(format!(
+                        "CoreIR WASM back end does not support handler parameter type {other:?} (parameter `{}`)",
+                        param.name
+                    ));
+                }
+            }
+        }
+        out.push_str(&format!(
+            "{pad}local.get $arg_ptr\n{pad}local.get $args_end\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n"
+        ));
+        Ok(())
     }
 
     fn key_build_wat(&self, pad: &str, info: &StorageInfo, key_addr: u32) -> String {
@@ -770,8 +953,7 @@ impl<'a> Backend<'a> {
         let pad = " ".repeat(indent);
         match stmt {
             Stmt::Bind { result, expr, .. } => {
-                let dest = *self
-                    .slots
+                let dest = *self.handler_slots[self.handler_index]
                     .get(result)
                     .ok_or_else(|| format!("missing slot for v{}", result.0))?;
                 self.emit_expr(out, dest, expr, indent)?;
@@ -938,14 +1120,12 @@ impl<'a> Backend<'a> {
             }
             ExprKind::HashSha256 { input } => {
                 let a = self.operand_addr(input)?;
-                let result_id = self
-                    .slots
+                let result_id = self.handler_slots[self.handler_index]
                     .iter()
                     .find(|(_, addr)| **addr == dest)
                     .map(|(id, _)| *id)
                     .ok_or_else(|| "internal error: bind slot not found".to_string())?;
-                let buf = self
-                    .hash_buffers
+                let buf = self.handler_hash_buffers[self.handler_index]
                     .get(&result_id)
                     .copied()
                     .ok_or_else(|| "internal error: hash buffer not allocated".to_string())?;
@@ -981,8 +1161,11 @@ impl<'a> Backend<'a> {
                     "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n{pad}call {helper}\n{post}{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
                 ));
             }
-            ExprKind::Param { .. } => {
-                return Err("CoreIR WASM back end does not support Param".to_string())
+            ExprKind::Param { index } => {
+                let src = self.param_slot(*index)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {src}\n{pad}i32.const {SLOT_SIZE}\n{pad}call $copy\n"
+                ));
             }
             ExprKind::StorageTake { map, key, amount } => {
                 let info = self
@@ -1009,6 +1192,26 @@ impl<'a> Backend<'a> {
         }
         Ok(())
     }
+}
+
+fn emit_param_bytes_decode(out: &mut String, pad: &str, slot: u32, tag: i32) {
+    out.push_str(&format!(
+        "{pad}local.get $arg_len\n{pad}call $alloc\n{pad}local.tee $t0\n{pad}local.get $t1\n{pad}local.get $arg_len\n{pad}call $copy\n{pad}i32.const {slot}\n{pad}local.get $t0\n{pad}i32.store\n{pad}i32.const {slot}\n{pad}local.get $arg_len\n{pad}i32.store offset=4\n{pad}i32.const {slot}\n{pad}i32.const {tag}\n{pad}i32.store offset=16\n"
+    ));
+}
+
+/// Escapes bytes for a WAT string literal (used for handler export names).
+fn wat_escape(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for &byte in bytes {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\{byte:02x}")),
+        }
+    }
+    out
 }
 
 fn align_up(value: u32, align: u32) -> u32 {
@@ -2369,6 +2572,51 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
+    fn call_with_storage(
+        contract: &CoreContract,
+        method: &str,
+        args: &[Vec<u8>],
+        initial_storage: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<crate::wasm::SimulationResult, String> {
+        let module = compile_core_contract(contract)?;
+        let validation = crate::validation::validate_wasm_against_profile(
+            &module.wasm_bytes,
+            &crate::validation::baals_wasm_v1_profile(),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(validation.status, "pass", "{:?}", validation.errors);
+        let runtime = WasmRuntime::new(&Config::default()).map_err(|error| error.to_string())?;
+        runtime
+            .call_with_storage(
+                &module.wasm_bytes,
+                method,
+                args,
+                serde_json::json!({}),
+                1_000_000,
+                initial_storage,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn call(
+        contract: &CoreContract,
+        method: &str,
+        args: &[Vec<u8>],
+    ) -> Result<crate::wasm::SimulationResult, String> {
+        call_with_storage(contract, method, args, &BTreeMap::new())
+    }
+
+    fn named_handler(name: &str, body: Vec<Stmt>) -> Handler {
+        Handler {
+            name: name.to_string(),
+            ..handler(body)
+        }
+    }
+
+    fn raw_uint(value: u128) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
     fn map(name: &str, value: CoreType) -> StorageField {
         StorageField {
             name: name.to_string(),
@@ -3601,23 +3849,313 @@ mod tests {
     }
 
     #[test]
+    fn multiple_handlers_dispatch_by_export_name_with_fail_closed_main() {
+        let result_event = |value: u128| Stmt::Emit {
+            event: RESULT_EVENT.to_string(),
+            data: vec![Operand::Lit(Literal::UInt(value))],
+        };
+        let contract = CoreContract::new("Multi")
+            .with_handler(named_handler("ping", vec![result_event(11)]))
+            .with_handler(named_handler("pong", vec![result_event(22)]))
+            .with_handler(named_handler("_hidden", vec![result_event(33)]));
+
+        let module = compile_core_contract(&contract).unwrap();
+        for expected in ["ping", "pong", "_hidden", "main", "memory"] {
+            assert!(
+                module.exports.iter().any(|export| export == expected),
+                "missing export {expected}: {:?}",
+                module.exports
+            );
+        }
+        let mut sorted = module.exports.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(module.exports, sorted);
+
+        assert_eq!(
+            call(&contract, "ping", &[]).unwrap().output["result"].as_i64(),
+            Some(11)
+        );
+        assert_eq!(
+            call(&contract, "pong", &[]).unwrap().output["result"].as_i64(),
+            Some(22)
+        );
+        // BaaLS resolves `_method` after `method`.
+        assert_eq!(
+            call(&contract, "hidden", &[]).unwrap().output["result"].as_i64(),
+            Some(33)
+        );
+        // Unknown methods fall back to `main`; without a `main` handler that
+        // export must trap instead of running another handler.
+        assert!(call(&contract, "missing", &[]).is_err());
+        assert!(call(&contract, "main", &[]).is_err());
+    }
+
+    #[test]
+    fn multi_handler_contract_with_main_handler_runs_its_real_body() {
+        let result_event = |value: u128| Stmt::Emit {
+            event: RESULT_EVENT.to_string(),
+            data: vec![Operand::Lit(Literal::UInt(value))],
+        };
+        let contract = CoreContract::new("Multi")
+            .with_handler(named_handler("main", vec![result_event(5)]))
+            .with_handler(named_handler("other", vec![result_event(6)]));
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(module.exports, vec!["main", "memory", "other"]);
+        assert_eq!(
+            simulate(&contract).unwrap().output["result"].as_i64(),
+            Some(5)
+        );
+        assert_eq!(
+            call(&contract, "other", &[]).unwrap().output["result"].as_i64(),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn single_handler_without_main_name_exports_a_fail_closed_main() {
+        let contract = CoreContract::new("Solo").with_handler(named_handler(
+            "run",
+            vec![Stmt::Emit {
+                event: RESULT_EVENT.to_string(),
+                data: vec![Operand::Lit(Literal::UInt(4))],
+            }],
+        ));
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(module.exports, vec!["main", "memory", "run"]);
+        assert_eq!(
+            call(&contract, "run", &[]).unwrap().output["result"].as_i64(),
+            Some(4)
+        );
+        assert!(call(&contract, "main", &[]).is_err());
+    }
+
+    #[test]
+    fn handler_parameters_decode_canonical_bytes_and_roundtrip() {
+        let uint128 = CoreType::UInt { bits: 128 };
+        let contract = CoreContract::new("Params")
+            .with_storage(vec![
+                map("amounts", uint128.clone()),
+                map("flags", CoreType::Bool),
+                map("labels", CoreType::Text),
+                map("raw", CoreType::Bytes),
+            ])
+            .with_handler(Handler {
+                name: "ingest".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![
+                    crate::core::Effect::Read("amounts".to_string()),
+                    crate::core::Effect::Write("amounts".to_string()),
+                    crate::core::Effect::Read("flags".to_string()),
+                    crate::core::Effect::Write("flags".to_string()),
+                    crate::core::Effect::Read("labels".to_string()),
+                    crate::core::Effect::Write("labels".to_string()),
+                    crate::core::Effect::Read("raw".to_string()),
+                    crate::core::Effect::Write("raw".to_string()),
+                ],
+                in_state: None,
+                next_state: None,
+                params: vec![
+                    Param {
+                        name: "amount".to_string(),
+                        ty: uint128,
+                    },
+                    Param {
+                        name: "flag".to_string(),
+                        ty: CoreType::Bool,
+                    },
+                    Param {
+                        name: "label".to_string(),
+                        ty: CoreType::Text,
+                    },
+                    Param {
+                        name: "addr".to_string(),
+                        ty: CoreType::Address { chain: None },
+                    },
+                    Param {
+                        name: "payload".to_string(),
+                        ty: CoreType::Bytes,
+                    },
+                ],
+                body: vec![
+                    bind(0, ExprKind::Param { index: 0 }),
+                    Stmt::PutStorage {
+                        map: "amounts".to_string(),
+                        key: Operand::Lit(Literal::Text("amount".to_string())),
+                        value: var(0),
+                    },
+                    bind(1, ExprKind::Param { index: 1 }),
+                    Stmt::PutStorage {
+                        map: "flags".to_string(),
+                        key: Operand::Lit(Literal::Text("flag".to_string())),
+                        value: var(1),
+                    },
+                    bind(2, ExprKind::Param { index: 2 }),
+                    Stmt::PutStorage {
+                        map: "labels".to_string(),
+                        key: Operand::Lit(Literal::Text("label".to_string())),
+                        value: var(2),
+                    },
+                    bind(3, ExprKind::Param { index: 3 }),
+                    Stmt::PutStorage {
+                        map: "labels".to_string(),
+                        key: Operand::Lit(Literal::Text("addr".to_string())),
+                        value: var(3),
+                    },
+                    bind(4, ExprKind::Param { index: 4 }),
+                    Stmt::PutStorage {
+                        map: "raw".to_string(),
+                        key: Operand::Lit(Literal::Text("payload".to_string())),
+                        value: var(4),
+                    },
+                    get(5, "amounts", "amount"),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(5)],
+                    },
+                ],
+                sends: vec![],
+            });
+
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(module.exports, vec!["ingest", "main", "memory"]);
+        let args = vec![
+            raw_uint(42),
+            vec![1],
+            b"alice".to_vec(),
+            b"0xabc".to_vec(),
+            vec![0x00, 0xff, 0x7f],
+        ];
+        let result = call(&contract, "ingest", &args).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(42));
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"amounts\0amount".as_slice())
+                .unwrap(),
+            &raw_uint(42)
+        );
+        assert_eq!(
+            result.env_storage.get(b"flags\0flag".as_slice()).unwrap(),
+            &vec![1]
+        );
+        assert_eq!(
+            result.env_storage.get(b"labels\0label".as_slice()).unwrap(),
+            b"alice"
+        );
+        assert_eq!(
+            result.env_storage.get(b"labels\0addr".as_slice()).unwrap(),
+            b"0xabc"
+        );
+        assert_eq!(
+            result.env_storage.get(b"raw\0payload".as_slice()).unwrap(),
+            &vec![0x00, 0xff, 0x7f]
+        );
+
+        // Wrong arity, wrong uint width, wrong bool encoding, and calling
+        // through the fail-closed main export all trap.
+        assert!(call(&contract, "ingest", &args[..4]).is_err());
+        let mut too_many = args.clone();
+        too_many.push(Vec::new());
+        assert!(call(&contract, "ingest", &too_many).is_err());
+        let mut short_uint = args.clone();
+        short_uint[0] = vec![1; 15];
+        assert!(call(&contract, "ingest", &short_uint).is_err());
+        let mut bad_bool = args.clone();
+        bad_bool[1] = vec![2];
+        assert!(call(&contract, "ingest", &bad_bool).is_err());
+        let mut long_bool = args.clone();
+        long_bool[1] = vec![1, 0];
+        assert!(call(&contract, "ingest", &long_bool).is_err());
+        assert!(call(&contract, "main", &args).is_err());
+
+        // Empty text/bytes parameters are accepted.
+        let empty = vec![raw_uint(1), vec![0], Vec::new(), Vec::new(), Vec::new()];
+        let result = call(&contract, "ingest", &empty).unwrap();
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"labels\0label".as_slice())
+                .map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"raw\0payload".as_slice())
+                .map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+    }
+
+    #[test]
+    fn single_main_handler_with_parameters_runs_through_main_export() {
+        let contract = CoreContract::new("ParamMain")
+            .with_storage(vec![map("amounts", CoreType::UInt { bits: 128 })])
+            .with_handler(Handler {
+                name: "main".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![
+                    crate::core::Effect::Read("amounts".to_string()),
+                    crate::core::Effect::Write("amounts".to_string()),
+                ],
+                in_state: None,
+                next_state: None,
+                params: vec![Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                }],
+                body: vec![
+                    bind(0, ExprKind::Param { index: 0 }),
+                    Stmt::PutStorage {
+                        map: "amounts".to_string(),
+                        key: Operand::Lit(Literal::Text("amount".to_string())),
+                        value: var(0),
+                    },
+                    get(1, "amounts", "amount"),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(1)],
+                    },
+                ],
+                sends: vec![],
+            });
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(module.exports, vec!["main", "memory"]);
+        // simulate() passes no arguments, so a parameterized handler traps.
+        assert!(simulate(&contract).is_err());
+        let result = call(&contract, "main", &[raw_uint(99)]).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(99));
+    }
+
+    #[test]
     fn unsupported_coreir_forms_are_refused_with_reasons() {
         let base = || CoreContract::new("Test").with_handler(handler(vec![]));
 
-        let mut two_handlers = base();
-        two_handlers.handlers.push(handler(vec![]));
-        assert!(compile_core_contract(&two_handlers)
+        let empty = CoreContract::new("Test");
+        assert!(compile_core_contract(&empty)
             .unwrap_err()
-            .contains("exactly one handler"));
+            .contains("at least one handler"));
 
-        let mut with_param = base();
-        with_param.handlers[0].params.push(Param {
-            name: "amount".to_string(),
-            ty: CoreType::UInt { bits: 128 },
-        });
-        assert!(compile_core_contract(&with_param)
+        let mut duplicate = base();
+        duplicate.handlers.push(handler(vec![]));
+        assert!(compile_core_contract(&duplicate)
             .unwrap_err()
-            .contains("does not support handler parameters"));
+            .contains("duplicate handler name"));
+
+        let reserved = CoreContract::new("Test").with_handler(named_handler("memory", vec![]));
+        assert!(compile_core_contract(&reserved)
+            .unwrap_err()
+            .contains("named `memory`"));
+
+        let mut bad_param = base();
+        bad_param.handlers[0].params.push(Param {
+            name: "signed".to_string(),
+            ty: CoreType::Int { bits: 128 },
+        });
+        assert!(compile_core_contract(&bad_param)
+            .unwrap_err()
+            .contains("does not support handler parameter type"));
 
         let mut actor = base();
         actor.handlers[0].by = CallerSpec::Actor("owner".to_string());
