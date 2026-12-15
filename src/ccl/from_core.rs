@@ -869,6 +869,7 @@ pub fn core_to_contract(core: &CoreContract) -> Result<Contract, CoreToTextError
         states: core.states.clone(),
         initial_state: core.initial_state.clone(),
         storage,
+        invariants: Vec::new(),
         handlers,
     })
 }

@@ -94,6 +94,7 @@ impl Parser {
             states: Vec::new(),
             initial_state: None,
             storage: Vec::new(),
+            invariants: Vec::new(),
             handlers: Vec::new(),
         };
         while !matches!(self.peek_kind(), TokenKind::RBrace) {
@@ -157,6 +158,9 @@ impl Parser {
                     }
                     self.expect(TokenKind::RBrace, "`}`")?;
                 }
+                "invariant" => {
+                    contract.invariants.push(self.parse_expr()?);
+                }
                 "handler" => {
                     contract.handlers.push(self.parse_handler()?);
                 }
@@ -165,7 +169,7 @@ impl Parser {
                         item_token.line,
                         item_token.col,
                         format!(
-                            "unknown contract item `{other}` (expected asset, role, states, initial, storage or handler)"
+                            "unknown contract item `{other}` (expected asset, role, states, initial, storage, invariant or handler)"
                         ),
                     ));
                 }
@@ -272,12 +276,13 @@ impl Parser {
             }
         }
 
-        for unsupported in ["invariant", "limit"] {
-            if self.is_ident(unsupported) {
-                return self.error(format!(
-                    "`{unsupported}` clauses are not part of CoreIR v1 yet"
-                ));
-            }
+        if self.is_ident("invariant") {
+            return self.error(
+                "`invariant` is a contract-level storage clause; declare it outside handlers",
+            );
+        }
+        if self.is_ident("limit") {
+            return self.error("`limit` clauses are not part of CoreIR v1 yet");
         }
 
         let Some(by) = by else {

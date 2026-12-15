@@ -13,6 +13,8 @@ pub struct Contract {
     pub states: Vec<String>,
     pub initial_state: Option<String>,
     pub storage: Vec<StorageDecl>,
+    /// Contract-level storage invariants checked after every handler body.
+    pub invariants: Vec<Expr>,
     pub handlers: Vec<Handler>,
 }
 

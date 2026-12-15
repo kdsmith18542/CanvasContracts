@@ -19,9 +19,32 @@ const RESERVED_EXPR_NAMES: &[&str] = &["sender", "cap", "contract_id", "block_he
 const WHEN_GUARD_REASON: &str = "when guard failed";
 const REQUIRES_REASON: &str = "requires failed";
 const ENSURES_REASON: &str = "ensures failed";
+const INVARIANT_REASON: &str = "invariant failed";
 
 fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
     Err(CclError::new(0, 0, message))
+}
+
+fn first_identifier(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(name) => Some(name.as_str()),
+        Expr::Call { args, .. } => args.iter().find_map(first_identifier),
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And { left, right }
+        | Expr::Or { left, right } => first_identifier(left).or_else(|| first_identifier(right)),
+        Expr::Not(inner) | Expr::Sha256(inner) => first_identifier(inner),
+        Expr::UInt(_)
+        | Expr::Int(_)
+        | Expr::Unit
+        | Expr::Bool(_)
+        | Expr::Text(_)
+        | Expr::Bytes(_)
+        | Expr::Sender
+        | Expr::ContractId
+        | Expr::BlockHeight
+        | Expr::Now => None,
+    }
 }
 
 /// Lowers a parsed CCL contract to CoreIR.
@@ -83,6 +106,14 @@ pub fn lower(contract: &Contract) -> Result<CoreContract, CclError> {
         });
     }
 
+    for invariant in &contract.invariants {
+        if let Some(name) = first_identifier(invariant) {
+            return semantic(format!(
+                "contract invariant cannot reference handler parameter or local `{name}`; invariants may only use literals, storage reads and environment expressions"
+            ));
+        }
+    }
+
     let mut handlers = Vec::new();
     let mut seen_handlers = BTreeSet::new();
     for handler in &contract.handlers {
@@ -98,6 +129,7 @@ pub fn lower(contract: &Contract) -> Result<CoreContract, CclError> {
             &contract.states,
             &asset_names,
             &storage_types,
+            &contract.invariants,
         )?);
     }
 
@@ -411,20 +443,33 @@ impl LowerCtx<'_> {
         clause: &str,
         reason: &str,
     ) -> Result<(), CclError> {
+        let live_before = self.linear_live.clone();
+        let consumed_before = self.linear_consumed.clone();
         let operand = self.lower_expr(expr)?;
+        let mut linear_used = self
+            .linear_live
+            .iter()
+            .find(|(id, _)| !live_before.contains_key(id))
+            .map(|(_, entry)| entry.name.clone())
+            .or_else(|| {
+                self.linear_consumed
+                    .iter()
+                    .find(|(id, _)| !consumed_before.contains_key(id))
+                    .map(|(_, name)| name.clone())
+            });
         if let Operand::Var(id) = &operand {
             if let Some(entry) = self.linear_live.get(id) {
-                return self.error(format!(
-                    "handler `{}`: `{clause}` cannot use linear value `{}`",
-                    self.handler.name, entry.name
-                ));
+                linear_used = Some(entry.name.clone());
             }
             if let Some(name) = self.linear_consumed.get(id) {
-                return self.error(format!(
-                    "handler `{}`: `{clause}` cannot use linear value `{name}`",
-                    self.handler.name
-                ));
+                linear_used = Some(name.clone());
             }
+        }
+        if let Some(name) = linear_used {
+            return self.error(format!(
+                "handler `{}`: `{clause}` cannot use linear value `{name}`",
+                self.handler.name
+            ));
         }
         self.consume(&operand)?;
         let negated = self.bind(false, ExprKind::Not { operand });
@@ -1046,6 +1091,7 @@ fn lower_handler(
     states: &[String],
     asset_names: &[String],
     storage_types: &BTreeMap<String, CoreType>,
+    invariants: &[Expr],
 ) -> Result<CoreHandler, CclError> {
     let mut params = Vec::new();
     let mut param_index = BTreeMap::new();
@@ -1169,6 +1215,9 @@ fn lower_handler(
     }
     for guarantee in &handler.ensures {
         ctx.lower_guard_check(guarantee, "ensures", ENSURES_REASON)?;
+    }
+    for invariant in invariants {
+        ctx.lower_guard_check(invariant, "invariant", INVARIANT_REASON)?;
     }
 
     Ok(CoreHandler {

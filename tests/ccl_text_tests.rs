@@ -1155,7 +1155,8 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
 
-    // Remaining spec/limit clauses and invariants are not in CoreIR v1 yet.
+    // `invariant` is contract-level (not a handler clause); `limit` remains
+    // unsupported.
     let error = parse_contract(
         "contract X {\n  handler h()\n    by anyone\n    uses now\n    invariant true\n  {\n  }\n}\n",
     )
@@ -1163,7 +1164,7 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
     assert!(
         error
             .to_string()
-            .contains("`invariant` clauses are not part of CoreIR v1 yet"),
+            .contains("`invariant` is a contract-level storage clause"),
         "{error}"
     );
     let error = parse_contract(
@@ -2256,6 +2257,173 @@ contract BadEnsures {
     let error = missing_now.to_core().unwrap_err().to_string();
     assert!(
         error.contains("use `now`") || error.contains("`now`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn contract_invariants_lower_to_post_handler_checks_and_abort_atomically() {
+    let source = r#"
+contract Invariant {
+  states Open | Closed
+
+  storage {
+    values: Map<text, u128>
+  }
+
+  invariant values.get("value") <= 10
+  invariant values.get("guard") == 0
+
+  handler set(amount: u128)
+    by anyone
+    uses write(values)
+  {
+    values.put("value", amount)
+  }
+
+  handler noop()
+    by anyone
+    uses read(values)
+  {
+  }
+
+  handler close(amount: u128) in Open -> Closed
+    by anyone
+    uses write(values)
+  {
+    values.put("value", amount)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains(
+            "  }\n\n  invariant values.get(\"value\") <= 10\n  invariant values.get(\"guard\") == 0\n\n  handler set(amount: u128)"
+        ),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+
+    let is_revert_check = |stmt: &Stmt, expected: &str| match stmt {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } if else_body.is_empty() && then_body.len() == 1 => matches!(
+            &then_body[0],
+            Stmt::Revert { reason } if reason == expected
+        ),
+        _ => false,
+    };
+    for handler_name in ["set", "noop", "close"] {
+        let body = &core.handler(handler_name).unwrap().body;
+        let invariant_checks: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, stmt)| is_revert_check(stmt, "invariant failed"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            invariant_checks.len(),
+            2,
+            "{handler_name}: expected two invariant checks in {body:?}"
+        );
+        if let Some(last_put) = body
+            .iter()
+            .rposition(|stmt| matches!(stmt, Stmt::PutStorage { .. }))
+        {
+            assert!(
+                invariant_checks.iter().all(|index| *index > last_put),
+                "{handler_name}: invariant checks must follow the body: {body:?}"
+            );
+        }
+    }
+
+    let printed = core_to_text(&core).unwrap();
+    assert!(printed.contains("revert \"invariant failed\""), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("contract_invariant", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    // `close` would transition Open -> Closed after writing 11, but the
+    // invariant check fails first; both storage and typestate roll back.
+    let error = interpreter
+        .call("close", &[Value::UInt(11)], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("invariant failed".to_string()));
+    assert!(interpreter.storage().is_empty());
+    assert_eq!(interpreter.state(), Some("Open"));
+
+    interpreter
+        .call("set", &[Value::UInt(5)], &Caller::anyone())
+        .unwrap();
+    let error = interpreter
+        .call("set", &[Value::UInt(6)], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("invariant failed".to_string()));
+    assert_eq!(
+        interpreter
+            .storage_value("values", &Value::Text("value".to_string()))
+            .unwrap(),
+        Value::UInt(5)
+    );
+    interpreter.call("noop", &[], &Caller::anyone()).unwrap();
+    // Reaching exactly the bound still passes.
+    interpreter
+        .call("set", &[Value::UInt(5)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value("values", &Value::Text("value".to_string()))
+            .unwrap(),
+        Value::UInt(10)
+    );
+
+    // Every handler checks the invariant, so every handler must declare the
+    // read/write effects its invariant expression uses.
+    let missing_effect = parse_contract(
+        "contract MissingEffect {\n  storage {\n    values: Map<text, u128>\n  }\n  invariant values.get(\"value\") <= 10\n  handler leak()\n    by anyone\n    uses\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_effect.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("handler `leak` must declare `read(values)` or `write(values)` in `uses`"),
+        "{error}"
+    );
+
+    // Contract invariants cannot reference handler parameters or locals.
+    let parameter_ref = parse_contract(
+        "contract ParamInvariant {\n  invariant amount <= 10\n  handler h(amount: u128)\n    by anyone\n    uses\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = parameter_ref.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("contract invariant cannot reference handler parameter or local `amount`"),
+        "{error}"
+    );
+    let local_ref = parse_contract(
+        "contract LocalInvariant {\n  invariant local_value == 1\n  handler h()\n    by anyone\n    uses\n  {\n    let local_value = 1\n  }\n}\n",
+    )
+    .unwrap();
+    let error = local_ref.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "contract invariant cannot reference handler parameter or local `local_value`"
+        ),
+        "{error}"
+    );
+
+    // Linearity is enforced even when a linear value is nested inside a
+    // comparison rather than returned as the final operand.
+    let linear_invariant = parse_contract(
+        "contract LinearInvariant {\n  asset Coin: u128\n  storage {\n    balances: Map<text, Coin>\n  }\n  invariant balances.take(\"x\", 1) == 0\n  handler h()\n    by anyone\n    uses write(balances)\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = linear_invariant.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`invariant` cannot use linear value"),
         "{error}"
     );
 }

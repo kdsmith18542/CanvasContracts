@@ -346,8 +346,13 @@ signatures never satisfy `--trusted-signers`.
   lower before the body and `ensures` clauses after the body as the same
   `Not`+`if`+`Revert` checks (`"requires failed"`/`"ensures failed"`), aborting
   atomically before `next_state`/sends; specs reject linear values (including
-  consumed locals) and still require `uses` effects. Storage contract-level
-  `invariant`, `limit` and `payment` remain unsupported.
+  consumed locals and linear values nested inside larger expressions) and
+  still require `uses` effects. Repeatable contract-level `invariant <expr>`
+  clauses (printed after the `storage` block) append the same post-body checks
+  to every handler with `Reverted("invariant failed")`, require every handler
+  to declare the effects they read, and refuse handler parameter/local
+  references (`Expr::Ident`) at contract lowering. Contract `limit`, `payment`
+  and SMT proving/`old(...)` remain unsupported.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

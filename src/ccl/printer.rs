@@ -38,7 +38,16 @@ pub fn format_contract(contract: &Contract) -> String {
         }
         let _ = writeln!(out, "  }}");
     }
-    let has_contract_items = has_declarations || !contract.storage.is_empty();
+    if !contract.invariants.is_empty() {
+        if has_declarations || !contract.storage.is_empty() {
+            out.push('\n');
+        }
+        for invariant in &contract.invariants {
+            let _ = writeln!(out, "  invariant {}", format_expr(invariant, 0));
+        }
+    }
+    let has_contract_items =
+        has_declarations || !contract.storage.is_empty() || !contract.invariants.is_empty();
     for (index, handler) in contract.handlers.iter().enumerate() {
         if index > 0 || has_contract_items {
             out.push('\n');

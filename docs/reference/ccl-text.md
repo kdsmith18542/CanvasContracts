@@ -60,6 +60,7 @@ contract <Name> {
   states <State> [| <State> ...]
   initial <State>
   storage { <field>: <Type> ... }
+  invariant <expr>
   handler <name>(<param>: <Type>, ...) [in <State> [-> <State>]]
     by <anyone | role <Role> | actor <name>>
     uses [<effect> [, <effect> ...]]
@@ -101,6 +102,16 @@ contract <Name> {
   declare any `uses` effect they rely on (`now`, storage reads). They are
   enforced at run time as equivalent `if !cond { revert ... } else { }` CoreIR
   checks; SMT proving/report status and `old(...)` are not implemented yet.
+- **Storage invariants**: repeatable contract-level `invariant <expr>` clauses
+  (printed canonically after the `storage` block, before handlers) are checked
+  after every handler body, after any `ensures` checks and before
+  `next_state`/queued sends commit. A false invariant aborts atomically with
+  `Reverted("invariant failed")`; a non-boolean invariant aborts with
+  `type_mismatch`. Because invariants run for every handler, each handler must
+  declare any `uses` effects (`read`/`write`, `now`) the invariant expression
+  relies on. Invariants are non-linear, cannot reference handler parameters or
+  locals, and are lowered into each handler's body as equivalent
+  `if !cond { revert "invariant failed" } else { }` CoreIR checks.
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
@@ -195,14 +206,15 @@ checker over the canonical CBOR (`core_cli check`, see
 
 ## Not in CoreIR v1 yet
 
-The design document's sketches include storage `invariant` specs,
-`limit ... per day`, `payment` (incoming value), `old(...)` in
-postconditions, and scalar storage fields with actor names (`by buyer`
-without `actor`). These are not part of CoreIR v1 and are reported as
-unsupported (parser errors such as `` `limit` clauses are not part of CoreIR
-v1 yet ``), not silently ignored. `when` guards and `requires`/`ensures`
-pre/postconditions lower to runtime reverts (see above); `invariant`/`limit`
-still refuse, and specs are not sent to an SMT solver yet.
+The design document's sketches include `limit ... per day`, `payment`
+(incoming value), `old(...)` in postconditions, and scalar storage fields
+with actor names (`by buyer` without `actor`). These are not part of CoreIR
+v1 and are reported as unsupported (parser errors such as `` `limit` clauses
+are not part of CoreIR v1 yet ``), not silently ignored. `when` guards,
+`requires`/`ensures` pre/postconditions and contract-level storage
+`invariant` clauses lower to runtime reverts (see above); `limit` still
+refuses, and specs are not sent to an SMT solver yet. Handler-level
+`invariant` is refused with a message to declare it at contract level.
 
 ## Printing CoreIR back to text
 
@@ -290,7 +302,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (25 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (26 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -338,7 +350,10 @@ and undeclared-state refusal), `()`/`int(N)` literals (storage/events,
 compiler range errors and CoreIR round-trip), and `when` guards (canonical
 printing, early-revert CoreIR shape/round-trip, atomic false-guard abort,
 non-boolean `type_mismatch`, missing `now` effect and linear-guard refusals),
-and `requires`/`ensures` specs (canonical clause order, check placement
-around the body, CoreIR/CCL round-trip, atomic abort/rollback for false
-preconditions and postconditions, non-linear/consumed-linear refusals and
-effect checks).
+`requires`/`ensures` specs (canonical clause order, check placement around the
+body, CoreIR/CCL round-trip, atomic abort/rollback for false preconditions
+and postconditions, non-linear/consumed-linear refusals and effect checks),
+and contract-level storage invariants (canonical placement after storage,
+post-handler checks in every handler, CoreIR/CCL round-trip, atomic
+storage/typestate rollback, effect requirements, parameter/local rejection and
+nested-linear rejection).
