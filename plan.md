@@ -1469,6 +1469,27 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+74. **Lean checker completeness: branch-local linear-drop violations** - done:
+    - Factored local branch IDs into `branchLocalIds` in
+      `lean/CanvasCore/Checker.lean` with identical branch checking behavior.
+    - Added `lean/CanvasCore/Proofs.lean` lemmas:
+      `mem_branchLinearViolations_dropped` (a branch-local bound ID still in
+      `linearLive` yields `Violation.linearDropped` in
+      `branchLinearViolations`),
+      `checkStmt_ite_local_linear_dropped_then`/`_else`,
+      `checkHandler_ite_local_linear_dropped_then`/`_else`, and
+      `checkContract_rejects_ite_local_linear_dropped_then`/`_else`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: acceptance soundness; remaining plan
+      gaps: SMT proving, ChronoNode/Resurgence/dynamic `DecodeProof` lowering,
+      CLI/Tauri deployment and monitoring wiring.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

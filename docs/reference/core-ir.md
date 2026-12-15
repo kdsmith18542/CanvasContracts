@@ -290,11 +290,17 @@ and `branchLinearViolations`; branch linear-balance completeness
 `checkContract_rejects_ite_unbalanced_then`/`_else`) shows a then/else
 branch whose filtered outer linear state fails `branchOuterBalanced` yields
 `Violation.unbalancedBranchLinear` in `checkStmt`/`checkHandler`/`checkContract`.
+Branch-local dropped linear values are covered by `branchLocalIds` and
+`mem_branchLinearViolations_dropped` (a branch-local bound ID still in
+`linearLive` yields `Violation.linearDropped`), lifted through
+`checkStmt_ite_local_linear_dropped_then`/`_else`,
+`checkHandler_ite_local_linear_dropped_then`/`_else` and
+`checkContract_rejects_ite_local_linear_dropped_then`/`_else`.
 `CanvasCore.Semantics` proves the arithmetic and contract facts
 (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
-soundness/completeness (notably branch-local linear-drop completeness and
-acceptance implies absence of every violation class) remains future work.
+acceptance soundness (acceptance implies absence of every violation class)
+remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

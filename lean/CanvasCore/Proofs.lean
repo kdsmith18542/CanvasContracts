@@ -2449,4 +2449,129 @@ theorem checkContract_rejects_ite_unbalanced_else (contract : CoreContract) (han
   checkContract_rejects_handler_violation contract handler _ hmem
     (checkHandler_ite_unbalanced_else contract handler pre post condition thenBody elseBody hbody h)
 
+/-! ## Branch-local linear-drop completeness -/
+
+theorem mem_branchLinearViolations_dropped (state1 branch : HandlerCheck)
+    (label : String) (id : Nat)
+    (hlocal : id ∈ branchLocalIds state1 branch)
+    (hlive : id ∈ branch.linearLive) :
+    Violation.linearDropped state1.handler.name id ∈
+      branchLinearViolations state1 branch label := by
+  unfold branchLinearViolations
+  dsimp only
+  have hcont : branch.linearLive.contains id = true := List.contains_iff_mem.mpr hlive
+  have hfilter : id ∈ (branchLocalIds state1 branch).filter
+      (fun id => branch.linearLive.contains id) := by
+    simp [List.mem_filter, hlocal, hcont, hlive]
+  have hmap : Violation.linearDropped state1.handler.name id ∈
+      ((branchLocalIds state1 branch).filter
+        (fun id => branch.linearLive.contains id)).map
+          (fun id => Violation.linearDropped state1.handler.name id) := by
+    exact List.mem_map.mpr ⟨id, hfilter, rfl⟩
+  apply List.mem_append.mpr
+  apply Or.inl
+  exact List.mem_append.mpr (Or.inr hmap)
+
+theorem checkStmt_ite_local_linear_dropped_then (state : HandlerCheck) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hlocal : id ∈ branchLocalIds (useOperand state condition)
+      (checkStmts thenBody (useOperand state condition)))
+    (hlive : id ∈ (checkStmts thenBody (useOperand state condition)).linearLive) :
+    Violation.linearDropped state.handler.name id ∈
+      (checkStmt state (.ite condition thenBody elseBody)).violations := by
+  have hviol := mem_branchLinearViolations_dropped
+    (useOperand state condition)
+    (checkStmts thenBody (useOperand state condition)) "then" id hlocal hlive
+  have hname : (useOperand state condition).handler.name = state.handler.name := by
+    rw [useOperand_handler]
+  rw [hname] at hviol
+  simp only [checkStmt]
+  exact mem_checkStmt_ite_thenExtra (useOperand state condition) _ _ _ hviol
+
+theorem checkStmt_ite_local_linear_dropped_else (state : HandlerCheck) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hlocal : id ∈ branchLocalIds (useOperand state condition)
+      (checkStmts elseBody (useOperand state condition)))
+    (hlive : id ∈ (checkStmts elseBody (useOperand state condition)).linearLive) :
+    Violation.linearDropped state.handler.name id ∈
+      (checkStmt state (.ite condition thenBody elseBody)).violations := by
+  have hviol := mem_branchLinearViolations_dropped
+    (useOperand state condition)
+    (checkStmts elseBody (useOperand state condition)) "else" id hlocal hlive
+  have hname : (useOperand state condition).handler.name = state.handler.name := by
+    rw [useOperand_handler]
+  rw [hname] at hviol
+  simp only [checkStmt]
+  exact mem_checkStmt_ite_elseExtra (useOperand state condition) _ _ _ hviol
+
+theorem checkHandler_ite_local_linear_dropped_then (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt) (id : Nat)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)))
+    (hlive : id ∈ (checkStmts thenBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_of_body_step_violation contract handler pre post
+    (.ite condition thenBody elseBody) _ hbody
+  have hstateHandler : (pre.foldl checkStmt (handlerStart contract handler)).handler = handler := by
+    rw [foldl_checkStmt_handler]
+    simp [handlerStart]
+  have hv := checkStmt_ite_local_linear_dropped_then
+    (pre.foldl checkStmt (handlerStart contract handler)) condition thenBody elseBody id hlocal hlive
+  simpa [hstateHandler] using hv
+
+theorem checkHandler_ite_local_linear_dropped_else (contract : CoreContract) (handler : Handler)
+    (pre post : List Stmt) (condition : Operand) (thenBody elseBody : List Stmt) (id : Nat)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)))
+    (hlive : id ∈ (checkStmts elseBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_of_body_step_violation contract handler pre post
+    (.ite condition thenBody elseBody) _ hbody
+  have hstateHandler : (pre.foldl checkStmt (handlerStart contract handler)).handler = handler := by
+    rw [foldl_checkStmt_handler]
+    simp [handlerStart]
+  have hv := checkStmt_ite_local_linear_dropped_else
+    (pre.foldl checkStmt (handlerStart contract handler)) condition thenBody elseBody id hlocal hlive
+  simpa [hstateHandler] using hv
+
+theorem checkContract_rejects_ite_local_linear_dropped_then (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)))
+    (hlive : id ∈ (checkStmts thenBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_ite_local_linear_dropped_then contract handler pre post condition
+      thenBody elseBody id hbody hlocal hlive)
+
+theorem checkContract_rejects_ite_local_linear_dropped_else (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)))
+    (hlive : id ∈ (checkStmts elseBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_ite_local_linear_dropped_else contract handler pre post condition
+      thenBody elseBody id hbody hlocal hlive)
+
 end CanvasCore

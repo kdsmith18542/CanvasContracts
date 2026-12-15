@@ -272,9 +272,11 @@ signatures never satisfy `--trusted-signers`.
   `unbalancedBranchLinear` (`branchOuterLinearLive`/`_Consumed`,
   `branchLinearViolations`, `checkStmt_ite_unbalanced_then`/`_else`,
   `checkHandler_ite_unbalanced_then`/`_else`,
-  `checkContract_rejects_ite_unbalanced_then`/`_else`). Full checker
-  soundness/completeness (branch-local linear-drop completeness, acceptance
-  soundness) remains future work.
+  `checkContract_rejects_ite_unbalanced_then`/`_else`). Branch-local linear
+  drops are similarly complete via `branchLocalIds`,
+  `mem_branchLinearViolations_dropped`, and
+  `checkStmt`/`checkHandler`/`checkContract_rejects_ite_local_linear_dropped_*`.
+  Full checker acceptance soundness remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

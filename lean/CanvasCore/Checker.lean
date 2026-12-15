@@ -606,13 +606,15 @@ def branchOuterBalanced (state1 branch : HandlerCheck) : Bool :=
   listEqNat (branchOuterLinearLive state1 branch) state1.linearLive &&
     listEqNat (branchOuterLinearConsumed state1 branch) state1.linearConsumed
 
-def branchLinearViolations (state1 branch : HandlerCheck) (label : String) : List Violation :=
+def branchLocalIds (state1 branch : HandlerCheck) : List Nat :=
   let outerIds := branchOuterIds state1
+  (branch.bound.filter (fun entry => !outerIds.contains entry.1)).map
+    (fun entry => entry.1)
+
+def branchLinearViolations (state1 branch : HandlerCheck) (label : String) : List Violation :=
   let newViolations :=
     branch.violations.filter (fun violation => !state1.violations.contains violation)
-  let localIds : List Nat :=
-    (branch.bound.filter (fun entry => !outerIds.contains entry.1)).map
-      (fun entry => entry.1)
+  let localIds := branchLocalIds state1 branch
   let dropped : List Violation :=
     (localIds.filter (fun id => branch.linearLive.contains id)).map
       (fun id => Violation.linearDropped state1.handler.name id)
