@@ -190,12 +190,15 @@ fn unsupported_fixtures_are_refused_with_lowering_reasons() {
         error.contains("cannot migrate graph to CCL"),
         "dormancy_oracle: {error}"
     );
-    for needle in ["cannot represent yet", "DecodeProof", "VerifySignature"] {
-        assert!(
-            error.contains(needle),
-            "dormancy_oracle: expected {needle:?} in {error}"
-        );
-    }
+    assert!(
+        error.contains("cannot represent yet") && error.contains("VerifySignature"),
+        "dormancy_oracle: {error}"
+    );
+    let unsupported = error.split(" (supported nodes:").next().unwrap_or(&error);
+    assert!(
+        !unsupported.contains("DecodeProof"),
+        "DormancyOracle's only unsupported node should be VerifySignature: {error}"
+    );
     eprintln!("refused migration dormancy_oracle: {error}");
 }
 

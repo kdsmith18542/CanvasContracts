@@ -9,8 +9,9 @@
 //! - storage maps with `text` keys and value types `u128`/asset, `text`/
 //!   address, `bool` or `bytes`;
 //! - `Bind` of `UInt`/`Bool`/`Text`/`Bytes` expressions (`CheckedBinOp`,
-//!   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
-//!   `HashSha256`, `StorageGet`, constants);
+//!   `Compare`, `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
+//!   `BlockHeight`, `Now`, `HashSha256`, `StorageGet`, `StorageTake`,
+//!   `AssetMerge`, constants), including `linear: true` binds;
 //! - `PutStorage`, `Emit`, `Revert` and run-time `If`.
 //!
 //! Values live in 24-byte slots in linear memory: the first 16 bytes hold the
@@ -22,7 +23,9 @@
 //! Storage uses the BaaLS `env.baals_storage_*` host functions with
 //! deterministic keys (`<map name> 0x00 <UTF-8 key>`) and value encodings
 //! (16-byte little-endian u128 limbs, one byte for bool, raw bytes for
-//! text/bytes). Amount maps read-modify-write with checked addition; scalar
+//! text/bytes). Amount maps read-modify-write with checked addition;
+//! `StorageTake` subtracts with checked underflow, removes entries that reach
+//! zero through `env.baals_storage_remove` and yields the taken amount; scalar
 //! maps overwrite and return typed defaults when missing.
 //!
 //! Events are emitted through `env.baals_emit_event` with the UTF-8 event name
@@ -43,6 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const HOST_OUT: u32 = 0x100;
 const TEMP_SLOT: u32 = 0x200;
+const TAKE_SLOT: u32 = 0x240;
 const READ_BUF: u32 = 0x10000;
 const READ_BUF_CAP: u32 = 0x8000;
 const KEY_BUF: u32 = 0x18000;
@@ -70,6 +74,7 @@ pub struct CoreWasmModule {
 enum HostFn {
     StorageRead,
     StorageWrite,
+    StorageRemove,
     GetSender,
     GetContractId,
     GetBlockTimestamp,
@@ -84,6 +89,7 @@ impl HostFn {
         match self {
             HostFn::StorageRead => "baals_storage_read",
             HostFn::StorageWrite => "baals_storage_write",
+            HostFn::StorageRemove => "baals_storage_remove",
             HostFn::GetSender => "baals_get_sender",
             HostFn::GetContractId => "baals_get_contract_id",
             HostFn::GetBlockTimestamp => "baals_get_block_timestamp",
@@ -98,6 +104,7 @@ impl HostFn {
         match self {
             HostFn::StorageRead => "$storage_read",
             HostFn::StorageWrite => "$storage_write",
+            HostFn::StorageRemove => "$storage_remove",
             HostFn::GetSender => "$get_sender",
             HostFn::GetContractId => "$get_contract_id",
             HostFn::GetBlockTimestamp => "$get_block_timestamp",
@@ -112,6 +119,7 @@ impl HostFn {
         match self {
             HostFn::StorageRead => "(param i32 i32 i32 i32) (result i32)",
             HostFn::StorageWrite => "(param i32 i32 i32 i32) (result i32)",
+            HostFn::StorageRemove => "(param i32 i32) (result i32)",
             HostFn::GetSender => "(param i32)",
             HostFn::GetContractId => "(param i32)",
             HostFn::GetBlockTimestamp => "(result i64)",
@@ -126,6 +134,7 @@ impl HostFn {
 #[derive(Debug, Clone)]
 struct StorageInfo {
     ty_code: i32,
+    is_amount: bool,
     name_ptr: u32,
     name_len: u32,
 }
@@ -178,6 +187,7 @@ struct Backend<'a> {
     hosts: BTreeSet<HostFn>,
     storage_used: bool,
     compare_used: bool,
+    take_used: bool,
 }
 
 impl<'a> Backend<'a> {
@@ -195,6 +205,7 @@ impl<'a> Backend<'a> {
             hosts: BTreeSet::new(),
             storage_used: false,
             compare_used: false,
+            take_used: false,
         }
     }
 
@@ -329,11 +340,11 @@ impl<'a> Backend<'a> {
                     field.name
                 ));
             }
-            let ty_code = match value.as_ref() {
-                CoreType::UInt { .. } | CoreType::Asset(_) => TAG_UINT,
-                CoreType::Text | CoreType::Address { .. } => TAG_TEXT,
-                CoreType::Bool => TAG_BOOL,
-                CoreType::Bytes => TAG_BYTES,
+            let (ty_code, is_amount) = match value.as_ref() {
+                CoreType::UInt { .. } | CoreType::Asset(_) => (TAG_UINT, true),
+                CoreType::Text | CoreType::Address { .. } => (TAG_TEXT, false),
+                CoreType::Bool => (TAG_BOOL, false),
+                CoreType::Bytes => (TAG_BYTES, false),
                 other => {
                     return self.error(format!(
                         "CoreIR WASM back end does not support storage value type {other:?} (field `{}`)",
@@ -347,6 +358,7 @@ impl<'a> Backend<'a> {
                 field.name,
                 StorageInfo {
                     ty_code,
+                    is_amount,
                     name_ptr,
                     name_len,
                 },
@@ -366,10 +378,7 @@ impl<'a> Backend<'a> {
                 linear,
                 expr,
             } => {
-                if *linear {
-                    return self
-                        .error("CoreIR WASM back end does not support linear asset binds yet");
-                }
+                let _ = linear;
                 if self.slots.contains_key(result) {
                     return self.error(format!("duplicate bind result v{}", result.0));
                 }
@@ -477,12 +486,46 @@ impl<'a> Backend<'a> {
                 self.scan_operand(left)?;
                 self.scan_operand(right)
             }
-            ExprKind::StorageTake { .. } => {
-                self.error("CoreIR WASM back end does not support linear StorageTake yet")
+            ExprKind::StorageTake { map, key, amount } => {
+                let Some(info) = self.storage.get(map) else {
+                    return self.error(format!(
+                        "StorageTake targets undeclared storage map `{map}`"
+                    ));
+                };
+                if !info.is_amount {
+                    return self.error(format!(
+                        "StorageTake requires an amount map (map `{map}` holds non-amount values)"
+                    ));
+                }
+                self.storage_used = true;
+                self.take_used = true;
+                self.hosts.insert(HostFn::StorageRead);
+                self.hosts.insert(HostFn::StorageWrite);
+                self.hosts.insert(HostFn::StorageRemove);
+                self.scan_operand(key)?;
+                self.scan_operand(amount)
             }
-            ExprKind::AssetMint { .. } | ExprKind::AssetMerge { .. } => {
-                self.error("CoreIR WASM back end does not support linear asset expressions yet")
+            ExprKind::AssetMerge {
+                asset,
+                left,
+                right,
+            } => {
+                if !self
+                    .contract
+                    .assets
+                    .iter()
+                    .any(|declaration| declaration.name == *asset)
+                {
+                    return self.error(format!(
+                        "AssetMerge references undeclared asset `{asset}`"
+                    ));
+                }
+                self.scan_operand(left)?;
+                self.scan_operand(right)
             }
+            ExprKind::AssetMint { .. } => self.error(
+                "CoreIR WASM back end does not support linear asset minting (AssetMint) because baals-wasm-v1 exposes no capability host function",
+            ),
         }
     }
 
@@ -556,7 +599,11 @@ impl<'a> Backend<'a> {
             }
             wat.push_str("\")\n");
         }
-        wat.push_str(&wat_helpers(self.storage_used, self.compare_used));
+        wat.push_str(&wat_helpers(
+            self.storage_used,
+            self.compare_used,
+            self.take_used,
+        ));
         wat.push_str(&self.wat_main()?);
         wat.push_str(")\n");
 
@@ -817,11 +864,27 @@ impl<'a> Backend<'a> {
             ExprKind::Param { .. } => {
                 return Err("CoreIR WASM back end does not support Param".to_string())
             }
-            ExprKind::StorageTake { .. } => {
-                return Err("CoreIR WASM back end does not support StorageTake".to_string())
+            ExprKind::StorageTake { map, key, amount } => {
+                let info = self
+                    .storage
+                    .get(map)
+                    .ok_or_else(|| format!("StorageTake targets undeclared map `{map}`"))?;
+                let key_addr = self.operand_addr(key)?;
+                let amount_addr = self.operand_addr(amount)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}call $storage_take\n",
+                    info.name_ptr, info.name_len, key_addr, KEY_BUF, amount_addr
+                ));
             }
-            ExprKind::AssetMint { .. } | ExprKind::AssetMerge { .. } => {
-                return Err("CoreIR WASM back end does not support linear assets".to_string())
+            ExprKind::AssetMerge { left, right, .. } => {
+                let a = self.operand_addr(left)?;
+                let b = self.operand_addr(right)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n{pad}call $u128_add\n"
+                ));
+            }
+            ExprKind::AssetMint { .. } => {
+                return Err("CoreIR WASM back end does not support linear asset minting".to_string())
             }
         }
         Ok(())
@@ -832,7 +895,7 @@ fn align_up(value: u32, align: u32) -> u32 {
     (value + align - 1) & !(align - 1)
 }
 
-fn wat_helpers(storage: bool, compare: bool) -> String {
+fn wat_helpers(storage: bool, compare: bool, take: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         r#"  (func $alloc (param $len i32) (result i32)
@@ -1919,6 +1982,59 @@ fn wat_helpers(storage: bool, compare: bool) -> String {
 "#
         ));
     }
+    if take {
+        out.push_str(&format!(
+            r#"  (func $storage_take (param $dst i32) (param $key_ptr i32) (param $key_len i32) (param $amount_slot i32)
+    local.get $amount_slot
+    i32.load offset=16
+    i32.const {TAG_UINT}
+    i32.ne
+    if
+      unreachable
+    end
+    i32.const {TEMP_SLOT}
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {TAG_UINT}
+    call $storage_get
+    i32.const {TAKE_SLOT}
+    i32.const {TEMP_SLOT}
+    local.get $amount_slot
+    call $u128_sub
+    i32.const {TAKE_SLOT}
+    i64.load
+    i32.const {TAKE_SLOT}
+    i64.load offset=8
+    i64.or
+    i64.eqz
+    if
+      local.get $key_ptr
+      local.get $key_len
+      call $storage_remove
+      if
+        unreachable
+      end
+    else
+      local.get $key_ptr
+      local.get $key_len
+      i32.const {TAKE_SLOT}
+      i32.const 16
+      call $storage_write
+      if
+        unreachable
+      end
+    end
+    local.get $dst
+    local.get $amount_slot
+    i32.const 16
+    call $copy
+    local.get $dst
+    i32.const {TAG_UINT}
+    i32.store offset=16
+  )
+"#
+        ));
+    }
     out
 }
 
@@ -1927,8 +2043,8 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::core::{
-        AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, ExprKind, Handler, Literal,
-        Operand, Param, SendMessage, Stmt, StorageField, ValueId,
+        AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType,
+        ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField, ValueId,
     };
     use crate::wasm::WasmRuntime;
     use sha2::{Digest, Sha256};
@@ -2805,6 +2921,154 @@ mod tests {
     }
 
     #[test]
+    fn storage_take_and_asset_merge_update_amount_maps() {
+        let contract = CoreContract::new("Test")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_storage(vec![map("balances", CoreType::Asset("Coin".to_string()))])
+            .with_handler(handler(vec![
+                constant(0, Literal::UInt(10)),
+                put("balances", "alice", var(0)),
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: Operand::Lit(Literal::Text("alice".to_string())),
+                        amount: Operand::Lit(Literal::UInt(4)),
+                    },
+                },
+                constant(2, Literal::UInt(2)),
+                Stmt::Bind {
+                    result: ValueId(3),
+                    linear: true,
+                    expr: ExprKind::AssetMerge {
+                        asset: "Coin".to_string(),
+                        left: var(1),
+                        right: var(2),
+                    },
+                },
+                put("balances", "bob", var(3)),
+                Stmt::Bind {
+                    result: ValueId(4),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: Operand::Lit(Literal::Text("alice".to_string())),
+                        amount: Operand::Lit(Literal::UInt(6)),
+                    },
+                },
+                put("balances", "carol", var(4)),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(3)],
+                },
+            ]));
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(
+            module.imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string(),
+                "env.baals_storage_remove".to_string(),
+                "env.baals_emit_event".to_string(),
+            ]
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(6));
+        assert!(!result
+            .env_storage
+            .contains_key(b"balances\0alice".as_slice()));
+        for key in ["balances\0bob", "balances\0carol"] {
+            let stored = result.env_storage.get(key.as_bytes()).unwrap();
+            assert_eq!(
+                u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+                6,
+                "{key}"
+            );
+        }
+
+        let partial = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(5)),
+                put("storage", "k", var(0)),
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "storage".to_string(),
+                        key: Operand::Lit(Literal::Text("k".to_string())),
+                        amount: Operand::Lit(Literal::UInt(2)),
+                    },
+                },
+                get(2, "storage", "k"),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(2)],
+                },
+            ],
+        );
+        let result = simulate(&partial).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(3));
+        let stored = result.env_storage.get(b"storage\0k".as_slice()).unwrap();
+        assert_eq!(
+            u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+            3
+        );
+
+        // Taking more than the stored balance traps instead of wrapping.
+        let insufficient = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(5)),
+                put("storage", "k", var(0)),
+                bind(
+                    1,
+                    ExprKind::StorageTake {
+                        map: "storage".to_string(),
+                        key: Operand::Lit(Literal::Text("k".to_string())),
+                        amount: Operand::Lit(Literal::UInt(6)),
+                    },
+                ),
+            ],
+        );
+        assert!(simulate(&insufficient).is_err());
+
+        let scalar_take = contract_with(
+            vec![map("texts", CoreType::Text)],
+            vec![bind(
+                0,
+                ExprKind::StorageTake {
+                    map: "texts".to_string(),
+                    key: Operand::Lit(Literal::Text("k".to_string())),
+                    amount: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        assert!(compile_core_contract(&scalar_take)
+            .unwrap_err()
+            .contains("requires an amount map"));
+
+        let undeclared_merge = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::AssetMerge {
+                    asset: "Coin".to_string(),
+                    left: Operand::Lit(Literal::UInt(1)),
+                    right: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        assert!(compile_core_contract(&undeclared_merge)
+            .unwrap_err()
+            .contains("undeclared asset"));
+    }
+
+    #[test]
     fn unsupported_coreir_forms_are_refused_with_reasons() {
         let base = || CoreContract::new("Test").with_handler(handler(vec![]));
 
@@ -2854,35 +3118,6 @@ mod tests {
         assert!(compile_core_contract(&set_state)
             .unwrap_err()
             .contains("SetState"));
-
-        let linear = contract_with(
-            vec![map("storage", CoreType::UInt { bits: 128 })],
-            vec![Stmt::Bind {
-                result: ValueId(0),
-                linear: true,
-                expr: ExprKind::Const {
-                    value: Literal::UInt(1),
-                },
-            }],
-        );
-        assert!(compile_core_contract(&linear)
-            .unwrap_err()
-            .contains("linear asset binds"));
-
-        let take = contract_with(
-            vec![map("storage", CoreType::UInt { bits: 128 })],
-            vec![bind(
-                0,
-                ExprKind::StorageTake {
-                    map: "storage".to_string(),
-                    key: Operand::Lit(Literal::Text("k".to_string())),
-                    amount: Operand::Lit(Literal::UInt(1)),
-                },
-            )],
-        );
-        assert!(compile_core_contract(&take)
-            .unwrap_err()
-            .contains("StorageTake"));
 
         let mint = contract_with(
             vec![],

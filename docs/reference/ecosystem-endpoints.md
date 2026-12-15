@@ -59,8 +59,8 @@ and tooling.
 | ChronoNode API key env var | `CHRONONODE_API_KEY` (sent as `X-API-Key` by `archive submit`) |
 | Canvas Contracts config | `config.toml` `[baals] node_url = "http://localhost:18080"` |
 | Canvas Contracts env override | `CANVAS_BAALS_NODE_URL` |
-| Canvas Contracts ChronoNode config | `config.toml` `[chrononode] api_url = "https://chrono.resurge.cc"` (unset falls back to `baals.node_url`) |
-| Canvas Contracts ChronoNode env override | `CANVAS_CHRONONODE_URL` |
+| Canvas Contracts ChronoNode config | `config.toml` `[chrononode] api_url = "https://chrono.resurge.cc"` (library client falls back to `baals.node_url`; `archive submit` requires the flag, env, or this key) |
+| Canvas Contracts ChronoNode env override | `CANVAS_CHRONONODE_URL` (preferred over `[chrononode] api_url`; `archive submit` also accepts `--chrononode-url` first) |
 | Mock BaaLS (explicit only) | `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Mock ChronoNode (explicit only) | `chrononode.api_url = "mock"` / `CANVAS_CHRONONODE_URL=mock` (or legacy `baals.node_url = "mock"`) |
 
@@ -72,13 +72,15 @@ canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json
   --key deployer.key --trusted-signers keys/signer.json
 # (set [baals] node_url = "https://baals.resurge.cc" or CANVAS_BAALS_NODE_URL)
 
-# archive a bundle with the canonical live ChronoNode API
+# archive a bundle with the canonical live ChronoNode API (explicit flag)
 canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst \
   --chrononode-url https://chrono.resurge.cc \
   --manifest dist/contracts/StorageRW/canvas.contract.json
 
-# point the library ChronoNode client at the live testnet too
+# point both the library ChronoNode client and archive submit at the live testnet
 export CANVAS_CHRONONODE_URL=https://chrono.resurge.cc
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst \
+  --manifest dist/contracts/StorageRW/canvas.contract.json
 ```
 
 ## Verification

@@ -59,6 +59,12 @@ All fallible APIs return `CanvasResult<T>` = `Result<T, CanvasError>`.
   port type, required input and reachability checks.
 - `Compiler::compile(&VisualGraph) -> CanvasResult<CompilationResult>` — Graph IR
   → AST → `baals-wasm-v1` WASM via `wasm-encoder`, validated with wasmtime.
+- `Compiler::compile_with_coreir(&VisualGraph) -> CanvasResult<CompilationResult>` —
+  uses `core::graph_lowering::lower_graph` + `core::wasm_backend::compile_core_contract`
+  when the graph lowers to CoreIR (`metadata.backend = "coreir"`,
+  `metadata.core_ir_hash`), and falls back to `compile` for graphs outside the
+  lowering subset (`metadata.backend = "legacy"`). The CLI `compile` command
+  uses this selection.
 - `GraphExecutor::new(NodeRegistry)` and
   `GraphExecutor::execute(&VisualGraph, ExecutionContext) -> CanvasResult<(ExecutionTrace, ExecutionContext)>`
   — toposort data-flow simulation used by `simulate --graph`.
@@ -67,10 +73,11 @@ All fallible APIs return `CanvasResult<T>` = `Result<T, CanvasError>`.
 i64 descriptors `(ptr << 32) | len` pointing at data segments (static
 properties) or other byte outputs. `DecodeProof` folds its constant
 `proof_json` property into `chain_id`, `address` and `dormant_since_block`
-output expressions. Graphs using nodes without a BaaLS host function
-(ChronoNode, Resurgence, CallContract, TransferValue, dynamic `proof_json`)
-fail `compile` with a message naming the unsupported import; they still
-execute through `GraphExecutor`.
+output expressions (both in the legacy compiler and as CoreIR `Const` binds in
+graph lowering; connected/dynamic proof JSON is refused). Graphs using nodes
+without a BaaLS host function (ChronoNode, Resurgence, CallContract,
+TransferValue, dynamic `proof_json`) fail the legacy path with a message naming
+the unsupported import; they still execute through `GraphExecutor`.
 
 ## WASM Runtime (`canvas_contracts::wasm`)
 
@@ -171,7 +178,11 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
 - HTTP endpoints: `/api/v1/auth/token`, `/api/v1/contracts/deploy`,
   `/api/v1/contracts/invoke`, `/api/v1/contracts/{id}/state`,
   `/api/v1/proofs/contract/{id}/storage/{key}`,
-  `/api/v1/transactions/{hash}/finality`, `/api/v1/blocks/{n}`.
+  `/api/v1/transactions/{hash}/finality`, `/api/v1/blocks/{n}`. All read
+  endpoints fail on non-2xx responses with the node's `error` message;
+  `get_block_info` keeps the node's hex block hash verbatim and extracts
+  transaction hashes from both object entries (`{"hash": ...}`) and string
+  entries.
 
 ## ChronoNode Client (`canvas_contracts::chrononode` & `adapter`)
 
@@ -181,6 +192,10 @@ See [Node Packs](../reference/node-packs.md) for formats and rules.
   `content_hash`, optional `checkpoint_id`. `submit_artifact_bundle_with_api_key`
   takes the key explicitly.
 - `validate_content_hash_format(&str)` — `sha256:<64 hex>`.
+- `resolve_archive_chrononode_url(cli_url, config_url, env_url) -> CanvasResult<String>`
+  — CLI `archive submit` URL resolution: explicit `--chrononode-url`, then
+  `CANVAS_CHRONONODE_URL`, then `config.chrononode.api_url`; errors when none
+  is set and rejects `"mock"` for archive uploads.
 - `adapter::{LedgerAdapter, BaaLSAdapter, ChronoNodeClient, MockChronoNodeClient,
   HttpChronoNodeClient}` — chain adapter / history query interfaces.
 

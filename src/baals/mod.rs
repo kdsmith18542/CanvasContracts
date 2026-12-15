@@ -536,13 +536,12 @@ impl BaalsClient for HttpBaalsClient {
     }
 
     fn get_contract_state(&self, contract_address: &str) -> CanvasResult<ContractState> {
-        let resp: serde_json::Value = self
+        let response = self
             .client
             .get(self.url(&format!("/api/v1/contracts/{}/state", contract_address)))
             .send()
-            .map_err(|e| CanvasError::Baals(format!("State request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("State response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("State request failed: {}", e)))?;
+        let resp = read_json_response(response, "State")?;
 
         let storage_list = resp
             .get("storage")
@@ -569,16 +568,15 @@ impl BaalsClient for HttpBaalsClient {
 
     fn read_storage(&self, contract_address: &str, key: &str) -> CanvasResult<serde_json::Value> {
         let key_hex = hex::encode(key);
-        let resp: serde_json::Value = self
+        let response = self
             .client
             .get(self.url(&format!(
                 "/api/v1/proofs/contract/{}/storage/{}",
                 contract_address, key_hex
             )))
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Storage read failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Storage response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Storage read failed: {}", e)))?;
+        let resp = read_json_response(response, "Storage read")?;
 
         let value_hex = resp.get("value_hex").and_then(|v| v.as_str()).unwrap_or("");
         let value_bytes = hex::decode(value_hex).unwrap_or_default();
@@ -588,16 +586,15 @@ impl BaalsClient for HttpBaalsClient {
     }
 
     fn get_transaction_status(&self, transaction_hash: &str) -> CanvasResult<TransactionStatus> {
-        let resp: serde_json::Value = self
+        let response = self
             .client
             .get(self.url(&format!(
                 "/api/v1/transactions/{}/finality",
                 transaction_hash
             )))
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Tx status request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Tx status response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Tx status request failed: {}", e)))?;
+        let resp = read_json_response(response, "Tx status")?;
 
         let finality = resp.get("finality").unwrap_or(&resp);
         let status_str = finality
@@ -628,18 +625,19 @@ impl BaalsClient for HttpBaalsClient {
     }
 
     fn get_block_info(&self, block_number: u64) -> CanvasResult<BlockInfo> {
-        let resp: serde_json::Value = self
+        let response = self
             .client
             .get(self.url(&format!("/api/v1/blocks/{}", block_number)))
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Block request failed: {}", e)))?
-            .json()
-            .map_err(|e| CanvasError::Baals(format!("Block response parse failed: {}", e)))?;
+            .map_err(|e| CanvasError::Baals(format!("Block request failed: {}", e)))?;
+        let resp = read_json_response(response, "Block")?;
 
+        // BaaLS returns the block hash already hex-encoded; keep it verbatim
+        // instead of hex-encoding the string a second time.
         let hash = resp
             .get("hash")
             .and_then(|h| h.as_str())
-            .map(hex::encode)
+            .map(str::to_string)
             .unwrap_or_default();
         let timestamp = resp.get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
         let txs = resp
@@ -647,7 +645,13 @@ impl BaalsClient for HttpBaalsClient {
             .and_then(|t| t.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                    .filter_map(|t| {
+                        t.as_str().map(str::to_string).or_else(|| {
+                            t.get("hash")
+                                .and_then(|hash| hash.as_str())
+                                .map(str::to_string)
+                        })
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -929,6 +933,154 @@ mod tests {
         assert!(!mgr.is_local_node_running());
         assert!(mgr.initialize().is_ok());
         assert!(mgr.shutdown().is_ok());
+    }
+
+    /// Serves one HTTP response for a single GET request and returns the raw
+    /// request along with the base URL.
+    fn one_shot_get_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_line,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            request
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn test_http_get_endpoints_report_http_errors() {
+        let mut config = Config::default();
+
+        let (url, handle) = one_shot_get_server("404 Not Found", r#"{"error":"contract missing"}"#);
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let error = client.get_contract_state("cid").unwrap_err().to_string();
+        assert!(
+            error.contains("HTTP 404") && error.contains("contract missing"),
+            "{error}"
+        );
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /api/v1/contracts/cid/state "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_get_server("400 Bad Request", r#"{"error":"bad key"}"#);
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let error = client.read_storage("cid", "key").unwrap_err().to_string();
+        assert!(
+            error.contains("HTTP 400") && error.contains("bad key"),
+            "{error}"
+        );
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /api/v1/proofs/contract/cid/storage/6b6579 "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_get_server(
+            "500 Internal Server Error",
+            r#"{"error":"tx backend down"}"#,
+        );
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let error = client
+            .get_transaction_status("txhash")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("HTTP 500") && error.contains("tx backend down"),
+            "{error}"
+        );
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /api/v1/transactions/txhash/finality "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_get_server("404 Not Found", r#"{"error":"missing"}"#);
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let error = client.get_block_info(7).unwrap_err().to_string();
+        assert!(
+            error.contains("HTTP 404") && error.contains("missing"),
+            "{error}"
+        );
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /api/v1/blocks/7 "), "{request}");
+    }
+
+    #[test]
+    fn test_http_get_endpoints_parse_success_responses() {
+        let mut config = Config::default();
+
+        let block_hash = "ab".repeat(32);
+        let block_body = Box::leak(
+            format!(
+                r#"{{"hash":"{}","number":42,"timestamp":1700000000,"transactions":[{{"hash":"tx-a"}},{{"hash":"tx-b"}},"tx-c"]}}"#,
+                block_hash
+            )
+            .into_boxed_str(),
+        );
+        let (url, handle) = one_shot_get_server("200 OK", block_body);
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let block = client.get_block_info(42).unwrap();
+        assert_eq!(block.number, 42);
+        assert_eq!(block.hash, block_hash, "hash must not be hex-encoded twice");
+        assert_eq!(block.timestamp, 1_700_000_000);
+        assert_eq!(block.transactions, vec!["tx-a", "tx-b", "tx-c"]);
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /api/v1/blocks/42 "), "{request}");
+
+        let (url, handle) = one_shot_get_server(
+            "200 OK",
+            r#"{"storage":[{"key":"6b6579","value":"76616c7565"}]}"#,
+        );
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let state = client.get_contract_state("cid").unwrap();
+        assert_eq!(
+            state.storage.get("6b6579"),
+            Some(&serde_json::json!("76616c7565"))
+        );
+        let _ = handle.join().unwrap();
+
+        let (url, handle) = one_shot_get_server("200 OK", r#"{"value_hex":"68656c6c6f"}"#);
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        assert_eq!(
+            client.read_storage("cid", "key").unwrap(),
+            serde_json::json!("hello")
+        );
+        let _ = handle.join().unwrap();
+
+        let (url, handle) = one_shot_get_server(
+            "200 OK",
+            r#"{"finality":{"status":"Success","block_height":12,"confirmations":3}}"#,
+        );
+        config.baals.node_url = url;
+        let client = HttpBaalsClient::new(&config).unwrap();
+        let status = client.get_transaction_status("txhash").unwrap();
+        assert_eq!(status.status, TransactionState::Confirmed);
+        assert_eq!(status.block_number, 12);
+        assert_eq!(status.confirmations, 3);
+        let _ = handle.join().unwrap();
     }
 
     #[test]

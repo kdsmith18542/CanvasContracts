@@ -336,10 +336,16 @@ fn lowering_error(graph: &VisualGraph) -> String {
 fn fixtures_coreir_v1_cannot_express_are_refused_with_reasons() {
     let dormancy = lowering_error(&load_fixture("dormancy_oracle"));
     assert!(
-        dormancy.contains("cannot represent yet")
-            && dormancy.contains("DecodeProof")
-            && dormancy.contains("VerifySignature"),
+        dormancy.contains("cannot represent yet") && dormancy.contains("VerifySignature"),
         "{dormancy}"
+    );
+    let unsupported = dormancy
+        .split(" (supported nodes:")
+        .next()
+        .unwrap_or(&dormancy);
+    assert!(
+        !unsupported.contains("DecodeProof"),
+        "DecodeProof is supported now: {dormancy}"
     );
 }
 
@@ -2835,6 +2841,273 @@ fn hash_sha256_lowers_to_digest_bytes_and_ccl() {
     let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
     assert_eq!(tree.canonical_text(), migrated.text);
     assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+const DORMANCY_PROOF_JSON: &str = r#"{"version":"chrononode:dormancy:v1","chain_id":"bitcoin-light","address":"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa","dormant_since_block":800000,"current_block":900000,"threshold_blocks":100000}"#;
+
+fn decode_proof_node(id: Uuid) -> VisualNode {
+    flow_node(id, "DecodeProof")
+        .with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("proof_json", "Proof JSON", ValueType::String),
+        ])
+        .with_outputs(vec![
+            Port::new("flow_out", "Flow Out", ValueType::Flow),
+            Port::new("chain_id", "Chain ID", ValueType::String),
+            Port::new("address", "Address", ValueType::String),
+            Port::new(
+                "dormant_since_block",
+                "Dormant Since Block",
+                ValueType::Integer,
+            ),
+        ])
+        .with_property("proof_json", serde_json::json!(DORMANCY_PROOF_JSON))
+}
+
+#[test]
+fn decode_proof_constant_proof_json_lowers_faithfully() {
+    // Text outputs: Start -> DecodeProof -> WriteStorage(chain_id/address) -> End
+    let mut text_graph = VisualGraph::new("DecodeProof Text");
+    let start = Uuid::new_v4();
+    let decode = Uuid::new_v4();
+    let write_chain = Uuid::new_v4();
+    let write_address = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    let write_node = |id: Uuid, key: &str| {
+        flow_node(id, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!(key))
+    };
+    text_graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    text_graph.add_node(decode_proof_node(decode));
+    text_graph.add_node(write_node(write_chain, "chain"));
+    text_graph.add_node(write_node(write_address, "address"));
+    text_graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut text_graph, start, "flow_out", decode, "flow_in");
+    connect(&mut text_graph, decode, "flow_out", write_chain, "flow_in");
+    connect(&mut text_graph, decode, "chain_id", write_chain, "value");
+    connect(
+        &mut text_graph,
+        write_chain,
+        "flow_out",
+        write_address,
+        "flow_in",
+    );
+    connect(&mut text_graph, decode, "address", write_address, "value");
+    connect(&mut text_graph, write_address, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("decode_proof_text", &text_graph);
+    let lowered = lower_graph(&text_graph).unwrap();
+    assert_eq!(
+        lowered.contract.handlers[0].body,
+        vec![
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::Text("bitcoin-light".to_string()),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::Text("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string()),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(2),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::UInt(800000),
+                },
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: Operand::Lit(Literal::Text("chain".to_string())),
+                value: var(0),
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: Operand::Lit(Literal::Text("address".to_string())),
+                value: var(1),
+            },
+        ]
+    );
+    assert!(lowered.notes.iter().any(|note| note.contains("DecodeProof")
+        && note.contains("folded constant `proof_json`")
+        && note.contains("host function")));
+
+    // Uint output: Start -> DecodeProof -> Add(dormant_since_block, 1) -> End
+    let mut uint_graph = VisualGraph::new("DecodeProof Uint");
+    let start = Uuid::new_v4();
+    let decode = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    uint_graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    uint_graph.add_node(decode_proof_node(decode));
+    uint_graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer).required(),
+                Port::new("b", "B", ValueType::Integer).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("b", serde_json::json!(1)),
+    );
+    uint_graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut uint_graph, start, "flow_out", decode, "flow_in");
+    connect(&mut uint_graph, decode, "flow_out", add, "flow_in");
+    connect(&mut uint_graph, decode, "dormant_since_block", add, "a");
+    connect(&mut uint_graph, add, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("decode_proof_uint", &uint_graph);
+    let lowered = lower_graph(&uint_graph).unwrap();
+    assert_eq!(
+        lowered.contract.handlers[0].body,
+        vec![
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::Text("bitcoin-light".to_string()),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::Text("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string()),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(2),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::UInt(800000),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(3),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: var(2),
+                    right: Operand::Lit(Literal::UInt(1)),
+                },
+            },
+            Stmt::Emit {
+                event: RESULT_EVENT.to_string(),
+                data: vec![var(3)],
+            },
+        ]
+    );
+}
+
+#[test]
+fn decode_proof_refuses_connected_or_invalid_proof_json() {
+    // Connected proof_json.
+    let mut graph = VisualGraph::new("DecodeProof Connected");
+    let start = Uuid::new_v4();
+    let sender = Uuid::new_v4();
+    let decode = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(flow_node(sender, "GetSender").with_outputs(vec![
+        Port::new("flow_out", "Flow Out", ValueType::Flow),
+        Port::new("sender", "Sender", ValueType::String),
+    ]));
+    graph.add_node(decode_proof_node(decode));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", sender, "flow_in");
+    connect(&mut graph, sender, "flow_out", decode, "flow_in");
+    connect(&mut graph, sender, "sender", decode, "proof_json");
+    connect(&mut graph, decode, "flow_out", end, "flow_in");
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`proof_json` is connected")
+            && error.contains("constant string `proof_json` property"),
+        "{error}"
+    );
+
+    // Missing property and non-string property.
+    let missing = lowering_error(&single_node_graph("DecodeProof", |node| node));
+    assert!(
+        missing.contains("missing string `proof_json` property"),
+        "{missing}"
+    );
+    let non_string = lowering_error(&single_node_graph("DecodeProof", |node| {
+        node.with_property("proof_json", serde_json::json!(7))
+    }));
+    assert!(
+        non_string.contains("missing string `proof_json` property"),
+        "{non_string}"
+    );
+
+    // Malformed JSON and payloads missing required DormancyProof fields.
+    for (proof_json, expected) in [
+        ("{not-json", "Invalid proof JSON"),
+        ("[]", "Proof JSON must be an object"),
+        (r#"{"address":"a","dormant_since_block":1}"#, "chain_id"),
+        (r#"{"chain_id":"c","dormant_since_block":1}"#, "address"),
+        (r#"{"chain_id":"c","address":"a"}"#, "dormant_since_block"),
+    ] {
+        let graph = single_node_graph("DecodeProof", |node| {
+            node.with_property("proof_json", serde_json::json!(proof_json))
+        });
+        let error = lowering_error(&graph);
+        assert!(
+            error.contains("DecodeProof node") && error.contains(expected),
+            "proof_json {proof_json:?}: {error}"
+        );
+    }
 }
 
 #[test]

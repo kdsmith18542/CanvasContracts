@@ -85,6 +85,38 @@ pub fn submit_artifact_bundle_with_api_key(
     })
 }
 
+/// Resolve the ChronoNode base URL for `archive submit`.
+///
+/// Precedence: the explicit CLI flag, `CANVAS_CHRONONODE_URL`, then the
+/// configured `chrononode.api_url`. Unlike the read-only ChronoNode client,
+/// archive submit does not fall back to `baals.node_url`; an error is returned
+/// when no URL is configured.
+pub fn resolve_archive_chrononode_url(
+    cli_url: Option<&str>,
+    config_url: Option<&str>,
+    env_url: Option<&str>,
+) -> CanvasResult<String> {
+    let candidates = [cli_url, env_url, config_url];
+    let url = candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|url| !url.is_empty())
+        .ok_or_else(|| {
+            CanvasError::Config(
+                "No ChronoNode URL configured: pass --chrononode-url, set CANVAS_CHRONONODE_URL, or set chrononode.api_url"
+                    .to_string(),
+            )
+        })?;
+    if url.eq_ignore_ascii_case("mock") {
+        return Err(CanvasError::Config(
+            "ChronoNode URL \"mock\" is only supported by the ChronoNode client; archive submit requires a real endpoint"
+                .to_string(),
+        ));
+    }
+    Ok(url.to_string())
+}
+
 pub fn validate_content_hash_format(content_hash: &str) -> CanvasResult<()> {
     if !content_hash.starts_with("sha256:") {
         return Err(CanvasError::Validation(format!(
@@ -187,6 +219,49 @@ mod tests {
         submit_artifact_bundle_with_api_key(tmp.path(), &url, None).unwrap();
         let request = handle.join().unwrap();
         assert!(!request.to_ascii_lowercase().contains("x-api-key:"));
+    }
+
+    #[test]
+    fn archive_chrononode_url_resolution_prefers_cli_then_env_then_config() {
+        assert_eq!(
+            resolve_archive_chrononode_url(
+                Some(" https://cli.resurge.cc "),
+                Some("https://config.resurge.cc"),
+                Some("https://env.resurge.cc"),
+            )
+            .unwrap(),
+            "https://cli.resurge.cc"
+        );
+        assert_eq!(
+            resolve_archive_chrononode_url(
+                None,
+                Some("https://config.resurge.cc"),
+                Some(" https://env.resurge.cc "),
+            )
+            .unwrap(),
+            "https://env.resurge.cc"
+        );
+        assert_eq!(
+            resolve_archive_chrononode_url(None, Some("https://config.resurge.cc"), None).unwrap(),
+            "https://config.resurge.cc"
+        );
+        // Blank values are ignored rather than shadowing a lower-precedence source.
+        assert_eq!(
+            resolve_archive_chrononode_url(
+                Some("  "),
+                Some("https://config.resurge.cc"),
+                Some(""),
+            )
+            .unwrap(),
+            "https://config.resurge.cc"
+        );
+
+        let missing = resolve_archive_chrononode_url(None, None, None).unwrap_err();
+        assert!(missing.to_string().contains("No ChronoNode URL configured"));
+        assert!(resolve_archive_chrononode_url(None, None, Some("mock"))
+            .unwrap_err()
+            .to_string()
+            .contains("only supported by the ChronoNode client"));
     }
 
     #[test]

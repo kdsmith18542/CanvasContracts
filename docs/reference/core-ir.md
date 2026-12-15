@@ -254,15 +254,18 @@ supported subset is the shape graph lowering emits today:
 - `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare`
   (equality across supported types; ordering on matching `uint`/`text`),
   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
-  `HashSha256` and `StorageGet`, plus `PutStorage`, `Emit`, `Revert` and
-  run-time `If`.
+  `HashSha256`, `StorageGet`, `StorageTake` and `AssetMerge` (checked addition
+  for a declared asset), including `linear: true` binds, plus `PutStorage`,
+  `Emit`, `Revert` and run-time `If`.
 
 Values live in 24-byte slots in linear memory (16-byte payload plus tag:
 `1` bool, `2` uint, `4` text, `5` bytes). u128 values use two little-endian
 i64 limbs; checked arithmetic traps on overflow, underflow, division by zero
 and type mismatches. Storage uses the `env.baals_storage_*` host functions with
 keys `<map name> 0x00 <UTF-8 key>`. Amount maps read-modify-write with checked
-addition; scalar maps overwrite and return typed defaults when missing. Values
+addition; `StorageTake` subtracts with checked underflow, deletes the key with
+`env.baals_storage_remove` when the remaining balance is zero, and yields the
+taken amount; scalar maps overwrite and return typed defaults when missing. Values
 encode as 16-byte little-endian u128, one byte bool, or raw text/bytes. Events
 use the UTF-8 event name as topic and tag-prefixed operands as data (`tag`,
 then 16 bytes uint, 1 byte bool, or a 4-byte little-endian length followed by
@@ -273,13 +276,13 @@ so the runtime observes the recorded reason instead of a trap.
 or bool low limb (otherwise `0`) as an 8-byte little-endian i64 at offset 0 and
 returns `8`. Address reads (`CallerAddress`/`ContractId`) hex-encode the 32
 bytes written by the host into 64-character text. Unsupported CoreIR forms
-(parameters, linear binds/`StorageTake`/`AssetMint`/`AssetMerge`, `SetState`,
-multiple handlers, non-`anyone` guards, typestate, sends, non-text map keys,
-`max_entries`, unit/int literals) are refused with reasons. The
+(parameters, `AssetMint`, `SetState`, multiple handlers, non-`anyone` guards,
+typestate, sends, non-text map keys, `max_entries`, unit/int literals) are
+refused with reasons. The
 module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
 memory cap. Unit tests run compiled modules through wasmtime for arithmetic,
-typed storage, branches, logic, environment reads, hashing, events, revert and
-refusal cases.
+typed storage (including linear `StorageTake`/`AssetMerge`), branches, logic,
+environment reads, hashing, events, revert and refusal cases.
 
 ### Artifact build integration
 
@@ -321,6 +324,22 @@ refusal cases.
 sidecar/hash binding and checker binary hash, `not_lowerable` reporting,
 tamper/missing/foreign-hash rejections, built WASM execution and the CLI
 build/verify flow.
+
+### CLI compile integration
+
+`Compiler::compile_with_coreir` and the CLI `compile` command use the same
+selection: graphs that lower with `graph_lowering::lower_graph` are compiled by
+the CoreIR WASM back end (the result metadata records `backend = "coreir"` and
+`core_ir_hash`), while graphs outside the lowering subset fall back to the
+legacy graph → AST → WASM pipeline (`backend = "legacy"`). A graph that lowers
+but uses a CoreIR form the WASM back end refuses fails with the back-end
+reason, matching `artifact build`. Constant `DecodeProof` nodes lower to
+CoreIR `Const` binds for `chain_id`/`address` (text) and `dormant_since_block`
+(`u128`), so graphs using only supported nodes around a constant proof can be
+compiled through the CoreIR path. `tests/compiler_coreir_tests.rs` checks that
+`storage_rw` compiles byte-identically to the CoreIR back end via both the
+library helper and the CLI, and that `dormancy_oracle` (still refused on
+`VerifySignature`) keeps the legacy fallback.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};

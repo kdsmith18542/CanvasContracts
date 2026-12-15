@@ -51,7 +51,10 @@ pub use artifact::{
     SignatureStatus, TrustedSigners, CORE_CHECK_SCHEMA,
 };
 pub use baals::{create_client, sign_payload, BaalsClient, MockBaalsClient};
-pub use chrononode::{submit_artifact_bundle, validate_content_hash_format, ArchiveSubmitResult};
+pub use chrononode::{
+    resolve_archive_chrononode_url, submit_artifact_bundle, validate_content_hash_format,
+    ArchiveSubmitResult,
+};
 /// Re-export commonly used types
 pub use compiler::Compiler;
 pub use debugger::{DebugConfig, DebugSession, DebuggerUtils};

@@ -9,7 +9,8 @@
 //! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
 //! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
 //! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
-//! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `EmitEvent`, `Revert`,
+//! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `DecodeProof` (constant
+//! `proof_json` property folded at compile time), `EmitEvent`, `Revert`,
 //! `CallContract` and `TransferValue`. The whole graph becomes one handler
 //! `main` with `by anyone`, no parameters and no typestate:
 //!
@@ -73,6 +74,7 @@ const SUPPORTED_NODES: &[&str] = &[
     "GetBlockHeight",
     "GetBlockTimestamp",
     "HashSha256",
+    "DecodeProof",
     "EmitEvent",
     "Revert",
     "CallContract",
@@ -695,6 +697,65 @@ impl Lowerer<'_> {
                 self.flow.insert((node.id, "flow_out".to_string()), true);
                 self.notes.push(format!(
                     "HashSha256 node `{}` lowered to ExprKind::HashSha256 returning a 32-byte digest in Bytes (GraphExecutor returns the same digest as a lowercase hex string)",
+                    node.id
+                ));
+            }
+            "DecodeProof" => {
+                if let Some(conn) = self.incoming(node.id, "proof_json") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `proof_json` is connected to node `{}` output `{}`; only a constant string `proof_json` property is supported at compile time",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                let proof_json = node
+                    .properties
+                    .get("proof_json")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: missing string `proof_json` property (DormancyProof JSON)",
+                            label
+                        ))
+                    })?;
+                let proof = crate::proof::parse_dormancy_proof_node(proof_json)
+                    .map_err(|error| GraphLoweringError::new(format!("{label}: {error}")))?;
+                let chain_id = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::Text(proof.chain_id),
+                    },
+                );
+                self.values
+                    .insert((node.id, "chain_id".to_string()), chain_id);
+                self.value_types
+                    .insert((node.id, "chain_id".to_string()), CoreType::Text);
+                let address = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::Text(proof.address),
+                    },
+                );
+                self.values
+                    .insert((node.id, "address".to_string()), address);
+                self.value_types
+                    .insert((node.id, "address".to_string()), CoreType::Text);
+                let dormant_since_block = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(proof.dormant_since_block as u128),
+                    },
+                );
+                self.values.insert(
+                    (node.id, "dormant_since_block".to_string()),
+                    dormant_since_block,
+                );
+                self.value_types.insert(
+                    (node.id, "dormant_since_block".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "DecodeProof node `{}` folded constant `proof_json` at compile time into `chain_id`/`address` text constants and a `dormant_since_block` u128 constant (runtime proof JSON decoding needs a BaaLS host function)",
                     node.id
                 ));
             }

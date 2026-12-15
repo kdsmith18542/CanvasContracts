@@ -17,9 +17,11 @@ use canvas_contracts::{
         TrustedSigners,
     },
     ccl::{graph_to_ccl, parse_contract},
-    chrononode::{submit_artifact_bundle, validate_content_hash_format},
+    chrononode::{
+        resolve_archive_chrononode_url, submit_artifact_bundle, validate_content_hash_format,
+    },
     compiler::{Compiler, GraphExecutor},
-    config::ConfigManager,
+    config::{Config, ConfigManager},
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
@@ -404,9 +406,9 @@ enum ArchiveCommands {
         /// Bundle file path (e.g. .canvasbundle.tar.zst)
         #[arg(short, long)]
         bundle: String,
-        /// ChronoNode base URL
+        /// ChronoNode base URL (defaults to CANVAS_CHRONONODE_URL or chrononode.api_url)
         #[arg(short = 'u', long)]
-        chrononode_url: String,
+        chrononode_url: Option<String>,
         /// Optional manifest to update with archive pointer fields
         #[arg(short, long)]
         manifest: Option<String>,
@@ -547,7 +549,12 @@ fn main() -> CanvasResult<()> {
                 chrononode_url,
                 manifest,
             } => {
-                archive_submit(bundle, chrononode_url, manifest.as_deref())?;
+                archive_submit(
+                    bundle,
+                    chrononode_url.as_deref(),
+                    manifest.as_deref(),
+                    config_manager.config(),
+                )?;
             }
             ArchiveCommands::Verify { content_hash } => {
                 archive_verify(content_hash)?;
@@ -1198,8 +1205,19 @@ fn wit_validate(wit: &str) -> CanvasResult<()> {
     Ok(())
 }
 
-fn archive_submit(bundle: &str, chrononode_url: &str, manifest: Option<&str>) -> CanvasResult<()> {
-    let result = submit_artifact_bundle(std::path::Path::new(bundle), chrononode_url)?;
+fn archive_submit(
+    bundle: &str,
+    chrononode_url: Option<&str>,
+    manifest: Option<&str>,
+    config: &Config,
+) -> CanvasResult<()> {
+    let env_url = std::env::var("CANVAS_CHRONONODE_URL").ok();
+    let chrononode_url = resolve_archive_chrononode_url(
+        chrononode_url,
+        config.chrononode.api_url.as_deref(),
+        env_url.as_deref(),
+    )?;
+    let result = submit_artifact_bundle(std::path::Path::new(bundle), &chrononode_url)?;
     info!("Archive submit successful");
     info!("Storage pointer: {}", result.storage_pointer);
     info!("Content hash: {}", result.content_hash);
@@ -1277,8 +1295,8 @@ fn compile_contract(
         )));
     }
 
-    // Compile the graph
-    let result = compiler.compile(&graph)?;
+    // Compile the graph (CoreIR back end when lowerable, legacy fallback otherwise)
+    let result = compiler.compile_with_coreir(&graph)?;
 
     // Write WASM output
     std::fs::write(output_path, &result.wasm_bytes).map_err(CanvasError::Io)?;

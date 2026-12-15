@@ -165,12 +165,21 @@ signatures never satisfy `--trusted-signers`.
   `tls::blocking_client()` / `tls::async_client()`) so HTTPS gets hybrid
   X25519MLKEM768 key exchange.
 - **ChronoNode API key**: `archive submit` reads `CHRONONODE_API_KEY` and sends
-  it as `X-API-Key` when non-empty. The library `ChronoNodeClient` takes an
-  explicit API key for `get_dormancy_proof`; `HttpChronoNodeClient` reports
-  non-2xx responses as errors and posts `/v1/proofs/verify` as
-  `{ "proof_json": <proof> }`. `create_chrononode_client` uses
-  `[chrononode] api_url` / `CANVAS_CHRONONODE_URL` when set, falling back to
-  `baals.node_url` for legacy configs; `"mock"` is explicit.
+  it as `X-API-Key` when non-empty. Its URL is optional on the CLI and resolves
+  `--chrononode-url` > `CANVAS_CHRONONODE_URL` > `[chrononode] api_url`
+  (`resolve_archive_chrononode_url`), erroring when absent and rejecting
+  `"mock"`; it never falls back to `baals.node_url`. The library
+  `ChronoNodeClient` takes an explicit API key for `get_dormancy_proof`;
+  `HttpChronoNodeClient` reports non-2xx responses as errors and posts
+  `/v1/proofs/verify` as `{ "proof_json": <proof> }`. `create_chrononode_client`
+  uses `[chrononode] api_url` / `CANVAS_CHRONONODE_URL` when set, falling back
+  to `baals.node_url` for legacy configs; `"mock"` is explicit.
+- **BaaLS HTTP client**: `get_contract_state`, `read_storage`,
+  `get_transaction_status` and `get_block_info` all go through
+  `read_json_response` (non-2xx becomes `CanvasError::Baals` with the node's
+  `error` field). `get_block_info` keeps the node's already-hex block `hash`
+  verbatim and extracts transaction hashes from objects or strings; backend
+  hashes have been 64-char hex strings, so never `hex::encode` them again.
 - **Mock BaaLS** is only active when explicitly configured; never write mock
   results into manifests as receipts.
 - **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test
@@ -223,6 +232,13 @@ signatures never satisfy `--trusted-signers`.
   CCL built-in `sha256(expr)` prints/parses/lowers; graph lowering accepts a
   string `input` property or connected bytes/text/address value and notes that
   GraphExecutor returns hex text while CoreIR stores typed bytes.
+- **DecodeProof (`DormancyProof` JSON)**: the node and compiler share
+  `proof::parse_dormancy_proof` / `parse_dormancy_proof_node`. Graph lowering
+  folds a constant `proof_json` property into `ExprKind::Const` binds for
+  `chain_id`/`address` (text) and `dormant_since_block` (`u128`) and flows
+  through `flow_out`; connected `proof_json`, missing/non-string properties and
+  malformed/missing proof fields are refused. Runtime proof JSON decoding still
+  needs a BaaLS host function.
 - **Events and revert**: `Stmt::Revert { reason }` aborts the call atomically
   (`AbortReason::Reverted(reason)` / JSON `reverted`), discarding storage,
   state, events and sends; Rust/Lean interpreters, Lean checker, CCL
@@ -264,10 +280,13 @@ signatures never satisfy `--trusted-signers`.
   `max_entries`); constants, checked u128 binops, `Compare` (equality across
   supported types, ordering on matching uint/text), `And`/`Or`/`Not`,
   `CallerAddress`/`ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`,
-  `PutStorage`, `Emit`, `Revert`, run-time `If`. Values are 24-byte slots
+  `StorageTake`, `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`,
+  run-time `If`. Values are 24-byte slots
   (16-byte payload + tag) in linear memory with a bump allocator and 16-page
   cap. Storage keys are `<map name> 0x00 <UTF-8 key>`; amount maps
-  read-modify-write with checked add, scalars overwrite/default; values encode
+  read-modify-write with checked add, `StorageTake` subtracts with checked
+  underflow and removes zero balances with `env.baals_storage_remove`, scalars
+  overwrite/default; values encode
   as 16-byte LE u128, 1-byte bool, or raw text/bytes. Events use the UTF-8 name
   as topic and tag-prefixed operands as data (`tag`, 16-byte uint, 1-byte bool,
   or 4-byte LE length + raw bytes). `Revert` calls `env.baals_revert` then
@@ -276,6 +295,12 @@ signatures never satisfy `--trusted-signers`.
   0 and returns 8; address reads hex-encode the 32 host bytes to 64 chars.
   Unsupported forms are refused with reasons; artifact build does not fall back
   to legacy WASM once CoreIR lowering succeeds.
+- **Compiler CLI backend**: `Compiler::compile_with_coreir` (used by CLI
+  `compile`) lowers the graph with `graph_lowering::lower_graph` and compiles
+  with `core::wasm_backend::compile_core_contract` when lowerable, recording
+  `metadata.backend = "coreir"` + `core_ir_hash`; non-lowerable graphs fall back
+  to legacy `Compiler::compile` (`backend = "legacy"`). Lowerable graphs the
+  WASM back end refuses fail with the back-end reason (no silent fallback).
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)
   `contract.wasm` via the CoreIR WASM back end with a back-end note; unsupported
@@ -324,8 +349,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (`docs/reference/releases.md`).
 - `artifact build` emits WASM via the CoreIR back end for CoreIR-lowerable
   graphs (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
-  `Map<text, u128 | text | bool | bytes>` storage, `GetSender`/`GetContractId`/
-  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, `EmitEvent`/`Revert`) and
+  `Map<text, u128 | asset | text | address | bool | bytes>` storage, linear
+  `StorageTake`/`AssetMerge` amount operations, `GetSender`/`GetContractId`/
+  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, constant `DecodeProof`
+  folding, `EmitEvent`/`Revert`) and
   keeps the legacy graph → AST → WASM path for non-lowerable graphs
   (`DormancyOracle`). Graphs that lower only to CoreIR forms the WASM back end
   refuses (e.g. `CallContract`/`TransferValue` queued sends, since
@@ -335,9 +362,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.
-- Remaining graph node families (`VerifySignature`/`DecodeProof`
-  verification, ChronoNode/Resurgence) and dynamic branches that merge at a
-  non-`End` node or produce result values are still refused by graph lowering.
+- Remaining graph node families (`VerifySignature` signature verification,
+  ChronoNode/Resurgence) and dynamic branches that merge at a non-`End` node or
+  produce result values are still refused by graph lowering. Constant
+  `DecodeProof` graphs lower now; dynamic `proof_json` remains refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

@@ -48,6 +48,10 @@ canvas-contracts compile --input <FILE> --output <FILE>
 | `-o, --output <FILE>` | Output WASM file |
 | `-O, --optimize` | Enable optimization |
 
+Graphs that lower to CoreIR are compiled through the CoreIR WASM back end
+(`contract.wasm` matches `artifact build` for the same graph); graphs outside
+the current lowering subset keep the legacy graph → AST → WASM pipeline.
+
 **Example:**
 ```bash
 canvas-contracts compile --input contract.json --output out.wasm
@@ -140,10 +144,11 @@ properties become data segments; `message` is UTF-8, `signature` and
 `public_key` are hex) and wired byte outputs (such as `DecodeProof.address`)
 pass their descriptor straight through. `DecodeProof` folds its constant
 `proof_json` property at compile time into `chain_id`, `address` and
-`dormant_since_block`; a connected/dynamic `proof_json` is refused. Graphs
-that use nodes with no BaaLS host function yet (ChronoNode, Resurgence,
-cross-contract calls, value transfer, dynamic proof JSON) are refused at build
-time; `simulate --graph` still runs them. A bundled DormancyOracle example is
+`dormant_since_block` (also when lowering to CoreIR, as typed `Const` binds); a
+connected/dynamic `proof_json` is refused. Graphs that use nodes with no BaaLS
+host function yet (ChronoNode, Resurgence, cross-contract calls, value
+transfer, dynamic proof JSON) are refused at build time; `simulate --graph`
+still runs them. A bundled DormancyOracle example is
 covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
 
 Generated files include:
@@ -368,14 +373,20 @@ canvas-contracts wit validate --wit dist/contracts/StorageRW/wit
 Submit an artifact bundle to a ChronoNode endpoint.
 
 ```bash
-canvas-contracts archive submit --bundle <FILE> --chrononode-url <URL>
+canvas-contracts archive submit --bundle <FILE> [--chrononode-url <URL>]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-b, --bundle <FILE>` | Bundle file path (for example, `.canvasbundle.tar.zst`) |
-| `-u, --chrononode-url <URL>` | ChronoNode base URL |
+| `-u, --chrononode-url <URL>` | Optional ChronoNode base URL; defaults to `CANVAS_CHRONONODE_URL`, then `config.toml` `[chrononode] api_url` |
 | `-m, --manifest <FILE>` | Optional manifest path to update with archive pointer/checkpoint fields |
+
+The ChronoNode URL is resolved in order: explicit `--chrononode-url`,
+`CANVAS_CHRONONODE_URL`, then `[chrononode] api_url` in the loaded config. If
+all are absent the command fails with a configuration error instead of falling
+back to `baals.node_url`; `"mock"` is rejected for archive uploads because
+`archive submit` must send the bundle to a real endpoint.
 
 `POST /v1/artifacts` is a mutating ChronoNode endpoint. If the server has
 `CHRONONODE_API_KEY` configured it requires an `X-API-Key` header (503 when the
@@ -385,9 +396,11 @@ environment variable when running `archive submit` and the client sends it as
 endpoint: `https://chrono.resurge.cc` (aliases such as `chrono.baals.network`
 remain live). See [Ecosystem Endpoints](ecosystem-endpoints.md).
 
-**Example:**
+**Examples:**
 ```bash
 canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --chrononode-url https://chrono.resurge.cc --manifest dist/contracts/StorageRW/canvas.contract.json
+# or with CANVAS_CHRONONODE_URL=https://chrono.resurge.cc (or [chrononode] api_url in config.toml)
+canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst --manifest dist/contracts/StorageRW/canvas.contract.json
 ```
 
 ### `archive verify`

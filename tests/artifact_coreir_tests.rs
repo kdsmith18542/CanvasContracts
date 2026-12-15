@@ -169,9 +169,11 @@ fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
     assert!(report.core_ir.contract.is_none());
     assert!(report.core_ir.notes.is_empty());
     let reason = report.core_ir.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("VerifySignature"), "reason: {reason}");
+    let unsupported = reason.split(" (supported nodes:").next().unwrap_or(reason);
     assert!(
-        reason.contains("DecodeProof") && reason.contains("VerifySignature"),
-        "reason: {reason}"
+        !unsupported.contains("DecodeProof"),
+        "DormancyOracle's only unsupported node should be VerifySignature: {reason}"
     );
 
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();

@@ -46,20 +46,60 @@ impl Compiler {
         let wasm_gen = WasmGenerator::new();
         let wasm_result = wasm_gen.generate(&ast).map_err(CanvasError::Compilation)?;
 
-        // Step 3.5: Validate generated WASM with wasmtime
+        self.finish_compilation(graph, wasm_result.wasm_bytes)
+    }
+
+    /// Compile a visual graph, preferring the CoreIR WASM back end for graphs
+    /// that lower to CoreIR. Graphs outside the current lowering subset keep
+    /// the legacy graph -> AST -> WASM pipeline.
+    pub fn compile_with_coreir(&self, graph: &VisualGraph) -> CanvasResult<CompilationResult> {
+        match crate::core::graph_lowering::lower_graph(graph) {
+            Ok(lowered) => {
+                let module = crate::core::wasm_backend::compile_core_contract(&lowered.contract)
+                    .map_err(|error| {
+                        CanvasError::Compilation(format!("CoreIR WASM back end failed: {error}"))
+                    })?;
+                let core_ir_hash = lowered.contract.core_ir_hash().map_err(|error| {
+                    CanvasError::Compilation(format!("CoreIR hashing failed: {error}"))
+                })?;
+                let mut result = self.finish_compilation(graph, module.wasm_bytes)?;
+                result
+                    .metadata
+                    .insert("backend".to_string(), "coreir".to_string());
+                result
+                    .metadata
+                    .insert("core_ir_hash".to_string(), core_ir_hash);
+                Ok(result)
+            }
+            Err(_) => {
+                let mut result = self.compile(graph)?;
+                result
+                    .metadata
+                    .insert("backend".to_string(), "legacy".to_string());
+                Ok(result)
+            }
+        }
+    }
+
+    fn finish_compilation(
+        &self,
+        graph: &VisualGraph,
+        wasm_bytes: Vec<u8>,
+    ) -> CanvasResult<CompilationResult> {
+        // Validate generated WASM with wasmtime
         let engine = wasmtime::Engine::default();
-        wasmtime::Module::validate(&engine, &wasm_result.wasm_bytes)
+        wasmtime::Module::validate(&engine, &wasm_bytes)
             .map_err(|e| CanvasError::Compilation(format!("WASM validation failed: {}", e)))?;
 
-        // Step 4: Generate ABI
-        let abi = self.generate_abi(graph, wasm_result.wasm_bytes.len());
+        // Generate ABI
+        let abi = self.generate_abi(graph, wasm_bytes.len());
 
         // Calculate gas estimate
-        let gas_estimate = self.estimate_gas(graph, wasm_result.wasm_bytes.len());
+        let gas_estimate = self.estimate_gas(graph, wasm_bytes.len());
 
         // Collect warnings
         let mut warnings = Vec::new();
-        if wasm_result.wasm_bytes.len() > 1_000_000 {
+        if wasm_bytes.len() > 1_000_000 {
             warnings.push("WASM module size exceeds 1MB".to_string());
         }
         if graph.nodes.len() > 100 {
@@ -68,7 +108,7 @@ impl Compiler {
 
         Ok(CompilationResult {
             schema_version: default_compilation_schema_version(),
-            wasm_bytes: wasm_result.wasm_bytes,
+            wasm_bytes,
             abi,
             gas_estimate,
             warnings,

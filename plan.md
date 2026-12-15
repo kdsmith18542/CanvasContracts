@@ -21,7 +21,7 @@ Tauri desktop editor.
 | BaaLS runtime | ✅ wasmtime with fuel metering; host shims for storage, sender/contract/block context, events, revert, SHA-256, Ed25519 signature verification |
 | BaaLS HTTP client | ✅ JWT auth + `/api/v1/contracts/deploy`, invoke, state, proofs, finality; mock only when `baals.node_url = "mock"` or `development.mock_baals = true` |
 | Artifact pipeline | ✅ `artifact build/verify/sign/inspect/keygen`; canonical graph hash, WIT hash, signed safety report, deterministic `node-pack.lock`; CoreIR-lowerable graphs emit `core.cbor`, a deterministic `core_ir` safety-report section, and `contract.wasm` via the CoreIR WASM back end, require the Lean `core_cli` checker (`core-check.json` with `checker_sha256` bound by `manifest.validation.core_check_hash`), `artifact verify` re-derives CoreIR and validates both files; unsupported graphs record `not_lowerable` + reason and use the legacy graph → AST → WASM path |
-| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 90 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 22 corrupted core forms + non-canonical CBOR; typed storage maps (`uint`/`asset` amount maps accumulate; `text`/`bool`/`bytes`/`int` scalar maps overwrite and return typed defaults) across Rust interpreter, Lean semantics, differential snapshots, CCL and graph lowering; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow, `AllTypes`, `StorageValues`, `Branch` (`if`/`else`), `Messaging` (value-less and inline-asset sends), `Logic` (`&&`/`||`/`!`), `System` (`contract_id`/`block_height`/`now`), `Halt` (`revert`) and `Hash` (`sha256`) that pass the Lean checker; eager boolean `And`/`Or`/`Not` across Rust/Lean interpreter, Lean checker, differential, CCL expressions and graph lowering; environment reads `ContractId`/`BlockHeight`/`Now` across Rust/Lean interpreter, Lean checker `now` effect rules, differential, CCL and graph lowering; events and `Stmt::Revert` across Rust/Lean interpreter, Lean checker, differential, CCL (`emit`/`revert`) and graph lowering; `HashSha256` (pure Lean SHA-256 checked against Rust `sha2`) across interpreter, checker, differential, CCL `sha256` and graph lowering; run-time `Stmt::If` across Rust/Lean interpreter, Lean checker branch rules, differential, CCL and graph lowering; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true`, `branching_false` and synthetic constant-`If`/read-add/scalar-storage/dynamic-boolean-`If`/boolean-logic-`And`/`Or`/`Not` graphs with GraphExecutor fidelity and Lean checker acceptance, plus `GetSender`/`GetContractId`/`GetBlockHeight`/`GetBlockTimestamp` environment graphs, `HashSha256` digest graphs, `EmitEvent`/`Revert` event/abort graphs and `CallContract`/`TransferValue` message graphs verified through GraphExecutor/interpreter semantics, Lean checker and CCL round-trip, and refuses unsupported fixtures/nodes with reasons; CoreIR WASM back end (`src/core/wasm_backend.rs`) emits deterministic `baals-wasm-v1` WASM from the lowerable CoreIR subset (typed storage, checked u128 arithmetic, logic, run-time `If`, environment reads, `HashSha256`, events, revert) and `artifact build` uses it for lowerable graphs with the Lean checker required; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; `artifact build` emits `core.cbor` and `contract.wasm` for lowerable graphs, requires the Lean checker, and validates both through `artifact verify` (items 11 and 21); specs/limits/`when` guards, remaining graph nodes (VerifySignature/DecodeProof, Chrono/Resurgence) and the Lean rule proofs not started |
+| Language core (CoreIR) | 🚧 CoreIR v1 data model, deterministic CBOR + SHA-256 hash and Rust reference interpreter in `src/core/`; Lean 4 reference semantics + Token/Escrow `#guard` scenarios + small proofs in `lean/` (Lean 4.36.0, `lake build`); Rust ↔ Lean differential harness agrees on 90 calls; per-build Lean checker decodes canonical CBOR (`CanvasCore.Cbor`/`Checker`, `core_cli check`, `core::lean_checker`) and refuses 22 corrupted core forms + non-canonical CBOR; typed storage maps (`uint`/`asset` amount maps accumulate; `text`/`bool`/`bytes`/`int` scalar maps overwrite and return typed defaults) across Rust interpreter, Lean semantics, differential snapshots, CCL and graph lowering; CCL text syntax (`src/ccl/`: lexer/parser, canonical formatter + `text_hash`, lowering to CoreIR with source-level linear/capability/effect rules; `docs/reference/ccl-text.md`) lowers Token, Escrow, `AllTypes`, `StorageValues`, `Branch` (`if`/`else`), `Messaging` (value-less and inline-asset sends), `Logic` (`&&`/`||`/`!`), `System` (`contract_id`/`block_height`/`now`), `Halt` (`revert`) and `Hash` (`sha256`) that pass the Lean checker; eager boolean `And`/`Or`/`Not` across Rust/Lean interpreter, Lean checker, differential, CCL expressions and graph lowering; environment reads `ContractId`/`BlockHeight`/`Now` across Rust/Lean interpreter, Lean checker `now` effect rules, differential, CCL and graph lowering; events and `Stmt::Revert` across Rust/Lean interpreter, Lean checker, differential, CCL (`emit`/`revert`) and graph lowering; `HashSha256` (pure Lean SHA-256 checked against Rust `sha2`) across interpreter, checker, differential, CCL `sha256` and graph lowering; run-time `Stmt::If` across Rust/Lean interpreter, Lean checker branch rules, differential, CCL and graph lowering; graph → CoreIR lowering (`src/core/graph_lowering.rs`, `docs/reference/graph-migration.md`) converts `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true`, `branching_false` and synthetic constant-`If`/read-add/scalar-storage/dynamic-boolean-`If`/boolean-logic-`And`/`Or`/`Not` graphs with GraphExecutor fidelity and Lean checker acceptance, plus `GetSender`/`GetContractId`/`GetBlockHeight`/`GetBlockTimestamp` environment graphs, `HashSha256` digest graphs, constant-`DecodeProof` folding graphs, `EmitEvent`/`Revert` event/abort graphs and `CallContract`/`TransferValue` message graphs verified through GraphExecutor/interpreter semantics, Lean checker and CCL round-trip, and refuses unsupported fixtures/nodes with reasons; CoreIR WASM back end (`src/core/wasm_backend.rs`) emits deterministic `baals-wasm-v1` WASM from the lowerable CoreIR subset (typed storage, checked u128 arithmetic, linear `StorageTake`/`AssetMerge` amount operations, `Compare`, logic, run-time `If`, environment reads, `HashSha256`, constant `DecodeProof` folding, events, revert) and `artifact build` and CLI `compile` use it for lowerable graphs with the Lean checker required on artifact builds; CoreIR → canonical CCL text printing (`ccl::core_to_text`, self-checked parse/lower equals the original CoreIR) and graph → CCL migration (`ccl::graph_to_ccl`, CLI `ccl format`/`ccl migrate`) accept every migrated fixture and refuse non-representable CoreIR/unsupported graphs with reasons; `artifact build` emits `core.cbor` and `contract.wasm` for lowerable graphs, requires the Lean checker, and validates both through `artifact verify` (items 11 and 21); specs/limits/`when` guards, remaining graph nodes (`VerifySignature`, Chrono/Resurgence, dynamic `DecodeProof`) and the Lean rule proofs not started |
 | Signing | ✅ Hybrid Ed25519 + ML-DSA-65 over the manifest and `safety-report.json` (`safety-report.sig.json` bound to manifest hashes); `--trusted-signers` requires both from a listed signer |
 | Signed releases | ✅ `canvas.release.v1` manifests (`src/release.rs`, `docs/reference/releases.md`): files under the release directory hashed (size + `sha256:`), sorted, POSIX-relative path confinement, hybrid Ed25519 + ML-DSA-65 signatures with release domain/context separation (`canvas.release.sig.v1`), trusted-signer verification, CLI `release manifest/sign/verify/inspect`; `tests/release_tests.rs` (4 tests incl. CLI round trip and tamper/trust refusal) |
 | Transport security | ✅ Outbound HTTPS (BaaLS, ChronoNode, marketplace, monitoring) uses rustls + aws-lc-rs with hybrid X25519MLKEM768 preferred |
@@ -501,15 +501,16 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare` (equality
       across supported types, ordering on matching `uint`/`text`),
       `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
-      `HashSha256`, `StorageGet`, `PutStorage`, `Emit`, `Revert`, run-time
-      `If`.
+      `HashSha256`, `StorageGet`, `StorageTake`, `AssetMerge` (linear binds),
+      `PutStorage`, `Emit`, `Revert`, run-time `If`.
     - 24-byte value slots (16-byte payload + tag) in linear memory, fixed
       buffers (`HOST_OUT`, `TEMP_SLOT`, `READ_BUF`, `KEY_BUF`, `EVENT_BUF`),
       bump allocator, 16-page memory cap. Checked u128 add/sub/mul/div/rem
       helpers trap on overflow/underflow/division by zero/type mismatch.
     - Storage host encoding: keys `<map name> 0x00 <UTF-8 key>`; amount maps
-      read-modify-write with checked add, scalar maps overwrite and return
-      typed defaults; values encode as 16-byte LE u128, 1-byte bool, or raw
+      read-modify-write with checked add, `StorageTake` subtracts with checked
+      underflow, removes zero entries via `env.baals_storage_remove` and yields
+      the taken amount, scalar maps overwrite and return typed defaults; values encode as 16-byte LE u128, 1-byte bool, or raw
       text/bytes. Event host encoding: UTF-8 event name as topic, data operands
       encoded as tag byte + payload (16-byte uint, 1-byte bool, 4-byte LE
       length + raw bytes for text/bytes). `Revert` calls `env.baals_revert` and
@@ -523,20 +524,28 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       next to the `canvas-contracts` executable, or
       `lean/.lake/build/bin/core_cli`) and `core-check.json` records
       `checker_sha256`. `artifact verify` rejects missing/malformed
-      `checker_sha256`. Unsupported CoreIR forms (params, linear
-      binds/`StorageTake`/`AssetMint`/`AssetMerge`, `SetState`, multi-handler,
-      guards, typestate, sends, non-text keys, `max_entries`, unit/int
-      literals) are refused with reasons; graph-lowered message sends are
-      refused because `baals-wasm-v1` has no queued-send/transfer host function.
-    - Tests: 13 unit tests in `core::wasm_backend` (storage, arithmetic and
+      `checker_sha256`. Unsupported CoreIR forms (params, `AssetMint`,
+      `SetState`, multi-handler, guards, typestate, sends, non-text keys,
+      `max_entries`, unit/int literals) are refused with reasons; graph-lowered
+      message sends are refused because `baals-wasm-v1` has no
+      queued-send/transfer host function.
+    - Linear amount operations: `StorageTake` emits `$storage_take` (checked
+      subtract against the existing balance, deletes the key with
+      `env.baals_storage_remove` when zero, writes the remainder otherwise, and
+      yields the taken amount), `AssetMerge` emits checked u128 addition, and
+      `linear: true` binds are accepted; the helper and host import are emitted
+      only when `StorageTake` is used so other WASM hashes stay unchanged.
+      `AssetMint` is still refused (no capability host function).
+    - Tests: 14 unit tests in `core::wasm_backend` (storage, arithmetic and
       failure traps, amount accumulation/overflow, scalar text/bool/bytes
       round-trips/defaults, `If`, logic, `Compare`, environment reads,
-      `HashSha256`, event payloads, revert, unsupported refusals, deterministic
+      `HashSha256`, event payloads, revert, linear `StorageTake`/`AssetMerge`
+      full/partial/underflow/refusal cases, unsupported refusals, deterministic
       compilation) + artifact CoreIR tests (10) + golden hashes (`storage_rw`
       regenerated, `dormancy_oracle` unchanged) + built-WASM execution checks;
-      376 tests total with `CANVAS_REQUIRE_LEAN=1`. Remaining: parameters,
-      linear assets, sends/transfer, typestate, multiple handlers, and retiring
-      the legacy graph → AST → WASM path.
+      381 tests total with `CANVAS_REQUIRE_LEAN=1`. Remaining: parameters,
+      capability minting (`AssetMint`), sends/transfer, typestate, multiple
+      handlers, and retiring the legacy graph → AST → WASM path.
 22. **ChronoNode live API alignment** - done:
     - `HttpChronoNodeClient` now wraps `/v1/proofs/verify` requests as
       `{ "proof_json": <proof> }`, surfaces non-2xx responses with the HTTP
@@ -552,6 +561,51 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       defaults/legacy TOML, request wrapping, API-key header, HTTP error
       reporting and client routing (`tests/adapter_tests.rs`, config tests);
       380 tests total with `CANVAS_REQUIRE_LEAN=1`.
+23. **Compiler CLI CoreIR backend** - done:
+    - `Compiler::compile_with_coreir` lowers graphs with
+      `graph_lowering::lower_graph` and compiles through
+      `core::wasm_backend::compile_core_contract`, recording
+      `metadata.backend = "coreir"` and `core_ir_hash`; graphs outside the
+      lowering subset fall back to legacy `Compiler::compile`
+      (`backend = "legacy"`). CLI `compile` uses it; lowerable graphs the WASM
+      back end refuses fail with the back-end reason instead of falling back.
+    - `tests/compiler_coreir_tests.rs` (2 tests): `storage_rw` compiles
+      byte-identically to `compile_core_contract` via both the library helper
+      and CLI, and `dormancy_oracle` keeps the legacy fallback; 383 tests total
+      with `CANVAS_REQUIRE_LEAN=1`.
+24. **`archive submit` ChronoNode URL resolution** - done:
+    - `--chrononode-url` is now optional; `resolve_archive_chrononode_url`
+      resolves the explicit flag, then `CANVAS_CHRONONODE_URL`, then
+      `[chrononode] api_url` from config, fails when none is configured (no
+      `baals.node_url` fallback), and rejects `"mock"` for archive uploads.
+      `archive_submit` receives the loaded config; unit tests cover precedence,
+      blank values, missing URL and mock refusal; CLI/endpoint docs updated;
+      384 tests total.
+25. **BaaLS HTTP client API fixes** - done:
+    - `get_block_info` keeps the node's already-hex block hash verbatim
+      (fixes double hex encoding) and extracts transaction hashes from both
+      object entries (`{"hash": ...}`) and string entries.
+    - `get_contract_state`, `read_storage`, `get_transaction_status` and
+      `get_block_info` route through `read_json_response`, turning non-2xx
+      responses into `CanvasError::Baals` errors carrying the node's `error`
+      message. Local one-shot HTTP server tests cover all four error paths,
+      block parsing, state/storage/finality success responses; 386 tests total.
+26. **Constant `DecodeProof` lowering** - done:
+    - `DecodeProof` added to `SUPPORTED_NODES`; a constant string `proof_json`
+      property is parsed with `proof::parse_dormancy_proof_node` and lowered to
+      `ExprKind::Const` binds for `chain_id`/`address` (text) and
+      `dormant_since_block` (`u128`), with `values`/`value_types`/`flow_out`
+      set and a migration note. Connected `proof_json`, missing/non-string
+      properties and malformed/missing proof fields are refused.
+    - `tests/graph_lowering_tests.rs` adds constant proof fidelity tests (text
+      outputs written to storage and `dormant_since_block` feeding `Add`, with
+      exact CoreIR body shape and Lean checker acceptance) plus refusal tests;
+      `DormancyOracle` lowering/artifact/CCL migration reasons now list only
+      `VerifySignature`, and its golden `safety_report_hash` was regenerated for
+      that reason text (WASM/WIT/ABI hashes unchanged); 388 tests total with
+      `CANVAS_REQUIRE_LEAN=1`.
+      Remaining graph nodes: `VerifySignature`, ChronoNode/Resurgence and
+      dynamic proof JSON.
 
 ## Working Agreements
 
