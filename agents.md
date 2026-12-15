@@ -351,8 +351,16 @@ signatures never satisfy `--trusted-signers`.
   clauses (printed after the `storage` block) append the same post-body checks
   to every handler with `Reverted("invariant failed")`, require every handler
   to declare the effects they read, and refuse handler parameter/local
-  references (`Expr::Ident`) at contract lowering. Contract `limit`, `payment`
-  and SMT proving/`old(...)` remain unsupported.
+  references (`Expr::Ident`) at contract lowering. Repeatable
+  `limit <expr> <= <bound> per call|day` clauses run before the body:
+  `per call` checks `value <= bound`; `per day` requires `uses now`, adds a
+  generated `__limit_<handler>_<limit>: Map<u128, u128>` storage field keyed by
+  `now / 86_400` with automatic read/write `uses`, checks `current + value <=
+  bound` via checked add and stores `value` in the day bucket on success;
+  failures revert with `Reverted("limit exceeded")` atomically. Limits reject
+  signed int literals and static constant violations, and are non-linear.
+  `payment`, SMT proving, `old(...)`, and general value-flow analysis remain
+  unsupported.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

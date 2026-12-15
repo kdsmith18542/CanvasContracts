@@ -86,6 +86,18 @@ pub fn format_contract(contract: &Contract) -> String {
         for guarantee in &handler.ensures {
             let _ = writeln!(out, "    ensures {}", format_expr(guarantee, 0));
         }
+        for limit in &handler.limits {
+            let period = match limit.period {
+                LimitPeriod::Call => "call",
+                LimitPeriod::Day => "day",
+            };
+            let _ = writeln!(
+                out,
+                "    limit {} <= {} per {period}",
+                format_expr(&limit.value, 4),
+                format_expr(&limit.bound, 4)
+            );
+        }
         let _ = writeln!(out, "  {{");
         write_statements(&mut out, &handler.body, 4);
         let _ = writeln!(out, "  }}");

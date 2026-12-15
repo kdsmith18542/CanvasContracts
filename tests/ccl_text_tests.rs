@@ -1155,8 +1155,7 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
 
-    // `invariant` is contract-level (not a handler clause); `limit` remains
-    // unsupported.
+    // `invariant` is contract-level (not a handler clause).
     let error = parse_contract(
         "contract X {\n  handler h()\n    by anyone\n    uses now\n    invariant true\n  {\n  }\n}\n",
     )
@@ -1168,13 +1167,11 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
     let error = parse_contract(
-        "contract X {\n  handler h()\n    by anyone\n    uses now\n    limit amount <= 10 per day\n  {\n  }\n}\n",
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n    limit amount <= 10 per month\n  {\n  }\n}\n",
     )
     .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("`limit` clauses are not part of CoreIR v1 yet"),
+        error.to_string().contains("unknown limit period `month`"),
         "{error}"
     );
 
@@ -2426,6 +2423,285 @@ contract Invariant {
         error.contains("`invariant` cannot use linear value"),
         "{error}"
     );
+}
+
+#[test]
+fn limit_clauses_enforce_per_call_and_per_day_with_generated_counters() {
+    let call_source = r#"
+contract CallLimit {
+  storage {
+    marks: Map<text, bool>
+  }
+
+  handler spend(amount: u128)
+    by anyone
+    uses write(marks)
+    limit amount <= 10 per call
+  {
+    marks.put("ran", true)
+  }
+}
+"#;
+    let call_tree = parse_contract(call_source).unwrap();
+    let call_canonical = call_tree.canonical_text();
+    assert!(
+        call_canonical.contains("    limit amount <= 10 per call\n"),
+        "{call_canonical}"
+    );
+    let call_core = call_tree.to_core().unwrap();
+    assert_eq!(
+        parse_contract(&call_canonical).unwrap().to_core().unwrap(),
+        call_core
+    );
+    assert_eq!(
+        call_core.storage.len(),
+        1,
+        "per-call limits need no counter map"
+    );
+    let call_body = &call_core.handler("spend").unwrap().body;
+    let call_put = call_body
+        .iter()
+        .position(|stmt| matches!(stmt, Stmt::PutStorage { map, .. } if map == "marks"))
+        .unwrap();
+    let call_check = call_body
+        .iter()
+        .position(|stmt| match stmt {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                else_body.is_empty()
+                    && then_body
+                        == &vec![Stmt::Revert {
+                            reason: "limit exceeded".to_string(),
+                        }]
+            }
+            _ => false,
+        })
+        .unwrap();
+    assert!(
+        call_check < call_put,
+        "limit check must precede body: {call_body:?}"
+    );
+    let call_printed = core_to_text(&call_core).unwrap();
+    assert!(
+        call_printed.contains("revert \"limit exceeded\""),
+        "{call_printed}"
+    );
+    assert_eq!(
+        parse_contract(&call_printed).unwrap().to_core().unwrap(),
+        call_core
+    );
+    assert_lean_accepts("per_call_limit", &call_core);
+
+    let mut interpreter = Interpreter::new(call_core);
+    interpreter
+        .call("spend", &[Value::UInt(10)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value("marks", &Value::Text("ran".to_string()))
+            .unwrap(),
+        Value::Bool(true)
+    );
+    let mut interpreter = Interpreter::new(parse_contract(call_source).unwrap().to_core().unwrap());
+    let error = interpreter
+        .call("spend", &[Value::UInt(11)], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("limit exceeded".to_string()));
+    assert!(interpreter.storage().is_empty());
+
+    // Static checks: impossible constant limits and signed literals are
+    // refused at lowering time; malformed clauses fail parsing with positions.
+    let static_exceeded = parse_contract(
+        "contract StaticLimit {\n  handler h()\n    by anyone\n    uses\n    limit 11 <= 10 per call\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = static_exceeded.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`limit` is statically exceeded: 11 > 10"),
+        "{error}"
+    );
+    let signed_limit = parse_contract(
+        "contract SignedLimit {\n  handler h()\n    by anyone\n    uses\n    limit -1 <= 10 per call\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = signed_limit.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`limit` value and bound must be u128"),
+        "{error}"
+    );
+    for (clause, expected) in [
+        ("limit amount < 10 per call", "must have the form"),
+        (
+            "limit amount <= 10",
+            "must end with `per call` or `per day`",
+        ),
+    ] {
+        let error = parse_contract(&format!(
+            "contract BadLimit {{\n  handler h(amount: u128)\n    by anyone\n    uses\n    {clause}\n  {{\n  }}\n}}\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{clause}: {error}");
+    }
+    let linear_limit = parse_contract(
+        "contract LinearLimit {\n  asset Coin: u128\n  storage {\n    balances: Map<text, Coin>\n  }\n  handler h()\n    by anyone\n    uses write(balances)\n    limit balances.take(\"x\", 1) <= 10 per call\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = linear_limit.to_core().unwrap_err().to_string();
+    assert!(error.contains("`limit` cannot use linear value"), "{error}");
+
+    let day_source = r#"
+contract DayLimit {
+  storage {
+    marks: Map<text, bool>
+  }
+
+  handler spend(amount: u128)
+    by anyone
+    uses write(marks), now
+    limit amount <= 10 per day
+  {
+    marks.put("ran", true)
+  }
+}
+"#;
+    let day_tree = parse_contract(day_source).unwrap();
+    let day_canonical = day_tree.canonical_text();
+    assert!(
+        day_canonical.contains("    limit amount <= 10 per day\n"),
+        "{day_canonical}"
+    );
+    let day_core = day_tree.to_core().unwrap();
+    assert_eq!(
+        day_core.storage.len(),
+        2,
+        "per-day limits add a counter map"
+    );
+    let hidden = day_core
+        .storage
+        .iter()
+        .find(|field| field.name.starts_with("__limit_"))
+        .expect("generated per-day counter map");
+    assert_eq!(
+        hidden.ty,
+        CoreType::Map {
+            key: Box::new(uint_ty()),
+            value: Box::new(uint_ty()),
+            max_entries: None,
+        }
+    );
+    let hidden_name = hidden.name.clone();
+    let day_handler = day_core.handler("spend").unwrap();
+    assert!(day_handler.uses.contains(&Effect::Now));
+    assert!(day_handler
+        .uses
+        .contains(&Effect::Read(hidden_name.clone())));
+    assert!(day_handler
+        .uses
+        .contains(&Effect::Write(hidden_name.clone())));
+    assert!(day_handler.body.iter().any(|stmt| matches!(
+        stmt,
+        Stmt::PutStorage { map, .. } if *map == hidden_name
+    )));
+    let day_printed = core_to_text(&day_core).unwrap();
+    assert!(
+        day_printed.contains("revert \"limit exceeded\""),
+        "{day_printed}"
+    );
+    assert!(day_printed.contains(&hidden_name), "{day_printed}");
+    assert_eq!(
+        parse_contract(&day_printed).unwrap().to_core().unwrap(),
+        day_core
+    );
+    assert_lean_accepts("per_day_limit", &day_core);
+
+    let mut interpreter = Interpreter::new(day_core.clone());
+    let day_zero_ts = 86_400 * 100 + 12;
+    let day_zero = || Caller::anyone().with_block_timestamp(day_zero_ts);
+    let day_one = || Caller::anyone().with_block_timestamp(day_zero_ts + 86_400);
+    interpreter
+        .call("spend", &[Value::UInt(6)], &day_zero())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(100))
+            .unwrap(),
+        Value::UInt(6)
+    );
+    let error = interpreter
+        .call("spend", &[Value::UInt(5)], &day_zero())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("limit exceeded".to_string()));
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(100))
+            .unwrap(),
+        Value::UInt(6),
+        "failed daily call rolls back the counter"
+    );
+    interpreter
+        .call("spend", &[Value::UInt(4)], &day_zero())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(100))
+            .unwrap(),
+        Value::UInt(10)
+    );
+    interpreter
+        .call("spend", &[Value::UInt(7)], &day_one())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(101))
+            .unwrap(),
+        Value::UInt(7)
+    );
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(100))
+            .unwrap(),
+        Value::UInt(10)
+    );
+    let error = interpreter
+        .call("spend", &[Value::UInt(4)], &day_one())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("limit exceeded".to_string()));
+    assert_eq!(
+        interpreter
+            .storage_value(&hidden_name, &Value::UInt(101))
+            .unwrap(),
+        Value::UInt(7)
+    );
+
+    let missing_now = parse_contract(
+        "contract MissingNowLimit {\n  storage {\n    marks: Map<text, bool>\n  }\n  handler spend(amount: u128)\n    by anyone\n    uses write(marks)\n    limit amount <= 10 per day\n  {\n    marks.put(\"ran\", true)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_now.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("handler `spend` must declare `now` in `uses`"),
+        "{error}"
+    );
+
+    // Generated counter names avoid collisions with user storage fields.
+    let collision = parse_contract(
+        "contract CollisionLimit {\n  storage {\n    __limit_0_0: Map<text, u128>\n  }\n  handler spend(amount: u128)\n    by anyone\n    uses write(__limit_0_0), now\n    limit amount <= 10 per day\n  {\n    __limit_0_0.put(\"x\", amount)\n  }\n}\n",
+    )
+    .unwrap()
+    .to_core()
+    .unwrap();
+    assert!(collision
+        .storage
+        .iter()
+        .any(|field| field.name == "__limit_0_0"));
+    assert!(collision
+        .storage
+        .iter()
+        .any(|field| field.name == "__limit_0_0_"));
 }
 
 #[test]

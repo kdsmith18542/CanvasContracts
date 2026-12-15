@@ -220,6 +220,7 @@ impl Parser {
         let mut when_guard: Option<Expr> = None;
         let mut requires: Vec<Expr> = Vec::new();
         let mut ensures: Vec<Expr> = Vec::new();
+        let mut limits: Vec<Limit> = Vec::new();
         loop {
             if self.is_ident("by") {
                 if by.is_some() {
@@ -249,6 +250,7 @@ impl Parser {
                     || self.is_ident("when")
                     || self.is_ident("requires")
                     || self.is_ident("ensures")
+                    || self.is_ident("limit")
                 {
                     uses = Some(Vec::new());
                 } else {
@@ -271,6 +273,43 @@ impl Parser {
             } else if self.is_ident("ensures") {
                 self.bump();
                 ensures.push(self.parse_expr()?);
+            } else if self.is_ident("limit") {
+                self.bump();
+                let clause = self.parse_expr()?;
+                let Expr::Compare {
+                    op: CmpOp::Le,
+                    left,
+                    right,
+                } = clause
+                else {
+                    return self.error(
+                        "`limit` clause must have the form `limit <expr> <= <bound> per call|day`",
+                    );
+                };
+                if !self.is_ident("per") {
+                    return self.error("`limit` clause must end with `per call` or `per day`");
+                }
+                self.bump();
+                let period_token = self.peek().clone();
+                let period_name = self.expect_ident()?;
+                let period = match period_name.as_str() {
+                    "call" => LimitPeriod::Call,
+                    "day" => LimitPeriod::Day,
+                    other => {
+                        return Err(CclError::new(
+                            period_token.line,
+                            period_token.col,
+                            format!(
+                                "unknown limit period `{other}` (expected `per call` or `per day`)"
+                            ),
+                        ));
+                    }
+                };
+                limits.push(Limit {
+                    value: *left,
+                    bound: *right,
+                    period,
+                });
             } else {
                 break;
             }
@@ -280,9 +319,6 @@ impl Parser {
             return self.error(
                 "`invariant` is a contract-level storage clause; declare it outside handlers",
             );
-        }
-        if self.is_ident("limit") {
-            return self.error("`limit` clauses are not part of CoreIR v1 yet");
         }
 
         let Some(by) = by else {
@@ -304,6 +340,7 @@ impl Parser {
             when_guard,
             requires,
             ensures,
+            limits,
             body,
         })
     }

@@ -20,6 +20,8 @@ const WHEN_GUARD_REASON: &str = "when guard failed";
 const REQUIRES_REASON: &str = "requires failed";
 const ENSURES_REASON: &str = "ensures failed";
 const INVARIANT_REASON: &str = "invariant failed";
+const LIMIT_REASON: &str = "limit exceeded";
+const SECONDS_PER_DAY: u128 = 86_400;
 
 fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
     Err(CclError::new(0, 0, message))
@@ -114,9 +116,36 @@ pub fn lower(contract: &Contract) -> Result<CoreContract, CclError> {
         }
     }
 
+    let mut limit_maps: Vec<Vec<Option<String>>> = Vec::with_capacity(contract.handlers.len());
+    for (handler_index, handler) in contract.handlers.iter().enumerate() {
+        let mut maps = Vec::with_capacity(handler.limits.len());
+        for (limit_index, limit) in handler.limits.iter().enumerate() {
+            if matches!(limit.period, LimitPeriod::Day) {
+                let mut name = format!("__limit_{handler_index}_{limit_index}");
+                while storage_types.contains_key(&name) {
+                    name.push('_');
+                }
+                let ty = CoreType::Map {
+                    key: Box::new(CoreType::UInt { bits: 128 }),
+                    value: Box::new(CoreType::UInt { bits: 128 }),
+                    max_entries: None,
+                };
+                storage_types.insert(name.clone(), ty.clone());
+                storage.push(StorageField {
+                    name: name.clone(),
+                    ty,
+                });
+                maps.push(Some(name));
+            } else {
+                maps.push(None);
+            }
+        }
+        limit_maps.push(maps);
+    }
+
     let mut handlers = Vec::new();
     let mut seen_handlers = BTreeSet::new();
-    for handler in &contract.handlers {
+    for (handler_index, handler) in contract.handlers.iter().enumerate() {
         if !seen_handlers.insert(handler.name.as_str()) {
             return semantic(format!(
                 "handler `{}` is declared more than once",
@@ -130,6 +159,7 @@ pub fn lower(contract: &Contract) -> Result<CoreContract, CclError> {
             &asset_names,
             &storage_types,
             &contract.invariants,
+            &limit_maps[handler_index],
         )?);
     }
 
@@ -437,12 +467,7 @@ impl LowerCtx<'_> {
         self.asset_names.iter().any(|asset| asset == name)
     }
 
-    fn lower_guard_check(
-        &mut self,
-        expr: &Expr,
-        clause: &str,
-        reason: &str,
-    ) -> Result<(), CclError> {
+    fn lower_spec_operand(&mut self, expr: &Expr, clause: &str) -> Result<Operand, CclError> {
         let live_before = self.linear_live.clone();
         let consumed_before = self.linear_consumed.clone();
         let operand = self.lower_expr(expr)?;
@@ -472,6 +497,16 @@ impl LowerCtx<'_> {
             ));
         }
         self.consume(&operand)?;
+        Ok(operand)
+    }
+
+    fn lower_guard_check(
+        &mut self,
+        expr: &Expr,
+        clause: &str,
+        reason: &str,
+    ) -> Result<(), CclError> {
+        let operand = self.lower_spec_operand(expr, clause)?;
         let negated = self.bind(false, ExprKind::Not { operand });
         self.statements.push(CoreStmt::If {
             condition: Operand::Var(negated),
@@ -485,6 +520,94 @@ impl LowerCtx<'_> {
 
     fn lower_when_guard(&mut self, guard: &Expr) -> Result<(), CclError> {
         self.lower_guard_check(guard, "when", WHEN_GUARD_REASON)
+    }
+
+    fn lower_limit(&mut self, limit: &Limit, hidden_map: Option<&str>) -> Result<(), CclError> {
+        if matches!(&limit.value, Expr::Int(_)) || matches!(&limit.bound, Expr::Int(_)) {
+            return self.error(format!(
+                "handler `{}`: `limit` value and bound must be u128 (signed int literals are not supported)",
+                self.handler.name
+            ));
+        }
+        if let (Expr::UInt(value), Expr::UInt(bound)) = (&limit.value, &limit.bound) {
+            if value > bound {
+                return self.error(format!(
+                    "handler `{}`: `limit` is statically exceeded: {value} > {bound}",
+                    self.handler.name
+                ));
+            }
+        }
+        let value = self.lower_spec_operand(&limit.value, "limit")?;
+        let bound = self.lower_spec_operand(&limit.bound, "limit")?;
+        let checked = match limit.period {
+            LimitPeriod::Call => value,
+            LimitPeriod::Day => {
+                let Some(map) = hidden_map else {
+                    return self.error(format!(
+                        "handler `{}`: internal error: missing per-day limit storage map",
+                        self.handler.name
+                    ));
+                };
+                let now = self.lower_spec_operand(&Expr::Now, "limit")?;
+                let day = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Div,
+                        left: now,
+                        right: Operand::Lit(Literal::UInt(SECONDS_PER_DAY)),
+                    },
+                );
+                let day_key = Operand::Var(day);
+                let current = self.bind(
+                    false,
+                    ExprKind::StorageGet {
+                        map: map.to_string(),
+                        key: day_key.clone(),
+                    },
+                );
+                let total = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: Operand::Var(current),
+                        right: value.clone(),
+                    },
+                );
+                self.push_limit_check(Operand::Var(total), bound);
+                self.statements.push(CoreStmt::PutStorage {
+                    map: map.to_string(),
+                    key: day_key,
+                    value,
+                });
+                return Ok(());
+            }
+        };
+        self.push_limit_check(checked, bound);
+        Ok(())
+    }
+
+    fn push_limit_check(&mut self, value: Operand, bound: Operand) {
+        let check = self.bind(
+            false,
+            ExprKind::Compare {
+                op: CompareOp::Le,
+                left: value,
+                right: bound,
+            },
+        );
+        let failed = self.bind(
+            false,
+            ExprKind::Not {
+                operand: Operand::Var(check),
+            },
+        );
+        self.statements.push(CoreStmt::If {
+            condition: Operand::Var(failed),
+            then_body: vec![CoreStmt::Revert {
+                reason: LIMIT_REASON.to_string(),
+            }],
+            else_body: Vec::new(),
+        });
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CclError> {
@@ -1092,6 +1215,7 @@ fn lower_handler(
     asset_names: &[String],
     storage_types: &BTreeMap<String, CoreType>,
     invariants: &[Expr],
+    limit_maps: &[Option<String>],
 ) -> Result<CoreHandler, CclError> {
     let mut params = Vec::new();
     let mut param_index = BTreeMap::new();
@@ -1175,6 +1299,13 @@ fn lower_handler(
             EffectClause::Now => uses.push(Effect::Now),
         }
     }
+    for map in limit_maps.iter().flatten() {
+        for effect in [Effect::Read(map.clone()), Effect::Write(map.clone())] {
+            if !uses.contains(&effect) {
+                uses.push(effect);
+            }
+        }
+    }
 
     let capabilities = match &by {
         CallerSpec::Role(role) => vec![role.clone()],
@@ -1203,6 +1334,9 @@ fn lower_handler(
     }
     for requirement in &handler.requires {
         ctx.lower_guard_check(requirement, "requires", REQUIRES_REASON)?;
+    }
+    for (limit, hidden_map) in handler.limits.iter().zip(limit_maps.iter()) {
+        ctx.lower_limit(limit, hidden_map.as_deref())?;
     }
     for stmt in &handler.body {
         ctx.lower_stmt(stmt)?;

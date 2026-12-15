@@ -13,11 +13,11 @@
 //! - [`from_core`] prints CoreIR back to canonical CCL text;
 //! - [`migrate`] converts legacy `canvas.graph.v1` graphs to canonical CCL.
 //!
-//! `when` guards, `requires` preconditions, `ensures` postconditions and
-//! contract-level storage `invariant` clauses lower to runtime checks over
-//! CoreIR (`if !cond { revert ... }`); `limit` clauses are not part of CoreIR
-//! v1 yet and are reported as unsupported. `docs/reference/ccl-text.md`
-//! documents the accepted grammar.
+//! `when` guards, `requires` preconditions, `ensures` postconditions,
+//! contract-level storage `invariant` clauses and `limit ... per call|day`
+//! clauses lower to runtime checks (and generated daily counters for per-day
+//! limits) over CoreIR. `docs/reference/ccl-text.md` documents the accepted
+//! grammar.
 
 pub mod ast;
 pub mod from_core;

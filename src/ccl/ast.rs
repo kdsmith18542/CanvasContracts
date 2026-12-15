@@ -47,7 +47,23 @@ pub struct Handler {
     /// `ensures <expr>` postconditions checked after the body (before
     /// `next_state`/sends commit; a failure aborts atomically).
     pub ensures: Vec<Expr>,
+    /// `limit <expr> <= <bound> per call|day` value-flow limits checked before
+    /// the body; `per day` accumulates in generated contract storage.
+    pub limits: Vec<Limit>,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    pub value: Expr,
+    pub bound: Expr,
+    pub period: LimitPeriod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitPeriod {
+    Call,
+    Day,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

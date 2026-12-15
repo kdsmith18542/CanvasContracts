@@ -800,6 +800,7 @@ fn handler_to_contract(
         when_guard: None,
         requires: Vec::new(),
         ensures: Vec::new(),
+        limits: Vec::new(),
         body: converter.statements,
     })
 }

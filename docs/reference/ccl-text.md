@@ -67,6 +67,7 @@ contract <Name> {
     [when <expr>]
     [requires <expr>]...
     [ensures <expr>]...
+    [limit <expr> <= <bound> per <call|day>]...
   {
     <statement> ...
   }
@@ -102,6 +103,23 @@ contract <Name> {
   declare any `uses` effect they rely on (`now`, storage reads). They are
   enforced at run time as equivalent `if !cond { revert ... } else { }` CoreIR
   checks; SMT proving/report status and `old(...)` are not implemented yet.
+- **Limits**: repeatable `limit <expr> <= <bound> per call|day` clauses
+  (printed canonically after `ensures`) are checked before the body, after
+  `when`/`requires`. A `per call` limit evaluates the expression and bound and
+  aborts atomically with `Reverted("limit exceeded")` if `value > bound`. A
+  `per day` limit requires `uses now`, computes the UTC-ish day bucket
+  `now / 86_400`, and maintains a generated hidden storage map
+  `__limit_<handlerIndex>_<limitIndex>: Map<u128, u128>` (added to the CoreIR
+  storage schema and handler `read`/`write` uses, with a collision-avoiding
+  trailing `_` when needed) holding the day's total. It checks
+  `current_total + value <= bound` (checked add), reverts before updating on
+  failure, and stores `value` into the day bucket on success; failed calls roll
+  back the counter atomically with the body. `core_to_text` prints the
+  equivalent expanded body and hidden counter field, which parse/lower back to
+  the same CoreIR. Limits are non-linear, reject signed `int` literals for the
+  value/bound, and reject constant violations such as `limit 11 <= 10 per call`
+  at lowering time (`limit is statically exceeded`). General abstract
+  value-flow/SMT checking of limits is not implemented yet.
 - **Storage invariants**: repeatable contract-level `invariant <expr>` clauses
   (printed canonically after the `storage` block, before handlers) are checked
   after every handler body, after any `ensures` checks and before
@@ -206,15 +224,15 @@ checker over the canonical CBOR (`core_cli check`, see
 
 ## Not in CoreIR v1 yet
 
-The design document's sketches include `limit ... per day`, `payment`
-(incoming value), `old(...)` in postconditions, and scalar storage fields
-with actor names (`by buyer` without `actor`). These are not part of CoreIR
-v1 and are reported as unsupported (parser errors such as `` `limit` clauses
-are not part of CoreIR v1 yet ``), not silently ignored. `when` guards,
-`requires`/`ensures` pre/postconditions and contract-level storage
-`invariant` clauses lower to runtime reverts (see above); `limit` still
-refuses, and specs are not sent to an SMT solver yet. Handler-level
-`invariant` is refused with a message to declare it at contract level.
+The design document's sketches include `payment` (incoming value), `old(...)`
+in postconditions, and scalar storage fields with actor names (`by buyer`
+without `actor`). These are not part of CoreIR v1 and are reported as
+unsupported, not silently ignored. `when` guards, `requires`/`ensures`
+pre/postconditions, contract-level storage `invariant` clauses and
+`limit ... per call|day` clauses lower to runtime checks/counters (see
+above); specs are not sent to an SMT solver yet, `old(...)` and general
+value-flow analysis are not implemented, and handler-level `invariant` is
+refused with a message to declare it at contract level.
 
 ## Printing CoreIR back to text
 
@@ -302,7 +320,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (26 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (27 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -356,4 +374,8 @@ and postconditions, non-linear/consumed-linear refusals and effect checks),
 and contract-level storage invariants (canonical placement after storage,
 post-handler checks in every handler, CoreIR/CCL round-trip, atomic
 storage/typestate rollback, effect requirements, parameter/local rejection and
-nested-linear rejection).
+nested-linear rejection), and `limit` clauses (per-call checks, generated
+per-day counters with day rollover and atomic failure rollback, `uses now`
+requirement, canonical/CoreIR/CCL round-trips, hidden-map collision avoidance,
+static constant/signed-literal validation, linearity and malformed clause
+errors).
