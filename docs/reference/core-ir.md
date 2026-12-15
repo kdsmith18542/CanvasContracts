@@ -274,12 +274,18 @@ completeness lemmas show unknown-role, undeclared in/next-state,
 linear-dropped, missing `send(route)` effect and undeclared send-asset
 violations reach `checkHandler`, and `checkContract_rejects_handler_violation`
 (with corollaries) lifts any of them to `checkContract` when the handler is in
-`contract.handlers`. `CanvasCore.Semantics` proves the arithmetic and contract
-facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`contract.handlers`. `stmtBindIds`/`stmtBindIdsList` are total well-founded
+definitions; duplicate-binding completeness (`duplicateNatIds_mem_of_occurs_twice`,
+`checkHandler_duplicate_binding_of_allBindIds`,
+`checkHandler_duplicate_binding_of_two_stmts`,
+`checkHandler_duplicate_binding_of_two_binds` and
+`checkContract_rejects_handler_duplicate_binding`) shows two bind locations
+(including nested branches) with the same value ID produce
+`Violation.duplicateBinding`. `CanvasCore.Semantics` proves the arithmetic and
+contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
-soundness/completeness (notably branch linear-balance and duplicate-binding
-completeness, and acceptance implies absence of every violation class) remains
-future work.
+soundness/completeness (notably branch linear-balance and acceptance implies
+absence of every violation class) remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

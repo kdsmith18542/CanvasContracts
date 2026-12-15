@@ -262,9 +262,14 @@ signatures never satisfy `--trusted-signers`.
   `handlerAfterBody`, `handlerAfterSends` and `finalizeHandlerCheck` with
   handler-level completeness for unknown roles, undeclared in/next states,
   linear drops, send effects and undeclared send assets, lifted to
-  `checkContract` via `checkContract_rejects_handler_violation`. Full checker
-  soundness/completeness (branch linear balance and duplicate-binding
-  completeness, acceptance soundness) remains future work.
+  `checkContract` via `checkContract_rejects_handler_violation`.
+  `stmtBindIds`/`stmtBindIdsList` are total; duplicate-binding completeness
+  shows two bind locations sharing a value ID yield `duplicateBinding`
+  (`duplicateNatIds_mem_of_occurs_twice`,
+  `checkHandler_duplicate_binding_of_two_binds`,
+  `checkContract_rejects_handler_duplicate_binding`). Full checker
+  soundness/completeness (branch linear balance, acceptance soundness) remains
+  future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

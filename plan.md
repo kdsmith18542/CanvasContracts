@@ -1420,6 +1420,32 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+72. **Lean checker completeness: duplicate bindings across handler bodies** - done:
+    - Made `stmtBindIds`/`stmtBindIdsList` total well-founded definitions on
+      `sizeOf` in `lean/CanvasCore/Checker.lean` (same left-to-right ID order).
+    - Added `lean/CanvasCore/Proofs.lean` bind-ID list lemmas
+      (`mem_stmtBindIds_bind`, `mem_stmtBindIds_ite_then`/`_else`,
+      `stmtBindIdsList_append`, `stmtBindIdsList_cons`,
+      `stmtBindIdsList_foldl`, `mem_stmtBindIdsList_of_mem_stmt`).
+    - Proved `duplicateNatIds` completeness:
+      `duplicateNatIds_mem_of_occurs_twice` (with private `dupStep` fold
+      invariants) and `duplicateBinding_mem_foldl`.
+    - Added handler/contract duplicate-binding completeness:
+      `finalizeHandlerCheck_duplicateBinding`,
+      `checkHandler_duplicate_binding_of_allBindIds`,
+      `checkHandler_duplicate_binding_of_two_stmts` (including ids from nested
+      branch bodies), `checkHandler_duplicate_binding_of_two_binds` and
+      `checkContract_rejects_handler_duplicate_binding`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: branch linear-balance completeness
+      and acceptance soundness.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

@@ -2108,4 +2108,208 @@ theorem checkContract_rejects_handler_send_missing_effect (contract : CoreContra
   checkContract_rejects_handler_violation contract handler _ hmem
     (checkHandler_send_missing_effect contract handler send hsend huse)
 
+/-! ## Duplicate-binding completeness -/
+
+theorem mem_stmtBindIds_bind (result : Nat) (linear : Bool) (expr : ExprKind) :
+    result ∈ stmtBindIds (.bind result linear expr) := by
+  simp [stmtBindIds]
+
+theorem mem_stmtBindIds_ite_then (condition : Operand) (thenBody elseBody : List Stmt)
+    (id : Nat) (hid : id ∈ stmtBindIdsList thenBody) :
+    id ∈ stmtBindIds (.ite condition thenBody elseBody) := by
+  simp [stmtBindIds, hid]
+
+theorem mem_stmtBindIds_ite_else (condition : Operand) (thenBody elseBody : List Stmt)
+    (id : Nat) (hid : id ∈ stmtBindIdsList elseBody) :
+    id ∈ stmtBindIds (.ite condition thenBody elseBody) := by
+  simp [stmtBindIds, hid]
+
+theorem stmtBindIdsList_append (left right : List Stmt) :
+    stmtBindIdsList (left ++ right) =
+      stmtBindIdsList left ++ stmtBindIdsList right := by
+  induction left with
+  | nil => simp [stmtBindIdsList]
+  | cons stmt rest ih =>
+      simp [stmtBindIdsList, ih, List.append_assoc]
+
+theorem stmtBindIdsList_cons (stmt : Stmt) (rest : List Stmt) :
+    stmtBindIdsList (stmt :: rest) =
+      stmtBindIds stmt ++ stmtBindIdsList rest := by
+  simp [stmtBindIdsList]
+
+theorem stmtBindIdsList_foldl (stmts : List Stmt) (acc : List Nat) :
+    stmts.foldl (fun acc stmt => acc ++ stmtBindIds stmt) acc =
+      acc ++ stmtBindIdsList stmts := by
+  induction stmts generalizing acc with
+  | nil => simp [stmtBindIdsList]
+  | cons stmt rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih]
+      simp [stmtBindIdsList, List.append_assoc]
+
+theorem mem_stmtBindIdsList_of_mem_stmt (stmts : List Stmt) (stmt : Stmt)
+    (hstmt : stmt ∈ stmts) (id : Nat) (hid : id ∈ stmtBindIds stmt) :
+    id ∈ stmtBindIdsList stmts := by
+  induction stmts with
+  | nil => cases hstmt
+  | cons head tail ih =>
+      rw [stmtBindIdsList_cons]
+      rcases List.mem_cons.mp hstmt with rfl | htail
+      · exact List.mem_append.mpr (Or.inl hid)
+      · exact List.mem_append.mpr (Or.inr (ih htail))
+
+private def dupStep (seenAndDups : List Nat × List Nat) (id : Nat) :
+    List Nat × List Nat :=
+  let (seen, dups) := seenAndDups
+  if seen.contains id then (seen, id :: dups) else (id :: seen, dups)
+
+private theorem dupStep_seen_subset (acc : List Nat × List Nat) (id x : Nat)
+    (hx : x ∈ acc.1) : x ∈ (dupStep acc id).1 := by
+  rcases acc with ⟨seen, dups⟩
+  simp only [dupStep]
+  split
+  · exact hx
+  · exact List.mem_cons.mpr (Or.inr hx)
+
+private theorem fold_dupStep_seen_subset (ids : List Nat) (acc : List Nat × List Nat)
+    (x : Nat) (hx : x ∈ acc.1) : x ∈ (ids.foldl dupStep acc).1 := by
+  induction ids generalizing acc with
+  | nil => exact hx
+  | cons id rest ih =>
+      simp only [List.foldl_cons]
+      exact ih (dupStep acc id) (dupStep_seen_subset acc id x hx)
+
+private theorem dupStep_seen_self (acc : List Nat × List Nat) (id : Nat) :
+    id ∈ (dupStep acc id).1 := by
+  rcases acc with ⟨seen, dups⟩
+  simp only [dupStep]
+  split
+  · rename_i h
+    exact List.contains_iff_mem.mp h
+  · exact List.mem_cons.mpr (Or.inl rfl)
+
+private theorem fold_dupStep_dups_subset (ids : List Nat) (acc : List Nat × List Nat)
+    (x : Nat) (hx : x ∈ acc.2) : x ∈ (ids.foldl dupStep acc).2 := by
+  induction ids generalizing acc with
+  | nil => exact hx
+  | cons id rest ih =>
+      simp only [List.foldl_cons]
+      apply ih
+      rcases acc with ⟨seen, dups⟩
+      simp only [dupStep]
+      split
+      · exact List.mem_cons.mpr (Or.inr hx)
+      · exact hx
+
+private theorem fold_dupStep_dups_of_mem_seen (ids : List Nat) (acc : List Nat × List Nat)
+    (x : Nat) (hseen : x ∈ acc.1) (hmem : x ∈ ids) :
+    x ∈ (ids.foldl dupStep acc).2 := by
+  induction ids generalizing acc with
+  | nil => simp at hmem
+  | cons id rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hmem with rfl | htail
+      · rcases acc with ⟨seen, dups⟩
+        have hcont : seen.contains x = true := List.contains_iff_mem.mpr hseen
+        simp only [dupStep, hcont]
+        apply fold_dupStep_dups_subset
+        exact List.mem_cons.mpr (Or.inl rfl)
+      · exact ih (dupStep acc id) (dupStep_seen_subset acc id x hseen) htail
+
+theorem duplicateNatIds_mem_of_occurs_twice (pre mid post : List Nat) (id : Nat) :
+    id ∈ duplicateNatIds (pre ++ id :: (mid ++ id :: post)) := by
+  let acc0 := pre.foldl dupStep ([], [])
+  have hfold :
+      (pre ++ id :: (mid ++ id :: post)).foldl dupStep ([], []) =
+        (id :: (mid ++ id :: post)).foldl dupStep acc0 := by
+    rw [List.foldl_append]
+  have htail : id ∈ mid ++ id :: post := by
+    simp
+  have hdups : id ∈ ((mid ++ id :: post).foldl dupStep (dupStep acc0 id)).2 :=
+    fold_dupStep_dups_of_mem_seen (mid ++ id :: post) (dupStep acc0 id) id
+      (dupStep_seen_self acc0 id) htail
+  change id ∈ (((pre ++ id :: (mid ++ id :: post)).foldl dupStep ([], [])).2.reverse)
+  rw [hfold]
+  simp only [List.foldl_cons]
+  rw [List.mem_reverse]
+  exact hdups
+
+theorem duplicateBinding_mem_foldl (ids : List Nat) (handlerName : String)
+    (state : HandlerCheck) (id : Nat) (hid : id ∈ ids) :
+    Violation.duplicateBinding handlerName id ∈
+      (ids.foldl (fun state id => addViolation state (.duplicateBinding handlerName id))
+        state).violations := by
+  induction ids generalizing state with
+  | nil => simp at hid
+  | cons a rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hid with rfl | htail
+      · exact foldl_addDuplicateBinding_preserves_violations rest handlerName _ _
+          (by simp [addViolation])
+      · exact ih _ htail
+
+theorem finalizeHandlerCheck_duplicateBinding (handler : Handler)
+    (afterSends : HandlerCheck) (id : Nat)
+    (hid : id ∈ duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [])) :
+    Violation.duplicateBinding handler.name id ∈
+      (finalizeHandlerCheck handler afterSends).violations := by
+  unfold finalizeHandlerCheck
+  dsimp only
+  exact duplicateBinding_mem_foldl _ handler.name _ id hid
+
+theorem checkHandler_duplicate_binding_of_allBindIds (contract : CoreContract)
+    (handler : Handler) (id : Nat)
+    (hdup : id ∈ duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [])) :
+    Violation.duplicateBinding handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  exact finalizeHandlerCheck_duplicateBinding handler (handlerAfterSends contract handler) id hdup
+
+theorem checkHandler_duplicate_binding_of_two_stmts (contract : CoreContract)
+    (handler : Handler) (id : Nat) (pre mid post : List Stmt) (first second : Stmt)
+    (hbody : handler.body = pre ++ first :: (mid ++ second :: post))
+    (hfirst : id ∈ stmtBindIds first) (hsecond : id ∈ stmtBindIds second) :
+    Violation.duplicateBinding handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_duplicate_binding_of_allBindIds
+  obtain ⟨a1, b1, hfirstEq⟩ := List.append_of_mem hfirst
+  obtain ⟨a2, b2, hsecondEq⟩ := List.append_of_mem hsecond
+  have hfold : handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [] =
+      stmtBindIdsList handler.body := by
+    simpa using stmtBindIdsList_foldl handler.body []
+  rw [hfold, hbody]
+  rw [stmtBindIdsList_append, stmtBindIdsList_cons]
+  rw [stmtBindIdsList_append, stmtBindIdsList_cons]
+  rw [hfirstEq, hsecondEq]
+  let pre' := stmtBindIdsList pre ++ a1
+  let mid' := (b1 ++ stmtBindIdsList mid) ++ a2
+  let post' := b2 ++ stmtBindIdsList post
+  have heq :
+      stmtBindIdsList pre ++
+        ((a1 ++ id :: b1) ++ (stmtBindIdsList mid ++
+          ((a2 ++ id :: b2) ++ stmtBindIdsList post))) =
+        pre' ++ id :: (mid' ++ id :: post') := by
+    simp only [pre', mid', post', List.append_assoc, List.cons_append]
+  rw [heq]
+  exact duplicateNatIds_mem_of_occurs_twice pre' mid' post' id
+
+theorem checkHandler_duplicate_binding_of_two_binds (contract : CoreContract)
+    (handler : Handler) (id result1 result2 : Nat) (linear1 linear2 : Bool)
+    (expr1 expr2 : ExprKind) (pre mid post : List Stmt)
+    (hbody : handler.body =
+      pre ++ .bind result1 linear1 expr1 :: (mid ++ .bind result2 linear2 expr2 :: post))
+    (hres1 : result1 = id) (hres2 : result2 = id) :
+    Violation.duplicateBinding handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_duplicate_binding_of_two_stmts contract handler id pre mid post _ _ hbody
+  · simpa [hres1] using mem_stmtBindIds_bind result1 linear1 expr1
+  · simpa [hres2] using mem_stmtBindIds_bind result2 linear2 expr2
+
+theorem checkContract_rejects_handler_duplicate_binding (contract : CoreContract)
+    (handler : Handler) (id : Nat) (hmem : handler ∈ contract.handlers)
+    (hdup : id ∈ duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [])) :
+    Violation.duplicateBinding handler.name id ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_duplicate_binding_of_allBindIds contract handler id hdup)
+
 end CanvasCore

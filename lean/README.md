@@ -126,6 +126,8 @@ truncated CBOR is refused before checking.
   checker contract/handler state invariants, and handler-level completeness
   for unknown roles, undeclared in/next states, linear drops after body/sends,
   missing send effects and undeclared send assets, lifted to `checkContract`
-  via `checkContract_rejects_handler_violation`.
+  via `checkContract_rejects_handler_violation`; duplicate-binding
+  completeness over total `stmtBindIds`/`stmtBindIdsList` (two bind locations
+  with the same ID, including nested branches, yield `duplicateBinding`).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

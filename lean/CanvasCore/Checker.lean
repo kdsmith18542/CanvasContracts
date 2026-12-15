@@ -572,12 +572,24 @@ def duplicateNatIds (ids : List Nat) : List Nat :=
     let (seen, dups) := seenAndDups
     if seen.contains id then (seen, id :: dups) else (id :: seen, dups)) ([], [])).2.reverse
 
-partial def stmtBindIds : Stmt → List Nat
+mutual
+def stmtBindIds (stmt : Stmt) : List Nat :=
+  match stmt with
   | .bind result _ _ => [result]
   | .ite _ thenBody elseBody =>
-      thenBody.foldl (fun acc stmt => acc ++ stmtBindIds stmt) [] ++
-      elseBody.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []
+      stmtBindIdsList thenBody ++ stmtBindIdsList elseBody
   | _ => []
+termination_by sizeOf stmt
+decreasing_by
+  all_goals simp_wf
+  all_goals omega
+
+def stmtBindIdsList (stmts : List Stmt) : List Nat :=
+  match stmts with
+  | [] => []
+  | stmt :: rest => stmtBindIds stmt ++ stmtBindIdsList rest
+termination_by sizeOf stmts
+end
 
 mutual
 def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
