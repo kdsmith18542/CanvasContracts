@@ -296,11 +296,22 @@ Branch-local dropped linear values are covered by `branchLocalIds` and
 `checkStmt_ite_local_linear_dropped_then`/`_else`,
 `checkHandler_ite_local_linear_dropped_then`/`_else` and
 `checkContract_rejects_ite_local_linear_dropped_then`/`_else`.
+Acceptance soundness (`checkContract contract = []`) is proved for the
+covered rule classes: `checkContract_accepts_schema`,
+`checkContract_accepts_initial_state`, `checkContract_accepts_storage_asset`,
+`checkContract_accepts_handler` and `checkContract_accepts_no_handler_violation`,
+plus `checkContract_accepts_handler_role`, `_handler_in_state`/`_next_state`,
+`_no_linear_live`, `_handler_send_effect`/`_send_asset`,
+`_no_duplicate_bindings`,
+`checkContract_accepts_ite_balanced_then`/`_else`,
+`checkContract_accepts_ite_no_local_linear_dropped_then`/`_else`,
+`checkContract_accepts_no_body_step_violation`, and aggregated
+`checkContract_accepts_core_invariants` /
+`checkContract_accepts_handler_invariants`.
 `CanvasCore.Semantics` proves the arithmetic and contract facts
 (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
-acceptance soundness (acceptance implies absence of every violation class)
-remains future work.
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Duplicate
+handler/storage-name completeness remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

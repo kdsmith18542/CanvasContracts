@@ -1490,6 +1490,30 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+75. **Lean checker acceptance soundness** - done:
+    - Added `lean/CanvasCore/Proofs.lean` acceptance lemmas: if
+      `checkContract contract = []` then `checkContract_accepts_schema`,
+      `checkContract_accepts_initial_state`,
+      `checkContract_accepts_storage_asset`, `checkContract_accepts_handler`
+      (handler list empty) and `checkContract_accepts_no_handler_violation`.
+    - Added handler-acceptance lemmas for roles, in/next state, linear live
+      IDs empty, send effects, declared send assets, duplicate bindings empty,
+      then/else branch balance, branch-local linear drops, and arbitrary body
+      step violations (`checkContract_accepts_no_body_step_violation`).
+    - Added aggregates `checkContract_accepts_core_invariants` and
+      `checkContract_accepts_handler_invariants`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: duplicate handler/storage-name
+      completeness; remaining plan gaps: SMT proving,
+      ChronoNode/Resurgence/dynamic `DecodeProof` lowering, CLI/Tauri
+      deployment and monitoring wiring.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

@@ -276,7 +276,12 @@ signatures never satisfy `--trusted-signers`.
   drops are similarly complete via `branchLocalIds`,
   `mem_branchLinearViolations_dropped`, and
   `checkStmt`/`checkHandler`/`checkContract_rejects_ite_local_linear_dropped_*`.
-  Full checker acceptance soundness remains future work.
+  Acceptance soundness (`checkContract contract = []`) is proved for schema,
+  initial state, storage assets, handler acceptance, role/typestate, linear
+  drop, send effect/asset, duplicate-binding, branch balance/local drop and
+  body-step invariants, with aggregates `checkContract_accepts_core_invariants`
+  and `checkContract_accepts_handler_invariants`. Duplicate
+  handler/storage-name completeness remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

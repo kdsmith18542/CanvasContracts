@@ -131,8 +131,12 @@ truncated CBOR is refused before checking.
   with the same ID, including nested branches, yield `duplicateBinding`); and
   branch linear-balance completeness (`branchOuterBalanced` false yields
   `unbalancedBranchLinear` for then/else in `checkStmt`, `checkHandler` and
-  `checkContract`); and branch-local linear-drop completeness
+  `checkContract`); branch-local linear-drop completeness
   (`mem_branchLinearViolations_dropped` and statement/handler/contract
-  lifting for then/else branches).
+  lifting for then/else branches); and checker acceptance soundness
+  (`checkContract contract = []` implies the schema, initial/storage assets,
+  handler roles/states, linear/send/duplicate/branch/body-step invariants,
+  aggregated in `checkContract_accepts_core_invariants` and
+  `checkContract_accepts_handler_invariants`).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

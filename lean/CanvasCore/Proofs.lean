@@ -2574,4 +2574,267 @@ theorem checkContract_rejects_ite_local_linear_dropped_else (contract : CoreCont
     (checkHandler_ite_local_linear_dropped_else contract handler pre post condition
       thenBody elseBody id hbody hlocal hlive)
 
+/-! ## Checker acceptance soundness -/
+
+theorem checkContract_accepts_schema (contract : CoreContract)
+    (h : checkContract contract = []) : contract.schema = "canvas.core.v1" := by
+  by_cases hschema : contract.schema = "canvas.core.v1"
+  · exact hschema
+  · exfalso
+    have hbne : (contract.schema != "canvas.core.v1") = true := by
+      simpa [bne_iff_ne] using hschema
+    have hmem := checkContract_rejects_unsupported_schema contract hbne
+    rw [h] at hmem
+    exact absurd hmem (by simp)
+
+theorem checkContract_accepts_initial_state (contract : CoreContract)
+    (h : checkContract contract = []) (state : String)
+    (hinit : contract.initialState = some state) :
+    isDeclaredState contract state = true := by
+  cases hdecl : isDeclaredState contract state with
+  | true => rfl
+  | false =>
+      have hmem := checkContract_rejects_undeclared_initial_state contract state hinit hdecl
+      rw [h] at hmem
+      exact absurd hmem (by simp)
+
+theorem checkContract_accepts_storage_asset (contract : CoreContract)
+    (h : checkContract contract = []) (field : StorageField) (asset : String)
+    (hmem : field ∈ contract.storage) (hty : field.ty = .asset asset) :
+    isDeclaredAsset contract asset = true := by
+  cases hdecl : isDeclaredAsset contract asset with
+  | true => rfl
+  | false =>
+      have hviol := checkContract_rejects_storage_undeclared_asset contract field asset hmem hty hdecl
+      rw [h] at hviol
+      exact absurd hviol (by simp)
+
+theorem checkContract_accepts_no_handler_violation (contract : CoreContract)
+    (handler : Handler) (v : Violation)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    v ∉ checkHandler contract handler := by
+  intro hv
+  have hc := checkContract_rejects_handler_violation contract handler v hmem hv
+  rw [hcontract] at hc
+  exact absurd hc (by simp)
+
+theorem checkContract_accepts_handler (contract : CoreContract) (handler : Handler)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    checkHandler contract handler = [] := by
+  rw [List.eq_nil_iff_forall_not_mem]
+  intro v hv
+  exact checkContract_accepts_no_handler_violation contract handler v hcontract hmem hv
+
+theorem checkContract_accepts_handler_role (contract : CoreContract) (handler : Handler)
+    (role : String) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) (hby : handler.«by» = .role role) :
+    isDeclaredRole contract role = true := by
+  cases hdecl : isDeclaredRole contract role with
+  | true => rfl
+  | false =>
+      exact absurd (checkHandler_unknown_role contract handler role hby hdecl)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_handler_in_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) (hin : handler.inState = some state) :
+    isDeclaredState contract state = true := by
+  cases hdecl : isDeclaredState contract state with
+  | true => rfl
+  | false =>
+      exact absurd (checkHandler_undeclared_in_state contract handler state hin hdecl)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_handler_next_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) (hnext : handler.nextState = some state) :
+    isDeclaredState contract state = true := by
+  cases hdecl : isDeclaredState contract state with
+  | true => rfl
+  | false =>
+      exact absurd (checkHandler_undeclared_next_state contract handler state hnext hdecl)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_no_linear_dropped (contract : CoreContract) (handler : Handler)
+    (id : Nat) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    id ∉ (handlerAfterSends contract handler).linearLive := by
+  intro hlive
+  exact absurd (checkHandler_linear_dropped contract handler id hlive)
+    (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_handler_no_linear_live (contract : CoreContract)
+    (handler : Handler) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    (handlerAfterSends contract handler).linearLive = [] := by
+  rw [List.eq_nil_iff_forall_not_mem]
+  intro id hid
+  exact checkContract_accepts_no_linear_dropped contract handler id hcontract hmem hid
+
+theorem checkContract_accepts_handler_send_effect (contract : CoreContract)
+    (handler : Handler) (send : SendMessage)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) (hsend : send ∈ handler.sends) :
+    usesSend handler send.route = true := by
+  cases huse : usesSend handler send.route with
+  | true => rfl
+  | false =>
+      exact absurd (checkHandler_send_missing_effect contract handler send hsend huse)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_handler_send_asset (contract : CoreContract)
+    (handler : Handler) (send : SendMessage) (transfer : AssetTransfer)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) (hsend : send ∈ handler.sends)
+    (hval : send.value = some transfer) :
+    isDeclaredAsset contract transfer.asset = true := by
+  cases hdecl : isDeclaredAsset contract transfer.asset with
+  | true => rfl
+  | false =>
+      exact absurd
+        (checkHandler_send_undeclared_asset contract handler send transfer hsend hval hdecl)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_no_duplicate_binding_ids (contract : CoreContract)
+    (handler : Handler) (id : Nat) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    id ∉ duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []) := by
+  intro hdup
+  exact absurd (checkHandler_duplicate_binding_of_allBindIds contract handler id hdup)
+    (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_handler_no_duplicate_bindings (contract : CoreContract)
+    (handler : Handler) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []) = [] := by
+  rw [List.eq_nil_iff_forall_not_mem]
+  intro id hid
+  exact checkContract_accepts_no_duplicate_binding_ids contract handler id hcontract hmem hid
+
+theorem checkContract_accepts_ite_balanced_then (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post) :
+    branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = true := by
+  cases hbal : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) with
+  | true => rfl
+  | false =>
+      exact absurd
+        (checkHandler_ite_unbalanced_then contract handler pre post condition
+          thenBody elseBody hbody hbal)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_ite_balanced_else (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post) :
+    branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) = true := by
+  cases hbal : branchOuterBalanced
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)) with
+  | true => rfl
+  | false =>
+      exact absurd
+        (checkHandler_ite_unbalanced_else contract handler pre post condition
+          thenBody elseBody hbody hbal)
+        (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_ite_no_local_linear_dropped_then (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts thenBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition))) :
+    id ∉ (checkStmts thenBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive := by
+  intro hlive
+  exact absurd
+    (checkHandler_ite_local_linear_dropped_then contract handler pre post condition
+      thenBody elseBody id hbody hlocal hlive)
+    (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_ite_no_local_linear_dropped_else (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (condition : Operand)
+    (thenBody elseBody : List Stmt) (id : Nat)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ .ite condition thenBody elseBody :: post)
+    (hlocal : id ∈ branchLocalIds
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)
+      (checkStmts elseBody
+        (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition))) :
+    id ∉ (checkStmts elseBody
+      (useOperand (pre.foldl checkStmt (handlerStart contract handler)) condition)).linearLive := by
+  intro hlive
+  exact absurd
+    (checkHandler_ite_local_linear_dropped_else contract handler pre post condition
+      thenBody elseBody id hbody hlocal hlive)
+    (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_no_body_step_violation (contract : CoreContract)
+    (handler : Handler) (pre post : List Stmt) (stmt : Stmt) (v : Violation)
+    (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers)
+    (hbody : handler.body = pre ++ stmt :: post) :
+    v ∉ (checkStmt (pre.foldl checkStmt (handlerStart contract handler)) stmt).violations := by
+  intro hv
+  exact absurd
+    (checkHandler_of_body_step_violation contract handler pre post stmt v hbody hv)
+    (checkContract_accepts_no_handler_violation contract handler _ hcontract hmem)
+
+theorem checkContract_accepts_core_invariants (contract : CoreContract)
+    (h : checkContract contract = []) :
+    contract.schema = "canvas.core.v1" ∧
+    (∀ state, contract.initialState = some state → isDeclaredState contract state = true) ∧
+    (∀ (field : StorageField) (asset : String), field ∈ contract.storage →
+      field.ty = .asset asset → isDeclaredAsset contract asset = true) ∧
+    (∀ handler ∈ contract.handlers, checkHandler contract handler = []) := by
+  exact ⟨checkContract_accepts_schema contract h,
+    fun state hinit => checkContract_accepts_initial_state contract h state hinit,
+    fun field asset hmem hty => checkContract_accepts_storage_asset contract h field asset hmem hty,
+    fun handler hmem => checkContract_accepts_handler contract handler h hmem⟩
+
+theorem checkContract_accepts_handler_invariants (contract : CoreContract)
+    (handler : Handler) (hcontract : checkContract contract = [])
+    (hmem : handler ∈ contract.handlers) :
+    (∀ (role : String), handler.«by» = .role role → isDeclaredRole contract role = true) ∧
+    (∀ state, handler.inState = some state → isDeclaredState contract state = true) ∧
+    (∀ state, handler.nextState = some state → isDeclaredState contract state = true) ∧
+    (handlerAfterSends contract handler).linearLive = [] ∧
+    (∀ send ∈ handler.sends, usesSend handler send.route = true) ∧
+    (∀ (send : SendMessage) (transfer : AssetTransfer), send ∈ handler.sends →
+      send.value = some transfer → isDeclaredAsset contract transfer.asset = true) ∧
+    duplicateNatIds
+      (handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []) = [] := by
+  exact ⟨fun role hby => checkContract_accepts_handler_role contract handler role hcontract hmem hby,
+    fun state hin => checkContract_accepts_handler_in_state contract handler state hcontract hmem hin,
+    fun state hnext => checkContract_accepts_handler_next_state contract handler state hcontract hmem hnext,
+    checkContract_accepts_handler_no_linear_live contract handler hcontract hmem,
+    fun send hsend => checkContract_accepts_handler_send_effect contract handler send hcontract hmem hsend,
+    fun send transfer hsend hval =>
+      checkContract_accepts_handler_send_asset contract handler send transfer hcontract hmem hsend hval,
+    checkContract_accepts_handler_no_duplicate_bindings contract handler hcontract hmem⟩
+
 end CanvasCore
