@@ -342,6 +342,7 @@ canvas-contracts ccl format --input contract.ccl
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl --json
 canvas-contracts ccl check-upgrade --old v1.ccl --new v2.ccl [--json]
+canvas-contracts ccl analyze --input contract.ccl [--json]
 ```
 
 `ccl compile` parses, lowers to CoreIR, compiles through the CoreIR WASM back
@@ -383,9 +384,41 @@ part in the same ordering rules. The same check is available on bundles with
 lowered, internally consistent CoreIR, and incompatible upgrades fail
 verification with the violation list.
 
+## Value-flow analysis
+
+`canvas_contracts::ccl::analyze_value_flow(&Contract)` lowers the contract and
+runs the conservative CoreIR abstract interpreter (`core::value_flow`),
+returning `CclValueFlowReport` (`canvas.ccl-value-flow.v1`) with the contract
+text/CoreIR hashes, each handler's outgoing sends and per-asset per-call total
+bounds, and one `LimitFlow` per declared `limit ... per call|day` clause. The
+CLI exposes it as `ccl analyze --input contract.ccl [--json]`.
+
+The analysis is an over-approximation: `u128` bindings carry inclusive
+`[min, max]` intervals; parameters and storage reads are arbitrary `u128`
+values; checked arithmetic uses saturating interval operations; `if` branches
+are joined unless the condition is a constant boolean; `StorageTake` /
+`AssetMint` take their `amount` interval; `AssetMerge` adds both operands.
+Limit comparison uses the handler's per-asset per-call total bounds and the
+limit's statically evaluated constant bound:
+
+- `within_limit`: no value-bearing sends, or every asset total has a proven
+  upper bound no larger than the constant bound;
+- `exceeds_limit`: some asset total has a lower bound larger than the constant
+  bound (one call necessarily exceeds it);
+- `unproven`: the limit bound is non-constant, or the outgoing interval is not
+  proven within the bound.
+
+`max_outgoing` is JSON `null` when a total can exceed `u128::MAX`; all `u128`
+fields are decimal strings (`bound` may be `null` for dynamic bounds). For
+`per day` limits the comparison is against one call's outgoing flow; the daily
+cumulative cap itself remains enforced by the generated runtime counter map,
+so `within_limit` does not by itself prove the daily counter unnecessary. This
+is a static abstract interpretation, not an SMT proof: values that are dynamic
+or straddle the bound are reported `unproven`, never silently passed.
+
 ## Tests
 
-`tests/ccl_text_tests.rs` (30 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (31 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -411,7 +444,7 @@ capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
 statements after `send`, non-linear sends, malformed send syntax, duplicate
 handlers and unsupported clauses.
 
-`tests/ccl_migration_tests.rs` (8 tests) checks graph → CCL migration for
+`tests/ccl_migration_tests.rs` (9 tests) checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
 `branching_false` (canonical text, parser fixed point, CoreIR equality with
 direct lowering, notes preserved, Lean checker acceptance; the branching
@@ -427,7 +460,11 @@ without writing a WASM file. It also runs `ccl check-upgrade` on compatible
 report plus non-zero exit and stderr) contract pairs; `src/core/schema.rs`
 unit tests cover identical, appended, reordered/renamed/retyped/removed
 storage fields, reordered/removed/duplicated states, initial-state changes and
-CCL-style type descriptions. It also drives `simulate --method --arg
+CCL-style type descriptions. `tests/ccl_text_tests.rs` adds value-flow coverage
+(interval bounds, arithmetic sends, per-asset totals, within/exceeds/unproven
+limit comparisons, daily limits, dynamic bounds, value-less handlers and JSON
+decimal-string bounds); `tests/ccl_migration_tests.rs` runs `ccl analyze` in
+JSON and text modes plus malformed CCL refusal. It also drives `simulate --method --arg
 --storage --json` over a compiled CCL contract across both handlers, feeding
 the first call's emitted storage into the second call and checking typed
 argument decoding and rejection paths. The CCL tests also cover `let` binds of

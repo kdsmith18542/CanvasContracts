@@ -411,6 +411,21 @@ signatures never satisfy `--trusted-signers`.
   against the graph), runs the same compatibility check, refuses incompatible
   upgrades with joined violation messages, and records the compatible
   `SchemaCompatibility` in `ArtifactVerifyOutput.schema_compatibility`.
+- **Static value-flow analysis**: `src/core/value_flow.rs`
+  (`analyze_value_flow(&CoreContract)`) runs a conservative interval abstract
+  interpreter over handler bodies and queues: params/storage/env reads are
+  `[0, u128::MAX]`, checked arithmetic uses saturating interval ops, `If`
+  branches join unless the condition is a constant bool, `StorageTake` /
+  `AssetMint` inherit the `amount` interval, `AssetMerge` adds intervals, and
+  sends are bounded per message plus summed per asset (`AssetFlowTotal.max =
+  None` on >u128 sum overflow). `src/ccl/value_flow.rs`
+  (`analyze_value_flow(&Contract)`) attaches each handler's `limit ... per
+  call|day` clauses against statically constant u128 bounds with statuses
+  `within_limit` / `exceeds_limit` / `unproven` (dynamic bounds and straddling
+  intervals are unproven; `per day` compares one call's outgoing total while
+  the runtime counter enforces the daily cap). CLI `ccl analyze --input
+  <file> [--json]` emits text or `canvas.ccl-value-flow.v1` JSON with decimal
+  string u128 bounds.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

@@ -86,6 +86,23 @@ refused. It returns a deterministic `SchemaCompatibility` report with
 `compatible`, field counts, `added_fields`, `added_states` and `violations`.
 The CLI exposes the same check as `ccl check-upgrade --old <old.ccl> --new
 <new.ccl> [--json]`; the JSON report uses schema `canvas.schema-compat.v1`.
+
+## Static value-flow analysis
+
+`core::value_flow::analyze_value_flow(&CoreContract)` computes conservative
+outgoing value-flow bounds per handler (`ValueFlowReport`, schema
+`canvas.value-flow.v1`): each `SendMessage` gets a `SendFlow` with `route`,
+optional `asset` and inclusive `[min, max]` (`u128` decimal strings in JSON),
+and value-bearing sends are summed per asset into `AssetFlowTotal` bounds
+(`max: null` means the total can exceed `u128::MAX`). The abstract domain is
+intervals over `u128`: literals are exact, parameters/storage reads/environment
+reads are `[0, u128::MAX]`, checked arithmetic uses saturating interval
+operations, `if` joins branches unless the condition is a constant boolean,
+`StorageTake`/`AssetMint` keep their `amount` interval and `AssetMerge` adds
+both operands. `ccl::value_flow` attaches CCL `limit` comparisons using
+statically evaluated constant bounds (`within_limit`, `exceeds_limit`,
+`unproven`); see [CCL text syntax](ccl-text.md#value-flow-analysis) and CLI
+`ccl analyze`.
 `artifact verify --manifest <new> --upgrade-from <previous>` applies the same
 check to two artifact bundles (manifest paths or packed archives) after
 verifying the new bundle and checking both bundles' graph/safety-report/

@@ -488,6 +488,122 @@ fn cli_ccl_check_upgrade_reports_compatibility_and_violations() {
 }
 
 #[test]
+fn cli_ccl_analyze_reports_value_flow_bounds_and_limit_comparisons() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let source = r#"contract FlowCli {
+  asset Native: u128
+
+  handler within(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 10 per call
+  {
+    send native to to asset Native(5)
+  }
+
+  handler exceeds(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 10 per call
+  {
+    send native to to asset Native(15)
+  }
+
+  handler unproven(to: Address, amount: u128)
+    by anyone
+    uses send(native)
+    limit amount <= 100 per call
+  {
+    send native to to asset Native(amount)
+  }
+}
+"#;
+    let path = temp_path("analyze.ccl");
+    std::fs::write(&path, source).unwrap();
+
+    let json_run = Command::new(exe)
+        .args([
+            "ccl",
+            "analyze",
+            "--input",
+            path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_run.status.success(),
+        "ccl analyze --json failed: {}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let json_stdout = String::from_utf8(json_run.stdout).unwrap();
+    let json_start = json_stdout.find('{').expect("JSON report on stdout");
+    let report: serde_json::Value = serde_json::from_str(&json_stdout[json_start..]).unwrap();
+    assert_eq!(report["schema"], "canvas.ccl-value-flow.v1");
+    assert_eq!(report["contract"], "FlowCli");
+    assert_eq!(report["handlers"][0]["handler"], "within");
+    assert_eq!(report["handlers"][0]["sends"][0]["max"], "5");
+    assert_eq!(report["handlers"][0]["totals"][0]["asset"], "Native");
+    assert_eq!(report["handlers"][0]["limits"][0]["bound"], "10");
+    assert_eq!(report["handlers"][0]["limits"][0]["status"], "within_limit");
+    assert_eq!(
+        report["handlers"][1]["limits"][0]["status"],
+        "exceeds_limit"
+    );
+    assert_eq!(report["handlers"][2]["limits"][0]["status"], "unproven");
+    assert_eq!(
+        report["handlers"][2]["sends"][0]["max"],
+        u128::MAX.to_string()
+    );
+
+    let text_run = Command::new(exe)
+        .args(["ccl", "analyze", "--input", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        text_run.status.success(),
+        "ccl analyze failed: {}",
+        String::from_utf8_lossy(&text_run.stderr)
+    );
+    let text = String::from_utf8(text_run.stdout).unwrap();
+    assert!(
+        text.contains("contract FlowCli (3 handlers, sha256:")
+            || text.contains("contract FlowCli (3 handlers, "),
+        "{text}"
+    );
+    assert!(text.contains("handler within:"), "{text}");
+    assert!(
+        text.contains("send native asset Native amount 5..=5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("limit per call bound 10: within_limit"),
+        "{text}"
+    );
+    assert!(
+        text.contains("limit per call bound 10: exceeds_limit"),
+        "{text}"
+    );
+    assert!(
+        text.contains("limit per call bound 100: unproven"),
+        "{text}"
+    );
+
+    let bad_source = temp_path("analyze-bad.ccl");
+    std::fs::write(&bad_source, "contract Broken { handler h( }\n").unwrap();
+    let bad_run = Command::new(exe)
+        .args(["ccl", "analyze", "--input", bad_source.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_run.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_run.stderr);
+    assert!(bad_stderr.contains("CCL parse failed"), "{bad_stderr}");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&bad_source);
+}
+
+#[test]
 fn cli_simulate_calls_named_handlers_with_typed_args_storage_and_json() {
     let exe = env!("CARGO_BIN_EXE_canvas-contracts");
     let source = r#"contract Counter {

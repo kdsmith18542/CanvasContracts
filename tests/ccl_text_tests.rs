@@ -2,7 +2,9 @@
 //! CoreIR, source-level rule errors, interpreter behaviour and (when the Lean
 //! runner is built) the per-build checker over canonical CBOR.
 
-use canvas_contracts::ccl::{compile_text, core_to_text, parse_contract};
+use canvas_contracts::ccl::{
+    analyze_value_flow, compile_text, core_to_text, parse_contract, LimitStatus,
+};
 use canvas_contracts::core::{
     lean_checker::run_lean_checker, AbortReason, AssetDecl, AssetKind, AssetTransfer, BinaryOp,
     Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
@@ -2997,6 +2999,183 @@ contract PaymentContract {
         error.contains("`payment` is reserved and cannot be a local name"),
         "{error}"
     );
+}
+
+#[test]
+fn value_flow_analysis_bounds_sends_and_compares_limits() {
+    let source = r#"
+contract FlowAnalysis {
+  asset Native: u128
+
+  handler within(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 10 per call
+  {
+    send native to to asset Native(5)
+  }
+
+  handler within_arith(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 12 per call
+  {
+    send native to to asset Native(2 + 3)
+  }
+
+  handler exceeds(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 10 per call
+  {
+    send native to to asset Native(15)
+  }
+
+  handler unproven(to: Address, amount: u128)
+    by anyone
+    uses send(native)
+    limit amount <= 100 per call
+  {
+    send native to to asset Native(amount)
+  }
+
+  handler daily(to: Address)
+    by anyone
+    uses send(native), now
+    limit 5 <= 10 per day
+  {
+    send native to to asset Native(5)
+  }
+
+  handler dynamic_bound(to: Address, amount: u128, max_amount: u128)
+    by anyone
+    uses send(native)
+    limit amount <= max_amount per call
+  {
+    send native to to asset Native(2)
+  }
+
+  handler multiple(to: Address)
+    by anyone
+    uses send(native)
+    limit 7 <= 10 per call
+  {
+    send native to to asset Native(3)
+    send native to to asset Native(4)
+  }
+
+  handler multiple_exceeds(to: Address)
+    by anyone
+    uses send(native)
+    limit 5 <= 6 per call
+  {
+    send native to to asset Native(3)
+    send native to to asset Native(4)
+  }
+
+  handler none(to: Address)
+    by anyone
+    uses
+  {
+  }
+}
+"#;
+    let contract = parse_contract(source).unwrap();
+    let core = contract.to_core().unwrap();
+    let report = analyze_value_flow(&contract).unwrap();
+    assert_eq!(report.schema, "canvas.ccl-value-flow.v1");
+    assert_eq!(report.contract, "FlowAnalysis");
+    assert_eq!(report.text_hash, contract.text_hash());
+    assert_eq!(report.core_ir_hash, core.core_ir_hash().unwrap());
+    assert_eq!(report.handlers.len(), 9);
+    let by_name: BTreeMap<&str, &canvas_contracts::ccl::value_flow::CclHandlerFlow> = report
+        .handlers
+        .iter()
+        .map(|handler| (handler.handler.as_str(), handler))
+        .collect();
+
+    let within = by_name["within"];
+    assert_eq!(within.sends.len(), 1);
+    assert_eq!(within.sends[0].route, "native");
+    assert_eq!(within.sends[0].asset.as_deref(), Some("Native"));
+    assert_eq!((within.sends[0].min, within.sends[0].max), (5, 5));
+    assert_eq!(within.totals.len(), 1);
+    assert_eq!(within.totals[0].asset, "Native");
+    assert_eq!((within.totals[0].min, within.totals[0].max), (5, Some(5)));
+    assert_eq!(within.limits.len(), 1);
+    assert_eq!(within.limits[0].period, "call");
+    assert_eq!(within.limits[0].bound, Some(10));
+    assert_eq!(within.limits[0].min_outgoing, 5);
+    assert_eq!(within.limits[0].max_outgoing, Some(5));
+    assert_eq!(within.limits[0].status, LimitStatus::WithinLimit);
+
+    let within_arith = by_name["within_arith"];
+    assert_eq!(
+        (within_arith.sends[0].min, within_arith.sends[0].max),
+        (5, 5)
+    );
+    assert_eq!(within_arith.limits[0].status, LimitStatus::WithinLimit);
+
+    let exceeds = by_name["exceeds"];
+    assert_eq!((exceeds.sends[0].min, exceeds.sends[0].max), (15, 15));
+    assert_eq!(exceeds.limits[0].bound, Some(10));
+    assert_eq!(exceeds.limits[0].status, LimitStatus::ExceedsLimit);
+
+    let unproven = by_name["unproven"];
+    assert_eq!(
+        (unproven.sends[0].min, unproven.sends[0].max),
+        (0, u128::MAX)
+    );
+    assert_eq!(
+        (unproven.totals[0].min, unproven.totals[0].max),
+        (0, Some(u128::MAX))
+    );
+    assert_eq!(unproven.limits[0].status, LimitStatus::Unproven);
+
+    let daily = by_name["daily"];
+    assert_eq!(daily.limits[0].period, "day");
+    assert_eq!(daily.limits[0].bound, Some(10));
+    assert_eq!(daily.limits[0].status, LimitStatus::WithinLimit);
+
+    let dynamic_bound = by_name["dynamic_bound"];
+    assert_eq!(dynamic_bound.sends[0].max, 2);
+    assert_eq!(dynamic_bound.limits[0].bound, None);
+    assert_eq!(dynamic_bound.limits[0].status, LimitStatus::Unproven);
+
+    let multiple = by_name["multiple"];
+    assert_eq!(multiple.sends.len(), 2);
+    assert_eq!(
+        (multiple.totals[0].min, multiple.totals[0].max),
+        (7, Some(7))
+    );
+    assert_eq!(multiple.limits[0].status, LimitStatus::WithinLimit);
+
+    let multiple_exceeds = by_name["multiple_exceeds"];
+    assert_eq!(
+        (
+            multiple_exceeds.totals[0].min,
+            multiple_exceeds.totals[0].max
+        ),
+        (7, Some(7))
+    );
+    assert_eq!(multiple_exceeds.limits[0].status, LimitStatus::ExceedsLimit);
+
+    let none = by_name["none"];
+    assert!(none.sends.is_empty());
+    assert!(none.totals.is_empty());
+    assert!(none.limits.is_empty());
+
+    // JSON uses decimal strings for all u128 bounds.
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["schema"], "canvas.ccl-value-flow.v1");
+    assert_eq!(json["handlers"][0]["limits"][0]["bound"], "10");
+    assert_eq!(json["handlers"][0]["sends"][0]["max"], "5");
+    assert_eq!(
+        json["handlers"][3]["sends"][0]["max"],
+        u128::MAX.to_string()
+    );
+    assert_eq!(json["handlers"][3]["limits"][0]["status"], "unproven");
+    assert_eq!(json["handlers"][2]["limits"][0]["status"], "exceeds_limit");
 }
 
 #[test]

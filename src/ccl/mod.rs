@@ -27,6 +27,7 @@ pub mod lower;
 pub mod migrate;
 pub mod parser;
 pub mod printer;
+pub mod value_flow;
 
 pub use ast::Contract;
 pub use from_core::{core_to_contract, core_to_text, CoreToTextError};
@@ -34,6 +35,7 @@ pub use lower::lower;
 pub use migrate::{contract_identifier, graph_to_ccl, GraphToCclError, MigratedGraph};
 pub use parser::parse;
 pub use printer::format_contract;
+pub use value_flow::{analyze_value_flow, CclValueFlowReport, LimitStatus};
 
 use crate::core::CoreContract;
 use sha2::{Digest, Sha256};

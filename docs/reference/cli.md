@@ -578,6 +578,25 @@ canvas-contracts ccl check-upgrade --old v1.ccl --new v2.ccl [--json]
 | `--new <FILE>` | New CCL contract file |
 | `--json` | Emit a `canvas.schema-compat.v1` JSON report on stdout |
 
+### `ccl analyze`
+
+Run conservative static value-flow analysis over a CCL contract. The contract
+is parsed and lowered to CoreIR, outgoing send amounts get inclusive `[min,
+max]` interval bounds, per-call totals are summed per asset, and each declared
+`limit ... per call|day` clause is compared with the constant limit bound
+(`within_limit`, `exceeds_limit` or `unproven`). `--json` emits the
+`canvas.ccl-value-flow.v1` report (128-bit bounds as decimal strings;
+`max_outgoing`/`bound` may be `null`).
+
+```bash
+canvas-contracts ccl analyze --input contract.ccl [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input CCL file |
+| `--json` | Emit a `canvas.ccl-value-flow.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the

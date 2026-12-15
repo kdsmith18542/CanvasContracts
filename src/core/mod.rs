@@ -22,6 +22,7 @@ pub mod lean_checker;
 pub mod schema;
 #[doc(hidden)]
 pub mod serde_decimal;
+pub mod value_flow;
 pub mod wasm_backend;
 
 pub use cbor::{Cbor, CborError};

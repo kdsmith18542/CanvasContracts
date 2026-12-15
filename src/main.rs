@@ -16,7 +16,10 @@ use canvas_contracts::{
         sign_artifact_bundle, verify_artifact_manifest_upgrade,
         verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus, TrustedSigners,
     },
-    ccl::{graph_to_ccl, parse_contract},
+    ccl::{
+        analyze_value_flow as analyze_ccl_value_flow, graph_to_ccl, parse_contract,
+        value_flow::LimitStatus,
+    },
     chrononode::{
         resolve_archive_chrononode_url, submit_artifact_bundle, validate_content_hash_format,
     },
@@ -315,6 +318,15 @@ enum CclCommands {
         /// New CCL contract file
         #[arg(long)]
         new: String,
+        /// Emit a machine-readable JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run conservative static value-flow analysis on a CCL contract
+    Analyze {
+        /// Input CCL file
+        #[arg(short, long)]
+        input: String,
         /// Emit a machine-readable JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -703,6 +715,9 @@ fn main() -> CanvasResult<()> {
             CclCommands::CheckUpgrade { old, new, json } => {
                 ccl_check_upgrade(old, new, *json)?;
             }
+            CclCommands::Analyze { input, json } => {
+                ccl_analyze(input, *json)?;
+            }
         },
 
         Some(Commands::Release { action }) => match action {
@@ -992,6 +1007,59 @@ fn ccl_check_upgrade(old_path: &str, new_path: &str, json: bool) -> CanvasResult
             compatibility.violations.len()
         )))
     }
+}
+
+fn ccl_analyze(input: &str, json: bool) -> CanvasResult<()> {
+    let source = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let contract = parse_contract(&source)
+        .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
+    let report = analyze_ccl_value_flow(&contract)
+        .map_err(|error| CanvasError::Validation(format!("CCL lowering failed: {error}")))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "contract {} ({} handlers, {})",
+        report.contract,
+        report.handlers.len(),
+        report.core_ir_hash
+    );
+    for handler in &report.handlers {
+        println!("handler {}:", handler.handler);
+        if handler.sends.is_empty() {
+            println!("  sends: none");
+        }
+        for send in &handler.sends {
+            let asset = send.asset.as_deref().unwrap_or("(value-less)");
+            println!(
+                "  send {} asset {} amount {}..={}",
+                send.route, asset, send.min, send.max
+            );
+        }
+        for total in &handler.totals {
+            match total.max {
+                Some(max) => println!("  total asset {}: {}..={}", total.asset, total.min, max),
+                None => println!(
+                    "  total asset {}: >= {} (unbounded)",
+                    total.asset, total.min
+                ),
+            }
+        }
+        for limit in &handler.limits {
+            let bound = match limit.bound {
+                Some(bound) => bound.to_string(),
+                None => "non-constant".to_string(),
+            };
+            let status = match limit.status {
+                LimitStatus::WithinLimit => "within_limit",
+                LimitStatus::ExceedsLimit => "exceeds_limit",
+                LimitStatus::Unproven => "unproven",
+            };
+            println!("  limit per {} bound {}: {}", limit.period, bound, status);
+        }
+    }
+    Ok(())
 }
 
 fn ccl_migrate(input: &str, out: Option<&str>, json: bool) -> CanvasResult<()> {
