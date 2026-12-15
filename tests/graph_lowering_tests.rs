@@ -689,6 +689,281 @@ fn dynamic_if_on_boolean_storage_condition_lowers_and_matches_graph_executor() {
     }
 }
 
+fn dynamic_if_merge_tail_graph(flag: bool) -> VisualGraph {
+    let mut graph = VisualGraph::new("Dynamic Branch Merge Tail");
+    let start = Uuid::new_v4();
+    let write_flag = Uuid::new_v4();
+    let read_flag = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let true_write = Uuid::new_v4();
+    let false_write = Uuid::new_v4();
+    let merged_write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    let write_node = |id: Uuid, key: &str, value: serde_json::Value| {
+        flow_node(id, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!(key))
+            .with_property("value", value)
+    };
+    graph.add_node(write_node(write_flag, "flag", serde_json::json!(flag)));
+    graph.add_node(
+        flow_node(read_flag, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("flag")),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    graph.add_node(write_node(true_write, "ticket", serde_json::json!(true)));
+    graph.add_node(write_node(false_write, "ticket", serde_json::json!(false)));
+    graph.add_node(write_node(merged_write, "merged", serde_json::json!(true)));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_flag, "flow_in");
+    connect(&mut graph, write_flag, "flow_out", read_flag, "flow_in");
+    connect(&mut graph, read_flag, "flow_out", branch, "flow_in");
+    connect(&mut graph, read_flag, "value", branch, "condition");
+    connect(&mut graph, branch, "true_flow", true_write, "flow_in");
+    connect(&mut graph, branch, "false_flow", false_write, "flow_in");
+    connect(&mut graph, true_write, "flow_out", merged_write, "flow_in");
+    connect(&mut graph, false_write, "flow_out", merged_write, "flow_in");
+    connect(&mut graph, merged_write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn dynamic_if_branches_merge_into_a_shared_tail_and_match_graph_executor() {
+    for flag in [true, false] {
+        let graph = dynamic_if_merge_tail_graph(flag);
+        let name = if flag {
+            "dynamic_if_merge_true"
+        } else {
+            "dynamic_if_merge_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        let body = &handler.body;
+        let if_index = body
+            .iter()
+            .position(|stmt| matches!(stmt, Stmt::If { .. }))
+            .unwrap_or_else(|| panic!("{name}: expected runtime If in body"));
+        let tail = &body[if_index + 1..];
+        assert!(
+            tail.iter().any(|stmt| matches!(
+                stmt,
+                Stmt::PutStorage {
+                    key: Operand::Lit(Literal::Text(key)),
+                    value: Operand::Lit(Literal::Bool(true)),
+                    ..
+                } if key == "merged"
+            )),
+            "{name}: shared tail should write `merged` after the If: {tail:?}"
+        );
+        assert_eq!(
+            tail.iter()
+                .filter(|stmt| matches!(stmt, Stmt::PutStorage { key, .. } if *key == Operand::Lit(Literal::Text("merged".to_string()))))
+                .count(),
+            1,
+            "{name}: shared tail runs once"
+        );
+        let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+        assert!(migrated.text.contains("if v0 {"), "{}", migrated.text);
+        assert!(
+            migrated.text.contains("storage.put(\"merged\", true)"),
+            "{}",
+            migrated.text
+        );
+        assert_eq!(
+            canvas_contracts::ccl::parse_contract(&migrated.text)
+                .unwrap()
+                .to_core()
+                .unwrap(),
+            migrated.contract
+        );
+    }
+}
+
+#[test]
+fn connected_text_write_key_lowers_scalar_storage_and_matches_graph_executor() {
+    let mut graph = VisualGraph::new("Connected Write Key");
+    let start = Uuid::new_v4();
+    let write_slot = Uuid::new_v4();
+    let read_slot = Uuid::new_v4();
+    let write_dynamic = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(write_slot, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("slot"))
+            .with_property("value", serde_json::json!("dynamic-key")),
+    );
+    graph.add_node(
+        flow_node(read_slot, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+            .with_property("key", serde_json::json!("slot")),
+    );
+    graph.add_node(
+        flow_node(write_dynamic, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("value", serde_json::json!("written")),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_slot, "flow_in");
+    connect(&mut graph, write_slot, "flow_out", read_slot, "flow_in");
+    connect(&mut graph, read_slot, "flow_out", write_dynamic, "flow_in");
+    connect(&mut graph, read_slot, "value", write_dynamic, "key");
+    connect(&mut graph, write_dynamic, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("connected_write_key", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let body = &lowered.contract.handlers[0].body;
+    assert!(
+        body.iter().any(|stmt| matches!(
+            stmt,
+            Stmt::PutStorage {
+                key: Operand::Var(_),
+                value: Operand::Lit(Literal::Text(value)),
+                ..
+            } if value == "written"
+        )),
+        "expected a dynamic-key storage put: {body:?}"
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("connected dynamic text key")));
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    assert!(
+        migrated.text.contains("storage.put(v0, \"written\")"),
+        "{}",
+        migrated.text
+    );
+    assert_eq!(
+        canvas_contracts::ccl::parse_contract(&migrated.text)
+            .unwrap()
+            .to_core()
+            .unwrap(),
+        migrated.contract
+    );
+}
+
+#[test]
+fn connected_write_key_refuses_amount_maps_and_non_text_keys() {
+    let build =
+        |key_node: &str, key_port: &str, value: serde_json::Value| {
+            let mut graph = VisualGraph::new("Dynamic Key Refusal");
+            let start = Uuid::new_v4();
+            let key_source = Uuid::new_v4();
+            let write = Uuid::new_v4();
+            let end = Uuid::new_v4();
+            graph.add_node(
+                VisualNode::new(start, "Start", Position::new(0.0, 0.0))
+                    .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]),
+            );
+            graph.add_node(flow_node(key_source, key_node).with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new(key_port, "Value", ValueType::String),
+            ]));
+            graph.add_node(
+                flow_node(write, "WriteStorage")
+                    .with_inputs(vec![
+                        Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                        Port::new("key", "Key", ValueType::String).required(),
+                        Port::new("value", "Value", ValueType::Any).required(),
+                    ])
+                    .with_property("value", value),
+            );
+            graph.add_node(
+                VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+                    "flow_in",
+                    "Flow In",
+                    ValueType::Flow,
+                )
+                .required()]),
+            );
+            connect(&mut graph, start, "flow_out", key_source, "flow_in");
+            connect(&mut graph, key_source, "flow_out", write, "flow_in");
+            connect(&mut graph, key_source, key_port, write, "key");
+            connect(&mut graph, write, "flow_out", end, "flow_in");
+            graph
+        };
+
+    let error = lowering_error(&build("GetContractId", "contract_id", serde_json::json!(5)));
+    assert!(
+        error.contains("amount map with a connected dynamic key")
+            && error.contains("GraphExecutor overwrites"),
+        "{error}"
+    );
+
+    let error = lowering_error(&build("GetSender", "sender", serde_json::json!("value")));
+    assert!(
+        error.contains("dynamic storage keys must be text") && error.contains("address"),
+        "{error}"
+    );
+}
+
 fn single_write_graph(key: &str, value: serde_json::Value) -> VisualGraph {
     let mut graph = VisualGraph::new("Single Write");
     let start = Uuid::new_v4();

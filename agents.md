@@ -205,12 +205,19 @@ signatures never satisfy `--trusted-signers`.
   Keep Rust `src/core/interp.rs`, Lean `CanvasCore/Semantics.lean` and
   differential snapshots (`EntrySnapshot { key_hex, value }`) in lockstep.
   Graph lowering picks one `storage: Map<text, V>` value type per graph
-  (`u128`/`text`/`bool`) and refuses mixed types. A map with `max_entries:
+  (`u128`/`text`/`bool`) and refuses mixed types. `WriteStorage` keys may be a
+  constant string property or a connected dynamic `text` value for scalar
+  `text`/`bool` maps; dynamic amount-map writes and non-text keys are refused,
+  and `ReadStorage` still requires a constant key. A map with `max_entries:
   Some(N)` aborts `PutStorage` of a new key with `MapFull { map, max }` / JSON
   `map_full` once it holds `N` entries; existing-key updates and inserts after
   `StorageTake` frees a key still work. CCL spells bounded maps
   `Map<K, V, N>`; Rust and Lean interpreters enforce capacity in lockstep and
   the WASM back end still refuses `max_entries`.
+- **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
+  with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
+  `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls
+  for truncation, `MIN % -1` overflow and divide-by-zero.
 - **Conditionals**: `Stmt::If { condition, then_body, else_body }` evaluates a
   bool operand (non-bool aborts `type_mismatch`); branch-local binds/names are
   scoped to the branch and value IDs stay sequential across then/else in both
@@ -219,9 +226,9 @@ signatures never satisfy `--trusted-signers`.
   branch and outer linear state unchanged (`unbalanced_branch_linear`), and
   checks duplicate bind IDs across branches. CCL syntax is
   `if <expr> { ... } else { ... }`; sends inside branches are refused. Graph
-  lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; branch
-  merges are only allowed at a shared `End` and value-producing branch nodes
-  are refused.
+  lowering nests `Stmt::If` bodies for dynamic boolean `If` nodes; a shared
+  merge node and its tail lower once after the `If`, while branch-specific
+  nodes after a merge and value-producing branch nodes are refused.
 - **Logic connectives**: `ExprKind::And { left, right }`, `Or { left, right }`
   and `Not { operand }` evaluate operands eagerly (both `And`/`Or` operands
   are evaluated and consumed; no short-circuiting) and abort with
@@ -323,11 +330,14 @@ signatures never satisfy `--trusted-signers`.
   address reads hex-encode the 32 host bytes to 64 chars. Unsupported forms are
   refused with reasons; artifact build does not fall back to legacy WASM once
   CoreIR lowering succeeds.
-- **CCL binds and `take_all`**: `let` of a literal or parameter lowers to an
-  explicit CoreIR `Bind` (`Const`/`Param`) and `core_to_text` round-trips it
-  (negative `int` literals included); `map.take_all(key)` is sugar lowering to
-  `StorageGet` + linear `StorageTake` (prints back as the equivalent
-  `get`+`take`, so CoreIR round-trips exactly).
+- **CCL statements/literals and `take_all`**: `let` of a literal or parameter
+  lowers to an explicit CoreIR `Bind` (`Const`/`Param`) and `core_to_text`
+  round-trips it (all literals included: `()` = `Literal::Unit`, negative
+  literals and non-negative `int(N)` = `Literal::Int`); explicit typestate is
+  `state <- <State>` (`Stmt::SetState`, state must be declared; a storage map
+  named `state` still parses `state.put(...)`); `map.take_all(key)` is sugar
+  lowering to `StorageGet` + linear `StorageTake` (prints back as the
+  equivalent `get`+`take`, so CoreIR round-trips exactly).
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`
@@ -417,9 +427,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.
 - Remaining graph node families (`VerifySignature` signature verification,
-  ChronoNode/Resurgence) and dynamic branches that merge at a non-`End` node or
-  produce result values are still refused by graph lowering. Constant
-  `DecodeProof` graphs lower now; dynamic `proof_json` remains refused.
+  ChronoNode/Resurgence) and value-producing dynamic branches are still refused
+  by graph lowering; non-`End` merges lower with a shared tail, and scalar
+  `WriteStorage` accepts connected dynamic text keys. Constant `DecodeProof`
+  graphs lower now; dynamic `proof_json` remains refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

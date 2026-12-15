@@ -1795,6 +1795,176 @@ contract Binds {
 }
 
 #[test]
+fn explicit_set_state_parses_prints_lowers_and_roundtrips() {
+    let source = r#"
+contract Switch {
+  states Open | Closed
+  initial Open
+
+  storage {
+    state: Map<text, bool>
+  }
+
+  handler close() in Open
+    by anyone
+    uses write(state)
+  {
+    state.put("closed", true)
+    state <- Closed
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains("state.put(\"closed\", true)"),
+        "{canonical}"
+    );
+    assert!(canonical.contains("state <- Closed"), "{canonical}");
+    let core = tree.to_core().unwrap();
+    let body = &core.handler("close").unwrap().body;
+    assert_eq!(body.len(), 2);
+    assert!(matches!(body[1], Stmt::SetState { ref state } if state == "Closed"));
+    let text = core_to_text(&core).unwrap();
+    assert_eq!(text, canonical);
+    assert_eq!(parse_contract(&text).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("explicit_set_state", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    let outcome = interpreter.call("close", &[], &Caller::anyone()).unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Closed"));
+    let error = interpreter
+        .call("close", &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AbortReason::WrongState {
+            handler: "close".to_string(),
+            expected: "Open".to_string(),
+            actual: "Closed".to_string(),
+        }
+    );
+
+    let bad = parse_contract(&source.replace("state <- Closed", "state <- Missing")).unwrap();
+    let error = bad.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("state `Missing` is not declared in `states`"),
+        "{error}"
+    );
+    let malformed = parse_contract(&source.replace("state <- Closed", "state Closed")).unwrap_err();
+    assert!(
+        malformed.to_string().contains("expected `<-`"),
+        "{malformed}"
+    );
+}
+
+#[test]
+fn unit_and_signed_literals_parse_print_lower_and_roundtrip() {
+    let source = r#"
+contract Literals {
+  storage {
+    marks: Map<text, unit>
+    values: Map<text, i128>
+  }
+
+  handler set()
+    by anyone
+    uses write(marks), write(values), read(values), emit(Out)
+  {
+    marks.put("done", ())
+    values.put("zero", int(0))
+    values.put("positive", int(5))
+    values.put("negative", -7)
+    let mark = marks.get("done")
+    let value = values.get("positive")
+    emit Out(mark, value)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(canonical.contains("marks.put(\"done\", ())"), "{canonical}");
+    assert!(
+        canonical.contains("values.put(\"zero\", int(0))"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("values.put(\"positive\", int(5))"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("values.put(\"negative\", -7)"),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    let body = &core.handler("set").unwrap().body;
+    assert!(body.iter().any(|stmt| matches!(
+        stmt,
+        Stmt::PutStorage {
+            map,
+            value: Operand::Lit(Literal::Unit),
+            ..
+        } if map == "marks"
+    )));
+    for (key, expected) in [("zero", 0), ("positive", 5), ("negative", -7)] {
+        assert!(body.iter().any(|stmt| matches!(
+            stmt,
+            Stmt::PutStorage {
+                map,
+                key: Operand::Lit(Literal::Text(k)),
+                value: Operand::Lit(Literal::Int(v)),
+            } if map == "values" && k == key && *v == expected
+        )));
+    }
+
+    let text = core_to_text(&core).unwrap();
+    assert!(text.contains("marks.put(\"done\", ())"), "{text}");
+    assert!(text.contains("values.put(\"zero\", int(0))"), "{text}");
+    assert!(text.contains("values.put(\"positive\", int(5))"), "{text}");
+    assert!(text.contains("values.put(\"negative\", -7)"), "{text}");
+    assert_eq!(parse_contract(&text).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("unit_and_signed_literals", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    let outcome = interpreter.call("set", &[], &Caller::anyone()).unwrap();
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(outcome.events[0].event, "Out");
+    assert_eq!(outcome.events[0].data, vec![Value::Unit, Value::Int(5)]);
+    assert_eq!(
+        interpreter
+            .storage_value("marks", &Value::Text("done".to_string()))
+            .unwrap(),
+        Value::Unit
+    );
+    for (key, expected) in [("zero", 0), ("positive", 5), ("negative", -7)] {
+        assert_eq!(
+            interpreter
+                .storage_value("values", &Value::Text(key.to_string()))
+                .unwrap(),
+            Value::Int(expected)
+        );
+    }
+
+    for (literal, expected) in [
+        (
+            "int(170141183460469231731687303715884105728)",
+            "does not fit in i128",
+        ),
+        (
+            "int(-170141183460469231731687303715884105729)",
+            "does not fit in i128",
+        ),
+        ("int(-0)", "negative zero"),
+        ("int(true)", "expects an integer literal"),
+    ] {
+        let source =
+            format!("contract Bad {{ handler h() by anyone uses {{ let x = {literal} }} }}");
+        let error = parse_contract(&source).unwrap_err().to_string();
+        assert!(error.contains(expected), "{literal}: {error}");
+    }
+}
+
+#[test]
 fn take_all_desugars_to_get_and_take_and_conserves_linear_assets() {
     let source = r#"
 contract Vault {
@@ -1911,8 +2081,15 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
             }],
             sends: vec![],
         });
-    let error = core_to_text(&set_state).unwrap_err().to_string();
-    assert!(error.contains("SetState"), "{error}");
+    let set_state_text = core_to_text(&set_state).unwrap();
+    assert!(
+        set_state_text.contains("state <- Closed"),
+        "{set_state_text}"
+    );
+    assert_eq!(
+        parse_contract(&set_state_text).unwrap().to_core().unwrap(),
+        set_state
+    );
 
     let const_bind = CoreContract::new("ConstBind").with_handler(Handler {
         name: "run".to_string(),

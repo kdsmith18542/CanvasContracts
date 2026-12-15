@@ -151,6 +151,8 @@ def checkedDivI (a b : Int) : Run Int :=
 def checkedRemI (a b : Int) : Run Int :=
   if b == 0 then
     .error .divideByZero
+  else if a == minInt128 && b == -1 then
+    .error .overflow
   else
     let r := truncRem a b
     if minInt128 ≤ r ∧ r ≤ maxInt128 then .ok r else .error .overflow
@@ -841,6 +843,11 @@ theorem checkedSubU_underflow (a b : Nat) (h : a < b) : checkedSubU a b = .error
   unfold checkedSubU
   have hnot : ¬ b ≤ a := Nat.not_le.mpr h
   simp [hnot]
+
+/-- Signed remainder traps on `i128::MIN % -1`, matching Rust's `checked_rem`. -/
+theorem checkedRemI_min_neg_one_overflows :
+    checkedRemI minInt128 (-1) = .error .overflow := by
+  simp [checkedRemI, minInt128]
 
 /-- Any successful call returns an interpreter whose contract is unchanged. -/
 theorem call_keeps_contract (interpreter : Interpreter) (handlerName : String)

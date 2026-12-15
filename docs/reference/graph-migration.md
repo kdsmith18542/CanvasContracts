@@ -74,8 +74,8 @@ reviewer.
 | `Start`, `End` | flow bookkeeping only |
 | `Add`, `Subtract`, `Multiply`, `Divide` | `CheckedBinOp` statements on `u128` values (inputs from connections or non-negative integer properties) |
 | `And`, `Or`, `Not` | eager boolean `ExprKind::And`/`Or`/`Not` statements with `CoreType::Bool`; inputs are boolean properties or connected boolean values (for example `ReadStorage` of a `Map<text, bool>` key or another logic node) |
-| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch nodes must not merge except at a shared `End`, and branch nodes with result values are refused |
-| `WriteStorage` | `storage.put(<constant text key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; mixed value types are refused |
+| `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch-exclusive nodes run inside the `If` and a shared merge node and its tail are emitted once after it, while branch-specific nodes after a merge and branch nodes with result values are refused |
+| `WriteStorage` | `storage.put(<key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; `<key>` is a constant string property or a connected dynamic `text` value (dynamic keys are allowed for scalar `text`/`bool` maps, where `put` overwrites in both engines, and refused for amount maps); mixed value types are refused |
 | `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
 | `GetSender` | `bind vN = CallerAddress` with type `CoreType::Address`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `unauthorized` when the caller has no address |
 | `GetContractId` | `bind vN = ContractId` with `CoreType::Text`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `missing_env` (`name: "contract_id"`) when the call environment has no contract ID. A legacy `contract_id` property override is refused |
@@ -134,9 +134,10 @@ reviewer.
   external data nodes). `DecodeProof` with a constant `proof_json` property is
   supported; connected/dynamic or invalid proof JSON is refused.
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
-  CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
-  (a non-`End` node reachable by both branches), and **value-producing nodes
-  inside a dynamic branch**.
+  CoreIR type is not `bool`, e.g. an `Add` result), **branch-specific nodes
+  after a shared merge**, and **value-producing nodes inside a dynamic
+  branch**. A shared merge node and tail (not only `End`) lower once after the
+  `If`.
 - **Hash inputs**: `HashSha256` requires a string `input` property or a
   connected `bytes`/`text`/`address` value; missing inputs, non-string
   properties and connected values of other CoreIR types (e.g. `u128`
@@ -170,8 +171,13 @@ reviewer.
   are allowed because `put` overwrites them in both engines.
 - **`ReadStorage` before any write of that key**: `GraphExecutor` reads `null`
   while CoreIR returns a typed default.
-- **Connected (dynamic) keys** for storage nodes; only constant string keys are
-  supported.
+- **Connected (dynamic) storage keys**: `WriteStorage` accepts a connected
+  `text` key for scalar `text`/`bool` maps (overwriting entries in both
+  engines) and refuses connected keys for amount maps because `GraphExecutor`
+  overwrites while CoreIR amount-map `put` accumulates. Non-`text` connected
+  keys (for example `GetSender` addresses) are refused, and `ReadStorage` still
+  requires a constant string key because `GraphExecutor` returns `null` for
+  missing keys while CoreIR returns typed defaults.
 - **Cycles**.
 
 ## Fidelity tests
@@ -193,8 +199,12 @@ Covered fixtures: `simple_arithmetic` (value 30), `multi_arithmetic` (6),
 `"false_path"` through constant `If` folding), plus synthetic graphs for
 constant `If` branches (only the active branch is lowered), dynamic `If` on a
 stored boolean flag (both true/false outcomes, shared `End`, nested CCL
-`if` migration), boolean/string scalar writes, repeated scalar overwrite,
-mixed-type refusal, a read → add arithmetic flow (`42 + 8 = 50`), an empty
+`if` migration), dynamic `If` branches merging into a shared non-`End` tail
+(emitted once after the `If`, both outcomes, CCL round-trip), connected
+dynamic text write keys on scalar maps (both `GraphExecutor` engines agree on
+storage), boolean/string scalar writes, repeated scalar overwrite,
+mixed-type refusal, dynamic-key/amount-map and non-text-key refusals, a read →
+add arithmetic flow (`42 + 8 = 50`), an empty
 `Start → End` no-op, `And`/`Or` truth-table properties and `Not` graphs (CCL
 migration and Lean checker included), connected boolean logic (`ReadStorage`
 → `Not` → `And` → `Or`) feeding a dynamic `If` for both true and false branch
@@ -257,13 +267,16 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   build with a back-end reason instead of falling back. Retiring the legacy
   path waits for the remaining nodes and back-end features.
 - Converting the remaining nodes (`VerifySignature` signature verification,
-  external Chrono/Resurgence nodes, and merging/value-producing dynamic
-  branches) comes with the back-end and library work; those graphs are refused
-  by both `lower_graph` and `graph_to_ccl` with reasons. Constant
-  `DecodeProof` graphs now lower to CoreIR `Const` binds. The CoreIR WASM back
-  end supports linear amount operations (`StorageTake` and `AssetMerge` with
-  linear binds), typestate handlers (`in_state`/`next_state`/`SetState`) and
-  non-text storage keys (`u128`/`bytes`/`bool`), but still refuses parameters,
-  `AssetMint`, multiple handlers, non-`anyone` guards, sends, `max_entries`,
-  int keys/values and unit/int literals. CLI `compile` uses the CoreIR back
-  end for lowerable graphs and keeps the legacy path for the rest.
+  external Chrono/Resurgence nodes, and value-producing dynamic branches) comes
+  with the back-end and library work; those graphs are refused by both
+  `lower_graph` and `graph_to_ccl` with reasons. Dynamic branches that merge
+  into a shared non-`End` tail now lower, and connected dynamic text write keys
+  work for scalar storage maps. Constant `DecodeProof` graphs lower to CoreIR
+  `Const` binds. The CoreIR WASM back end supports multiple handlers, typed
+  parameters (`uint`/`int`/`bool`/`text`/`address`/`bytes`), linear amount
+  operations (`StorageTake`/`AssetMerge`), typestate (`in_state`/`next_state`/
+  `SetState`), `int`/`unit` values and keys, and `text`/`address`/`bytes`/
+  `u128`/`int`/`bool` storage keys, but still refuses `AssetMint`, non-`anyone`
+  guards, queued sends, `max_entries` and unsupported parameter/key/value
+  types. CLI `compile` uses the CoreIR back end for lowerable graphs and keeps
+  the legacy path for the rest.

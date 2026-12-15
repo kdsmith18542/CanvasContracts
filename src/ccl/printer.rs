@@ -142,7 +142,9 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
     let precedence = expr_precedence(expr);
     let text = match expr {
         Expr::UInt(value) => value.to_string(),
+        Expr::Int(value) if *value >= 0 => format!("int({value})"),
         Expr::Int(value) => value.to_string(),
+        Expr::Unit => "()".to_string(),
         Expr::Bool(value) => value.to_string(),
         Expr::Text(text) => format_string(text),
         Expr::Bytes(bytes) => format!("b\"{}\"", hex::encode(bytes)),
@@ -245,6 +247,7 @@ pub fn format_stmt(stmt: &Stmt) -> String {
             format!("emit {event}({})", args.join(", "))
         }
         Stmt::Revert { reason } => format!("revert {}", format_string(reason)),
+        Stmt::SetState { state } => format!("state <- {state}"),
         Stmt::Send {
             route,
             recipient,

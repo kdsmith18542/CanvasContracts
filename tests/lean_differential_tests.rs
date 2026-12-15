@@ -1545,6 +1545,33 @@ fn toolbox_contract() -> CoreContract {
             sends: vec![],
         })
         .with_handler(Handler {
+            name: "int_rem".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("IntRem".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                param("a", CoreType::Int { bits: 128 }),
+                param("b", CoreType::Int { bits: 128 }),
+            ],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Rem,
+                        left: param_op(0),
+                        right: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "IntRem".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
             name: "merge".to_string(),
             by: CallerSpec::Anyone,
             uses: vec![Effect::Write("data".to_string())],
@@ -1814,6 +1841,9 @@ fn toolbox_scenario() -> Scenario {
                 nobody.clone(),
             ),
             call("nope", no_args(), nobody.clone()),
+            call("int_rem", two(int(-7), int(2)), nobody.clone()),
+            call("int_rem", two(int(i128::MIN), int(-1)), nobody.clone()),
+            call("int_rem", two(int(5), int(0)), nobody.clone()),
         ],
     }
 }
@@ -2230,6 +2260,8 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
         (26, "arity_mismatch"),
         (28, "wrong_state"),
         (30, "unknown_handler"),
+        (32, "overflow"),
+        (33, "divide_by_zero"),
     ];
     for (index, kind) in expected_aborts {
         assert_eq!(
@@ -2300,6 +2332,11 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
     // Signed division truncates toward zero: -7 / 2 == -3.
     let int_div = serde_json::to_value(&outcome.results[11]).unwrap();
     assert_eq!(int_div["events"][0]["data"][0]["value"], "-3");
+    // Signed remainder follows the same truncation rule: -7 % 2 == -1;
+    // i128::MIN % -1 traps with overflow like Rust's checked_rem.
+    assert!(outcome.results[31].ok);
+    let int_rem = serde_json::to_value(&outcome.results[31]).unwrap();
+    assert_eq!(int_rem["events"][0]["data"][0]["value"], "-1");
 }
 
 #[test]

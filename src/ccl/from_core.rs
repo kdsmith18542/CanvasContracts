@@ -157,17 +157,10 @@ fn type_expr(ty: &CoreType) -> Result<TypeExpr, CoreToTextError> {
 
 fn literal_expr(literal: &Literal) -> Result<Expr, CoreToTextError> {
     match literal {
-        Literal::Unit => unsupported("unit literal cannot be represented in CCL text yet"),
+        Literal::Unit => Ok(Expr::Unit),
         Literal::Bool(value) => Ok(Expr::Bool(*value)),
         Literal::UInt(value) => Ok(Expr::UInt(*value)),
-        Literal::Int(value) => {
-            if *value >= 0 {
-                return unsupported(format!(
-                    "non-negative CoreIR i128 literal {value} cannot be represented faithfully in CCL text (bare integer literals lower as u128)"
-                ));
-            }
-            Ok(Expr::Int(*value))
-        }
+        Literal::Int(value) => Ok(Expr::Int(*value)),
         Literal::Text(text) => Ok(Expr::Text(text.clone())),
         Literal::Bytes(bytes) => Ok(Expr::Bytes(bytes.clone())),
     }
@@ -597,10 +590,11 @@ impl HandlerConverter<'_> {
                     expr,
                 } => self.lower_bind(*result, *linear, expr)?,
                 CoreStmt::PutStorage { map, key, value } => self.lower_put(map, key, value)?,
-                CoreStmt::SetState { .. } => {
-                    return self.error(
-                        "explicit `SetState` statements are not representable in CCL text; declare the state transition on the handler (`in State -> NextState`)",
-                    )
+                CoreStmt::SetState { state } => {
+                    ensure_identifier("state", state)?;
+                    self.statements.push(Stmt::SetState {
+                        state: state.clone(),
+                    });
                 }
                 CoreStmt::Emit { event, data } => self.lower_emit(event, data)?,
                 CoreStmt::Revert { reason } => {
@@ -810,8 +804,8 @@ fn handler_to_contract(
 /// Converts a CoreIR contract to the CCL syntax tree that prints it.
 ///
 /// Returns [`CoreToTextError`] for CoreIR forms the text front end cannot
-/// express faithfully (for example `SetState` statements, constant/parameter
-/// bindings, `Map` capacities, unit literals, or sends without a linear asset).
+/// express faithfully (for example asset kind `vault`, literal send
+/// recipients, or sends with an undeclared asset).
 pub fn core_to_contract(core: &CoreContract) -> Result<Contract, CoreToTextError> {
     if core.schema != CORE_IR_SCHEMA {
         return unsupported(format!(

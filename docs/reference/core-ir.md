@@ -84,6 +84,9 @@ rules that the Lean semantics will define:
   match `caller.actors[A]`; `in_state` must equal the current typestate.
 - **Checked arithmetic:** unsigned and signed `Add`/`Sub`/`Mul`/`Div`/`Rem`
   abort with `Overflow`, `Underflow` or `DivideByZero` instead of wrapping.
+  Signed division and remainder truncate toward zero; `i128::MIN / -1` and
+  `i128::MIN % -1` both abort with `Overflow` in the Rust and Lean
+  interpreters (and trap in the WASM back end).
 - **Environment reads:** `CallerAddress` reads `caller.address` (aborting
   `unauthorized` when missing); `ContractId`, `BlockHeight` and `Now` read
   `caller.contract_id` (text), `caller.block_height` (uint) and
@@ -145,13 +148,14 @@ linear coins, actor guards, typestate transitions and queued sends.
 
 [`lean/`](../../lean) holds the Lean 4 model of the same CoreIR (`CanvasCore.Types`)
 and an executable reference interpreter (`CanvasCore.Semantics`) that mirrors
-the Rust rules: guards, checked 128-bit arithmetic (signed division truncated
-toward zero), linear-value use counting, storage maps keyed by tagged
+the Rust rules: guards, checked 128-bit arithmetic (signed division/remainder
+truncated toward zero, with `i128::MIN / -1` and `i128::MIN % -1` rejecting as
+overflow), linear-value use counting, storage maps keyed by tagged
 big-endian/UTF-8 bytes, capability-gated minting, typestate and atomic queued
 sends. `CanvasCore.Examples` defines the same `Token` and `Escrow` contracts in
 Lean and checks their scenarios at compile time with `#guard`; a few small
 facts are proved (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`call_keeps_contract`).
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`).
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain
@@ -183,9 +187,10 @@ JSON for:
   release-once typestate, atomic abort (6 calls);
 - **linear_rules** — dropped and reused linear coins leave storage untouched
   (3 calls);
-- **toolbox** — every `CoreType` variant, every expression form, abort reasons,
-  `u128`/`i128` edge cases, truncated signed division and key encodings for
-  bytes/text/bool/int keys (31 calls).
+- **toolbox** - every `CoreType` variant, every expression form, abort reasons,
+  `u128`/`i128` edge cases, truncated signed division and remainder (including
+  `i128::MIN % -1` overflow) and key encodings for bytes/text/bool/int keys
+  (34 calls).
 - **typed_storage** - `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 - **bounded_maps** - `Map<text, u128, 2>` and `Map<text, text, 1>` fill to

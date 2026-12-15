@@ -93,6 +93,9 @@ pub enum Stmt {
     Revert {
         reason: String,
     },
+    SetState {
+        state: String,
+    },
     Send {
         route: String,
         recipient: Expr,
@@ -117,8 +120,10 @@ pub enum SendValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     UInt(u128),
-    /// Negative integer literal (non-negative values are [`Expr::UInt`]).
+    /// Signed integer literal: a negative literal (`-7`) or the explicit
+    /// non-negative form `int(7)` (bare non-negative literals are [`Expr::UInt`]).
     Int(i128),
+    Unit,
     Bool(bool),
     Text(String),
     Bytes(Vec<u8>),

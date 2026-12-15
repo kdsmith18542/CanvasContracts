@@ -241,6 +241,7 @@ struct LinearEntry {
 struct LowerCtx<'a> {
     handler: &'a Handler,
     asset_names: &'a [String],
+    states: &'a [String],
     storage_types: &'a BTreeMap<String, CoreType>,
     params: BTreeMap<String, u32>,
     locals: BTreeMap<String, Operand>,
@@ -435,6 +436,9 @@ impl LowerCtx<'_> {
                     Expr::Int(value) => Some(ExprKind::Const {
                         value: Literal::Int(*value),
                     }),
+                    Expr::Unit => Some(ExprKind::Const {
+                        value: Literal::Unit,
+                    }),
                     Expr::Bool(value) => Some(ExprKind::Const {
                         value: Literal::Bool(*value),
                     }),
@@ -523,6 +527,18 @@ impl LowerCtx<'_> {
                     reason: reason.clone(),
                 });
                 self.seen_revert = true;
+                Ok(())
+            }
+            Stmt::SetState { state } => {
+                if !self.states.iter().any(|declared| declared == state) {
+                    return self.error(format!(
+                        "handler `{}`: state `{state}` is not declared in `states`",
+                        self.handler.name
+                    ));
+                }
+                self.statements.push(CoreStmt::SetState {
+                    state: state.clone(),
+                });
                 Ok(())
             }
             Stmt::If {
@@ -667,6 +683,7 @@ impl LowerCtx<'_> {
         match expr {
             Expr::UInt(value) => Ok(Operand::Lit(Literal::UInt(*value))),
             Expr::Int(value) => Ok(Operand::Lit(Literal::Int(*value))),
+            Expr::Unit => Ok(Operand::Lit(Literal::Unit)),
             Expr::Bool(value) => Ok(Operand::Lit(Literal::Bool(*value))),
             Expr::Text(value) => Ok(Operand::Lit(Literal::Text(value.clone()))),
             Expr::Bytes(value) => Ok(Operand::Lit(Literal::Bytes(value.clone()))),
@@ -1081,6 +1098,7 @@ fn lower_handler(
     let mut ctx = LowerCtx {
         handler,
         asset_names,
+        states,
         storage_types,
         params: param_index,
         locals: BTreeMap::new(),

@@ -90,6 +90,10 @@ contract <Name> {
   - `revert "<reason>"` — aborts the handler call atomically with a constant
     string reason (`Stmt::Revert`); no statement may follow a `revert` in the
     same block;
+  - `state <- <State>` — sets the handler typestate explicitly
+    (`Stmt::SetState`); the state must be declared in `states` and may also be
+    used on handlers without an `in ... -> ...` transition clause (a storage
+    map named `state` can still be written as `state.put(...)`);
   - `send <route> to <recipient> <- <asset-expr>` — queues an outgoing
     message carrying a linear asset value (`SendMessage.value = Some(...)`);
     no statement may follow a `send` (messages leave after the handler body),
@@ -108,7 +112,10 @@ contract <Name> {
     branch, and outer linear values cannot be consumed inside a branch (a
     branch-local linear value must be consumed inside its branch).
 - **Expressions**: unsigned and negative integer literals (`1_000_000`
-  allowed), `true`/`false`, `"strings"` with `\" \\ \n \t \r \0` escapes,
+  allowed), the explicit signed literal `int(<integer>)` (optional `-`; all
+  values must fit in `i128`, so `int(5)` and `int(0)` lower to `Literal::Int`
+  instead of `Literal::UInt`), the unit literal `()`, `true`/`false`,
+  `"strings"` with `\" \\ \n \t \r \0` escapes,
   `b"<hex>"` bytes, identifiers (parameters or locals), environment reads
   `sender` (the caller address), `contract_id` (the contract identifier),
   `block_height` and `now` (the block timestamp, requiring `uses now`), method
@@ -142,7 +149,8 @@ rule:
 - `Asset.mint` needs `cap` in scope from `by role <Role>`; `cap` is only valid
   as its first argument;
 - assets, roles, states, storage fields and names must be declared (and not
-  duplicated); `initial` and `in`/`->` states must exist;
+  duplicated); `initial`, `in`/`->` and explicit `state <- <State>` states must
+  exist;
 - storage operations need matching `uses` effects: `get`/`take` require
   `read(map)` or `write(map)`, `put` requires `write(map)`, `emit` requires
   `emit(Event)`, `send` requires `send(route)`;
@@ -181,19 +189,21 @@ produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `Map<text, u128, 4>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
 `&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, `Halt` with
-`revert`, `Hash` with `sha256`, pure handlers with empty `uses`, and the
-migrated arithmetic/storage/branching/message/logic/system/event/revert/hash
-fixtures).
+`revert`, `Hash` with `sha256`, explicit `state <- <State>` transitions,
+`()` unit literals and `int(N)` signed literals, pure handlers with empty
+`uses`, and the migrated arithmetic/storage/branching/message/logic/system/
+event/revert/hash fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
-`CoreToTextError` with a reason: explicit `SetState` statements (declare
-`in State -> NextState` on the handler instead), asset kind `vault`, `unit`
-literals, non-negative `int` literals, send recipients that are neither
-bindings/parameters nor text literals, sends declaring an undeclared asset,
-and names that are not CCL identifiers. `let` bindings of literals and
-parameters lower to explicit CoreIR `Bind` nodes (`Const`/`Param`) and
-round-trip through `core_to_text`; `take_all` prints as the equivalent
-`get`+`take` CoreIR form (each form lowers to the same CoreIR).
+`CoreToTextError` with a reason: asset kind `vault`, send recipients that are
+neither bindings/parameters nor text literals, sends declaring an undeclared
+asset, and names that are not CCL identifiers. Explicit `SetState` prints as
+`state <- <State>`, `Literal::Unit` prints as `()`, and non-negative
+`Literal::Int` values print as `int(N)` (negative values print as `-N`).
+`let` bindings of literals and parameters lower to explicit CoreIR `Bind`
+nodes (`Const`/`Param`) and round-trip through `core_to_text`; `take_all`
+prints as the equivalent `get`+`take` CoreIR form (each form lowers to the
+same CoreIR).
 
 ## Graph → CCL migration
 
@@ -254,7 +264,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (21 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (23 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -295,5 +305,8 @@ without writing a WASM file. It also drives `simulate --method --arg
 --storage --json` over a compiled CCL contract across both handlers, feeding
 the first call's emitted storage into the second call and checking typed
 argument decoding and rejection paths. The CCL tests also cover `let` binds of
-literals/parameters (`Bind` `Const`/`Param` round-trip) and `take_all()`
-linear-asset desugaring/execution.
+literals/parameters (`Bind` `Const`/`Param` round-trip), `take_all()`
+linear-asset desugaring/execution, explicit `state <- <State>` transitions
+(including a storage map named `state`, round-trip, interpreter state change
+and undeclared-state refusal), and `()`/`int(N)` literals (storage/events,
+compiler range errors and CoreIR round-trip).

@@ -390,7 +390,7 @@ impl Parser {
                 token.line,
                 token.col,
                 format!(
-                    "expected statement (`let`, `map.put`, `emit`, `revert`, `if` or `send`), found {}",
+                    "expected statement (`let`, `map.put`, `emit`, `revert`, `state <- <State>`, `if` or `send`), found {}",
                     token.kind.describe()
                 ),
             ));
@@ -424,6 +424,21 @@ impl Parser {
                         ),
                     )),
                 }
+            }
+            "state" => {
+                // `state <- Next` sets typestate explicitly; `state.put(...)`
+                // remains valid for a storage map named `state`.
+                let next_is_dot = matches!(
+                    self.tokens.get(self.pos + 1).map(|next| &next.kind),
+                    Some(TokenKind::Dot)
+                );
+                if next_is_dot {
+                    return self.parse_put_statement(&token);
+                }
+                self.bump();
+                self.expect(TokenKind::LeftArrow, "`<-`")?;
+                let state = self.expect_ident()?;
+                Ok(Stmt::SetState { state })
             }
             "if" => {
                 self.bump();
@@ -477,34 +492,36 @@ impl Parser {
                     value,
                 })
             }
-            _ => {
-                let map = self.expect_ident()?;
-                self.expect(TokenKind::Dot, "`.`")?;
-                let method = self.expect_ident()?;
-                if method != "put" {
-                    return Err(CclError::new(
-                        token.line,
-                        token.col,
-                        format!(
-                            "unknown statement `{map}.{method}(...)`; only `map.put(key, value)` can be used as a statement"
-                        ),
-                    ));
-                }
-                self.expect(TokenKind::LParen, "`(`")?;
-                let args = self.parse_args()?;
-                if args.len() != 2 {
-                    return Err(CclError::new(
-                        token.line,
-                        token.col,
-                        format!("`{map}.put` expects 2 arguments (key, value)"),
-                    ));
-                }
-                let mut args = args.into_iter();
-                let key = args.next().unwrap();
-                let value = args.next().unwrap();
-                Ok(Stmt::Put { map, key, value })
-            }
+            _ => self.parse_put_statement(&token),
         }
+    }
+
+    fn parse_put_statement(&mut self, token: &Token) -> Result<Stmt, CclError> {
+        let map = self.expect_ident()?;
+        self.expect(TokenKind::Dot, "`.`")?;
+        let method = self.expect_ident()?;
+        if method != "put" {
+            return Err(CclError::new(
+                token.line,
+                token.col,
+                format!(
+                    "unknown statement `{map}.{method}(...)`; only `map.put(key, value)` can be used as a statement"
+                ),
+            ));
+        }
+        self.expect(TokenKind::LParen, "`(`")?;
+        let args = self.parse_args()?;
+        if args.len() != 2 {
+            return Err(CclError::new(
+                token.line,
+                token.col,
+                format!("`{map}.put` expects 2 arguments (key, value)"),
+            ));
+        }
+        let mut args = args.into_iter();
+        let key = args.next().unwrap();
+        let value = args.next().unwrap();
+        Ok(Stmt::Put { map, key, value })
     }
 
     fn parse_args(&mut self) -> Result<Vec<Expr>, CclError> {
@@ -676,6 +693,10 @@ impl Parser {
             TokenKind::Str(text) => Ok(Expr::Text(text)),
             TokenKind::Bytes(bytes) => Ok(Expr::Bytes(bytes)),
             TokenKind::LParen => {
+                if matches!(self.peek_kind(), TokenKind::RParen) {
+                    self.bump();
+                    return Ok(Expr::Unit);
+                }
                 let expr = self.parse_expr()?;
                 self.expect(TokenKind::RParen, "`)`")?;
                 Ok(expr)
@@ -724,11 +745,14 @@ impl Parser {
                         let mut args = args.into_iter();
                         return Ok(Expr::Sha256(Box::new(args.next().unwrap())));
                     }
+                    if name == "int" {
+                        return self.parse_int_literal(token.line, token.col);
+                    }
                     return Err(CclError::new(
                         token.line,
                         token.col,
                         format!(
-                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)` is a built-in function)"
+                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)` and `int(N)` are built-in functions)"
                         ),
                     ));
                 }
@@ -740,5 +764,56 @@ impl Parser {
                 format!("expected expression, found {}", other.describe()),
             )),
         }
+    }
+
+    fn parse_int_literal(&mut self, line: usize, col: usize) -> Result<Expr, CclError> {
+        self.expect(TokenKind::LParen, "`(`")?;
+        let negative = if matches!(self.peek_kind(), TokenKind::Minus) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let number_token = self.bump();
+        let TokenKind::Number(value) = number_token.kind else {
+            return Err(CclError::new(
+                number_token.line,
+                number_token.col,
+                format!(
+                    "`int(...)` expects an integer literal, found {}",
+                    number_token.kind.describe()
+                ),
+            ));
+        };
+        let signed = if negative {
+            if value == 0 {
+                return Err(CclError::new(
+                    line,
+                    col,
+                    "negative zero is not a valid literal",
+                ));
+            }
+            if value == (1u128 << 127) {
+                i128::MIN
+            } else if value <= i128::MAX as u128 {
+                -(value as i128)
+            } else {
+                return Err(CclError::new(
+                    line,
+                    col,
+                    "signed integer literal does not fit in i128",
+                ));
+            }
+        } else if value <= i128::MAX as u128 {
+            value as i128
+        } else {
+            return Err(CclError::new(
+                line,
+                col,
+                "signed integer literal does not fit in i128",
+            ));
+        };
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(Expr::Int(signed))
     }
 }

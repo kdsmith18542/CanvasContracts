@@ -150,6 +150,7 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         written_keys: Vec::new(),
         last_value: None,
         storage_used: false,
+        storage_written: false,
         storage_value_type: None,
         assets: Vec::new(),
         sends: Vec::new(),
@@ -190,6 +191,7 @@ struct Lowerer<'a> {
     written_keys: Vec<String>,
     last_value: Option<Operand>,
     storage_used: bool,
+    storage_written: bool,
     storage_value_type: Option<CoreType>,
     assets: Vec<AssetDecl>,
     sends: Vec<SendMessage>,
@@ -327,24 +329,24 @@ impl Lowerer<'_> {
     ) -> Result<(), GraphLoweringError> {
         let mut then_nodes = self.branch_region(node.id, "true_flow");
         let false_nodes_all = self.branch_region(node.id, "false_flow");
-        let shared: Vec<NodeId> = then_nodes
+        let shared: HashSet<NodeId> = then_nodes
             .iter()
             .filter(|id| false_nodes_all.contains(id))
-            .cloned()
+            .copied()
             .collect();
-        for shared_id in &shared {
-            let node_type = self
-                .ir
-                .nodes
-                .get(shared_id)
-                .map(|shared| shared.node_type.as_str())
-                .unwrap_or("?");
-            if node_type != "End" {
+        // Shared nodes are the merge point and tail after it; they must come
+        // after every branch-exclusive node in each branch's topological order.
+        // Otherwise one branch has branch-specific work after the merge.
+        for (branch_name, region) in [("then", &then_nodes), ("else", &false_nodes_all)] {
+            if region
+                .iter()
+                .skip_while(|id| !shared.contains(id))
+                .any(|id| !shared.contains(id))
+            {
                 return Err(GraphLoweringError::new(format!(
-                    "{label}: true and false branches merge at {node_type} node `{shared_id}`; dynamic branch merges are not lowered yet"
+                    "{label}: {branch_name} branch has branch-specific nodes after a shared merge node; only branches that converge into a shared tail are lowered"
                 )));
             }
-            self.handled_nodes.insert(*shared_id);
         }
         then_nodes.retain(|id| !shared.contains(id));
         let mut else_nodes = false_nodes_all;
@@ -354,6 +356,10 @@ impl Lowerer<'_> {
             self.lower_branch_nodes(node.id, "true_flow", &then_nodes, label, "then")?;
         let else_body =
             self.lower_branch_nodes(node.id, "false_flow", &else_nodes, label, "else")?;
+        // Both arms are emitted, so the shared tail after the If is reachable
+        // whichever run-time condition holds.
+        self.flow.insert((node.id, "true_flow".to_string()), true);
+        self.flow.insert((node.id, "false_flow".to_string()), true);
         self.statements.push(Stmt::If {
             condition,
             then_body,
@@ -526,7 +532,10 @@ impl Lowerer<'_> {
                 self.flow.insert((node.id, "flow_out".to_string()), true);
             }
             "WriteStorage" => {
-                let key = self.constant_key(node, &label)?;
+                let (key_operand, constant_key) = self.resolve_write_key(node, &label)?;
+                let key_desc = constant_key
+                    .clone()
+                    .unwrap_or_else(|| "dynamic".to_string());
                 let connection = self.incoming(node.id, "value").cloned();
                 let (value, value_type) = match connection {
                     Some(conn) => {
@@ -563,7 +572,7 @@ impl Lowerer<'_> {
                             serde_json::Value::Number(_) => (
                                 parse_uint_property(
                                     property,
-                                    &format!("{label} (key `{key}`): `value`"),
+                                    &format!("{label} (key `{key_desc}`): `value`"),
                                 )?,
                                 CoreType::UInt { bits: 128 },
                             ),
@@ -575,7 +584,7 @@ impl Lowerer<'_> {
                             }
                             other => {
                                 return Err(GraphLoweringError::new(format!(
-                                    "{} (key `{key}`): `value` is {}; CoreIR v1 storage maps hold u128 amounts, text or bool values (null, arrays and objects are not representable)",
+                                    "{} (key `{key_desc}`): `value` is {}; CoreIR v1 storage maps hold u128 amounts, text or bool values (null, arrays and objects are not representable)",
                                     label,
                                     json_kind(other)
                                 )));
@@ -586,7 +595,7 @@ impl Lowerer<'_> {
                 if let Some(existing) = &self.storage_value_type {
                     if existing != &value_type {
                         return Err(GraphLoweringError::new(format!(
-                            "{} (key `{key}`): writes a {} value but storage map `{}` already holds {} values; CoreIR v1 maps have one value type, so mixed-type storage is not lowered",
+                            "{} (key `{key_desc}`): writes a {} value but storage map `{}` already holds {} values; CoreIR v1 maps have one value type, so mixed-type storage is not lowered",
                             label,
                             core_type_label(&value_type),
                             STORAGE_MAP,
@@ -602,27 +611,41 @@ impl Lowerer<'_> {
                     }
                     self.storage_value_type = Some(value_type.clone());
                 }
-                if self.written_keys.iter().any(|written| written == &key)
-                    && self
-                        .storage_value_type
-                        .as_ref()
-                        .is_some_and(is_amount_map_type)
-                {
+                if constant_key.is_none() && is_amount_map_type(&value_type) {
                     return Err(GraphLoweringError::new(format!(
-                        "{}: writes key `{key}` more than once; CoreIR v1 amount-map `put` accumulates rather than overwriting, so this graph is not lowered",
+                        "{}: writes an amount map with a connected {key_desc} key; GraphExecutor overwrites while CoreIR v1 amount-map `put` accumulates, so this graph is not lowered",
                         label
                     )));
                 }
+                if let Some(key) = &constant_key {
+                    if self.written_keys.iter().any(|written| written == key)
+                        && self
+                            .storage_value_type
+                            .as_ref()
+                            .is_some_and(is_amount_map_type)
+                    {
+                        return Err(GraphLoweringError::new(format!(
+                            "{}: writes key `{key}` more than once; CoreIR v1 amount-map `put` accumulates rather than overwriting, so this graph is not lowered",
+                            label
+                        )));
+                    }
+                    if !self.written_keys.iter().any(|written| written == key) {
+                        self.written_keys.push(key.clone());
+                    }
+                } else {
+                    self.notes.push(format!(
+                        "WriteStorage node `{}` uses a connected dynamic text key; scalar `put` overwrites the key at run time",
+                        node.id
+                    ));
+                }
                 self.statements.push(Stmt::PutStorage {
                     map: STORAGE_MAP.to_string(),
-                    key: Operand::Lit(Literal::Text(key.clone())),
+                    key: key_operand,
                     value,
                 });
-                if !self.written_keys.iter().any(|written| written == &key) {
-                    self.written_keys.push(key);
-                }
                 self.add_effect(Effect::Write(STORAGE_MAP.to_string()));
                 self.storage_used = true;
+                self.storage_written = true;
                 self.flow.insert((node.id, "flow_out".to_string()), true);
             }
             "GetSender" => {
@@ -1132,7 +1155,7 @@ impl Lowerer<'_> {
     fn constant_key(&self, node: &GraphIRNode, label: &str) -> Result<String, GraphLoweringError> {
         if let Some(conn) = self.incoming(node.id, "key") {
             return Err(GraphLoweringError::new(format!(
-                "{}: `key` is connected to node `{}` output `{}`; only constant string keys are supported in CoreIR v1 graph lowering",
+                "{}: `key` is connected to node `{}` output `{}`; ReadStorage requires a constant string key because GraphExecutor reads null for missing keys while CoreIR returns typed defaults",
                 label, conn.source, conn.source_port
             )));
         }
@@ -1143,6 +1166,44 @@ impl Lowerer<'_> {
             .ok_or_else(|| {
                 GraphLoweringError::new(format!("{}: missing string `key` property", label))
             })
+    }
+
+    fn resolve_write_key(
+        &mut self,
+        node: &GraphIRNode,
+        label: &str,
+    ) -> Result<(Operand, Option<String>), GraphLoweringError> {
+        if let Some(conn) = self.incoming(node.id, "key").cloned() {
+            let key = (conn.source, conn.source_port.clone());
+            let operand = self.values.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: `key` is connected to node `{}` output `{}`, which produces no value",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            let ty = self.value_types.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: `key` from node `{}` output `{}` has no known CoreIR type",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            if !matches!(ty, CoreType::Text) {
+                return Err(GraphLoweringError::new(format!(
+                    "{}: `key` is connected to node `{}` output `{}` of type {}; dynamic storage keys must be text because GraphExecutor storage keys are strings and the CoreIR map key type is text",
+                    label,
+                    conn.source,
+                    conn.source_port,
+                    core_type_label(&ty)
+                )));
+            }
+            let constant = match &operand {
+                Operand::Lit(Literal::Text(text)) => Some(text.clone()),
+                _ => None,
+            };
+            return Ok((operand, constant));
+        }
+        let key = self.constant_key(node, label)?;
+        Ok((Operand::Lit(Literal::Text(key.clone())), Some(key)))
     }
 
     fn finish(mut self, graph_name: &str) -> Result<LoweredGraph, GraphLoweringError> {
@@ -1157,7 +1218,7 @@ impl Lowerer<'_> {
             ));
         }
         let mut notes = self.notes;
-        if !self.written_keys.is_empty() {
+        if self.storage_written {
             notes.push(format!(
                 "handler `{HANDLER_NAME}` writes storage with `by anyone`; add an access-control guard before production use"
             ));
