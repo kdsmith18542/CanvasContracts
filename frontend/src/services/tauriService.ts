@@ -14,20 +14,57 @@ export interface DebugState {
     variables: Record<string, any>
 }
 
+export interface WitFileEntry {
+    name: string
+    content: string
+}
+
+export interface ArchiveInfo {
+    status: string
+    storage_pointer: string | null
+    content_hash: string | null
+    checkpoint_id?: string | null
+}
+
 export interface AuditBundleResult {
     wasm_bytes: string
     abi: any
     manifest: any
     safety_report: any
     canonical_graph: any
-    wit_files: Array<{ name: string; content: string }>
+    wit_files: WitFileEntry[]
     lock: any
     validation_report: any
-    archive: {
-        status: string
-        storage_pointer: string | null
-        content_hash: string | null
-    }
+    archive: ArchiveInfo
+}
+
+export interface ArtifactSummary {
+    id: string
+    name: string
+    graph_hash: string
+    wasm_hash: string
+    manifest_hash: string
+    safety_report_hash: string
+    wit_package: string
+    wit_hash: string
+    updated_at: string
+    wasm_size_bytes: number
+    archive_status: string
+    archive_pointer: string | null
+}
+
+export interface ArtifactRecord extends AuditBundleResult {
+    id: string
+    name: string
+    graph_hash: string
+    wasm_hash: string
+    manifest_hash: string
+    safety_report_hash: string
+    wit_package: string
+    wit_hash: string
+    updated_at: string
+    wasm_size_bytes: number
+    archive: ArchiveInfo
 }
 
 export type AiSeverity = 'low' | 'medium' | 'high' | 'critical'
@@ -308,6 +345,30 @@ export class TauriService {
             return await invoke('export_audit_bundle', { graph }) as AuditBundleResult
         } catch (error) {
             throw new Error(`Audit bundle export failed: ${error}`)
+        }
+    }
+
+    static async listArtifacts(): Promise<ArtifactSummary[]> {
+        try {
+            return await invoke('list_artifacts') as ArtifactSummary[]
+        } catch (error) {
+            throw new Error(`Failed to list artifacts: ${error}`)
+        }
+    }
+
+    static async getArtifact(id: string): Promise<ArtifactRecord> {
+        try {
+            return await invoke('get_artifact', { id }) as ArtifactRecord
+        } catch (error) {
+            throw new Error(`Failed to load artifact: ${error}`)
+        }
+    }
+
+    static async archiveArtifact(graphHash: string): Promise<ArchiveInfo> {
+        try {
+            return await invoke('archive_artifact', { graphHash }) as ArchiveInfo
+        } catch (error) {
+            throw new Error(`ChronoNode archive failed: ${error}`)
         }
     }
 }

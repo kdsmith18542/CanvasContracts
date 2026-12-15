@@ -28,7 +28,7 @@ Tauri desktop editor.
 | WIT ABI | ✅ `wit/baals-contract-v1/*.wit`; `wit generate/validate`; LF-normalized hashing |
 | Node-pack registry | ✅ 8 official `canvas.nodepack.v1` packs covering all 39 nodes; per-graph lock file verified against the registry |
 | ChronoNode archive | ✅ `archive submit/verify` sends `X-API-Key` from `CHRONONODE_API_KEY` when set, updates manifest archive fields with content hash/pointer |
-| Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages; restrictive CSP and user-directory-only fs scope |
+| Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
 | Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; no CLI subcommands or dashboards |
@@ -1123,6 +1123,31 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `CANVAS_REQUIRE_LEAN=1`: **475 tests passed, 0 failed, 13 ignored**
       (`lib` 269, `main` 6, `artifact_coreir_tests` 21, `ccl_text_tests` 31,
       `ccl_migration_tests` 9, all other suites green).
+61. **Desktop artifact registry, WIT/Archive/Safety panels wired to real data** - done:
+    - Tauri `AppState` now keeps an in-memory artifact registry built from real
+      `build_artifact_bundle` outputs. `export_audit_bundle` builds the bundle,
+      packs the deterministic `.canvasbundle.tar.zst` archive path, stores the
+      record, and returns it. New commands `list_artifacts`, `get_artifact`
+      (match by id/wasm/graph/manifest/safety-report hash or WIT package) and
+      `archive_artifact(graphHash)` (real ChronoNode `submit_artifact_bundle`
+      using configured URL/API key, updates archive status/pointer/content
+      hash/checkpoint id, errors propagate without mock receipts) are registered
+      in `generate_handler!`.
+    - `frontend/src/services/tauriService.ts` adds typed `ArtifactSummary`,
+      `ArtifactRecord`, `ArchiveInfo`, `WitFileEntry` and methods
+      `listArtifacts`, `getArtifact`, `archiveArtifact`; `AuditExport` gains a
+      real ChronoNode archive action and checkpoint display.
+    - `frontend/src/components/RegistryPages.tsx` removes static mock registry
+      content: Projects/Graph/Artifact/Manifest/WIT Interface/Security Report
+      pages now load real session artifacts (real hashes, canonical graph
+      nodes, manifest fields, ABI method schemas, generated WIT files, safety
+      report metrics/warnings/trust assumptions/CoreIR/value-flow and archive
+      status) with loading/empty/error states and an archive button.
+    - Verified: `cd frontend && npm run build` (tsc + vite, 1442 modules) passes;
+      `cargo check --manifest-path frontend/src-tauri/Cargo.toml` passes.
+    - Docs updated (`docs/user-guide/visual-editor.md`, `agents.md`,
+      `README.md`). Full core verification retained: **475 Rust tests passed,
+      0 failed, 13 ignored** with `CANVAS_REQUIRE_LEAN=1`.
 
 ## Working Agreements
 

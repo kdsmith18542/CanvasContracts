@@ -1,15 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use canvas_contracts::{
-    create_client, BaalsClient, Compiler, WasmRuntime,
     adapter::ChronoNodeClient,
-    artifact::hash::{canonical_graph_hash, hash_bytes_prefixed, GRAPH_CANONICALIZATION},
-    artifact::build_artifact_bundle,
+    artifact::bundle::pack_artifact_bundle,
+    artifact::hash::{
+        canonical_graph_hash, canonicalize_json_value, hash_bytes_prefixed, hash_value_prefixed,
+        GRAPH_CANONICALIZATION,
+    },
+    artifact::{build_artifact_bundle, ArtifactBuildOutput},
+    chrononode::{resolve_archive_chrononode_url, submit_artifact_bundle},
+    config::Config,
+    create_client,
     debugger::DebugSession,
-    error::CanvasError,
-    nodes::NodeRegistry,
+    error::{CanvasError, CanvasResult},
     nodes::builtin_node_definitions,
+    nodes::NodeRegistry,
     types::{ExecutionStep, VisualGraph},
+    BaalsClient, Compiler, WasmRuntime,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -20,18 +27,103 @@ struct AppState {
     runtime: Mutex<Option<WasmRuntime>>,
     baals_client: Mutex<Option<Box<dyn BaalsClient>>>,
     chrononode_client: Mutex<Option<Box<dyn ChronoNodeClient>>>,
+    /// In-memory registry of artifact bundles built during this desktop session.
+    registry: Mutex<Vec<ArtifactRecord>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WitFileEntry {
+    name: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ArchiveInfo {
+    status: String,
+    storage_pointer: Option<String>,
+    content_hash: Option<String>,
+    checkpoint_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArtifactRecord {
+    id: String,
+    name: String,
+    graph_hash: String,
+    wasm_hash: String,
+    manifest_hash: String,
+    safety_report_hash: String,
+    wit_package: String,
+    wit_hash: String,
+    updated_at: String,
+    wasm_size_bytes: usize,
+    wasm_bytes: String,
+    abi: serde_json::Value,
+    manifest: serde_json::Value,
+    safety_report: serde_json::Value,
+    canonical_graph: serde_json::Value,
+    wit_files: Vec<WitFileEntry>,
+    lock: serde_json::Value,
+    validation_report: serde_json::Value,
+    archive: ArchiveInfo,
+    #[serde(skip)]
+    archive_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArtifactSummary {
+    id: String,
+    name: String,
+    graph_hash: String,
+    wasm_hash: String,
+    manifest_hash: String,
+    safety_report_hash: String,
+    wit_package: String,
+    wit_hash: String,
+    updated_at: String,
+    wasm_size_bytes: usize,
+    archive_status: String,
+    archive_pointer: Option<String>,
+}
+
+impl ArtifactRecord {
+    fn summary(&self) -> ArtifactSummary {
+        ArtifactSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            graph_hash: self.graph_hash.clone(),
+            wasm_hash: self.wasm_hash.clone(),
+            manifest_hash: self.manifest_hash.clone(),
+            safety_report_hash: self.safety_report_hash.clone(),
+            wit_package: self.wit_package.clone(),
+            wit_hash: self.wit_hash.clone(),
+            updated_at: self.updated_at.clone(),
+            wasm_size_bytes: self.wasm_size_bytes,
+            archive_status: self.archive.status.clone(),
+            archive_pointer: self.archive.storage_pointer.clone(),
+        }
+    }
 }
 
 fn lock_compiler(state: &AppState) -> Result<std::sync::MutexGuard<'_, Option<Compiler>>, String> {
-    state.compiler.lock().map_err(|_| "Internal error: compiler mutex poisoned".to_string())
+    state
+        .compiler
+        .lock()
+        .map_err(|_| "Internal error: compiler mutex poisoned".to_string())
 }
 
-fn lock_client(state: &AppState) -> Result<std::sync::MutexGuard<'_, Option<Box<dyn BaalsClient>>>, String> {
-    state.baals_client.lock().map_err(|_| "Internal error: BaaLS client mutex poisoned".to_string())
+fn lock_client(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, Option<Box<dyn BaalsClient>>>, String> {
+    state
+        .baals_client
+        .lock()
+        .map_err(|_| "Internal error: BaaLS client mutex poisoned".to_string())
 }
 
 fn lock_mut<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
-    m.lock().map_err(|_| "Internal error: mutex poisoned".to_string())
+    m.lock()
+        .map_err(|_| "Internal error: mutex poisoned".to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,7 +181,7 @@ async fn validate_graph(
     let validator = compiler.validator().map_err(|e| e.to_string())?;
     let result = validator.validate(&graph).map_err(|e| e.to_string())?;
 
-    Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+    serde_json::to_value(result).map_err(|e| e.to_string())
 }
 
 /// Advisory AI pre-audit: runs the local rule-based `AiAssistant` over the
@@ -129,7 +221,11 @@ async fn deploy_contract(
     let client = lock_client(&state)?;
     let client = client.as_ref().ok_or("BaaLS client not initialized")?;
 
-    match client.deploy_contract(&request.wasm_bytes, serde_json::json!({}), &request.private_key) {
+    match client.deploy_contract(
+        &request.wasm_bytes,
+        serde_json::json!({}),
+        &request.private_key,
+    ) {
         Ok(result) => Ok(DeployResponse {
             success: true,
             contract_address: result.contract_address,
@@ -204,8 +300,8 @@ struct NodePackSummary {
 
 #[tauri::command]
 async fn get_node_packs() -> Result<Vec<NodePackSummary>, String> {
-    let registry = canvas_contracts::node_packs::NodePackRegistry::official()
-        .map_err(|e| e.to_string())?;
+    let registry =
+        canvas_contracts::node_packs::NodePackRegistry::official().map_err(|e| e.to_string())?;
     Ok(registry
         .packs()
         .iter()
@@ -228,24 +324,33 @@ async fn get_node_packs() -> Result<Vec<NodePackSummary>, String> {
 #[tauri::command]
 async fn get_node_definitions() -> Result<Vec<NodeDefinitionResponse>, String> {
     let definitions = builtin_node_definitions();
-    let response: Vec<NodeDefinitionResponse> = definitions.iter().map(|d| {
-        NodeDefinitionResponse {
+    let response: Vec<NodeDefinitionResponse> = definitions
+        .iter()
+        .map(|d| NodeDefinitionResponse {
             id: d.id.clone(),
             name: d.name.clone(),
             description: d.description.clone(),
             category: d.category.clone(),
-            inputs: d.inputs.iter().map(|p| PortInfo {
-                name: p.name.clone(),
-                value_type: format!("{:?}", p.value_type),
-                required: p.required,
-            }).collect(),
-            outputs: d.outputs.iter().map(|p| PortInfo {
-                name: p.name.clone(),
-                value_type: format!("{:?}", p.value_type),
-                required: p.required,
-            }).collect(),
-        }
-    }).collect();
+            inputs: d
+                .inputs
+                .iter()
+                .map(|p| PortInfo {
+                    name: p.name.clone(),
+                    value_type: format!("{:?}", p.value_type),
+                    required: p.required,
+                })
+                .collect(),
+            outputs: d
+                .outputs
+                .iter()
+                .map(|p| PortInfo {
+                    name: p.name.clone(),
+                    value_type: format!("{:?}", p.value_type),
+                    required: p.required,
+                })
+                .collect(),
+        })
+        .collect();
     Ok(response)
 }
 
@@ -256,21 +361,26 @@ fn main() {
             runtime: Mutex::new(None),
             baals_client: Mutex::new(None),
             chrononode_client: Mutex::new(None),
+            registry: Mutex::new(Vec::new()),
         })
         .setup(|app| {
             let config = canvas_contracts::config::Config::default();
 
             if let Ok(compiler) = Compiler::new(&config) {
-                *lock_mut(&app.state::<AppState>().compiler).unwrap_or_else(|_| panic!("lock")) = Some(compiler);
+                *lock_mut(&app.state::<AppState>().compiler).unwrap_or_else(|_| panic!("lock")) =
+                    Some(compiler);
             }
             if let Ok(runtime) = WasmRuntime::new(&config) {
-                *lock_mut(&app.state::<AppState>().runtime).unwrap_or_else(|_| panic!("lock")) = Some(runtime);
+                *lock_mut(&app.state::<AppState>().runtime).unwrap_or_else(|_| panic!("lock")) =
+                    Some(runtime);
             }
             if let Ok(client) = create_client(&config) {
-                *lock_mut(&app.state::<AppState>().baals_client).unwrap_or_else(|_| panic!("lock")) = Some(client);
+                *lock_mut(&app.state::<AppState>().baals_client)
+                    .unwrap_or_else(|_| panic!("lock")) = Some(client);
             }
             if let Ok(client) = canvas_contracts::adapter::create_chrononode_client(&config) {
-                *lock_mut(&app.state::<AppState>().chrononode_client).unwrap_or_else(|_| panic!("lock")) = Some(client);
+                *lock_mut(&app.state::<AppState>().chrononode_client)
+                    .unwrap_or_else(|_| panic!("lock")) = Some(client);
             }
 
             Ok(())
@@ -289,6 +399,9 @@ fn main() {
             query_history,
             verify_proof,
             export_audit_bundle,
+            list_artifacts,
+            get_artifact,
+            archive_artifact,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -307,11 +420,13 @@ fn debug_start(graph: VisualGraph) -> Result<DebugStartResponse, String> {
     for def in builtin_node_definitions() {
         registry.register_node(def);
     }
-    
+
     let session = DebugSession::new(graph, registry);
-    let mut guard = get_debug_session().lock().map_err(|_| "Debug mutex poisoned")?;
+    let mut guard = get_debug_session()
+        .lock()
+        .map_err(|_| "Debug mutex poisoned")?;
     *guard = Some(session);
-    
+
     Ok(DebugStartResponse {
         success: true,
         state: "paused".to_string(),
@@ -323,12 +438,14 @@ fn debug_start(graph: VisualGraph) -> Result<DebugStartResponse, String> {
 
 #[tauri::command]
 fn debug_step() -> Result<DebugStepResponse, String> {
-    let guard = get_debug_session().lock().map_err(|_| "Debug mutex poisoned")?;
+    let guard = get_debug_session()
+        .lock()
+        .map_err(|_| "Debug mutex poisoned")?;
     let session = guard.as_ref().ok_or("Debug session not started")?;
-    
+
     let trace = session.get_trace();
     let current = session.get_variables();
-    
+
     Ok(DebugStepResponse {
         success: true,
         state: "stepping".to_string(),
@@ -341,12 +458,14 @@ fn debug_step() -> Result<DebugStepResponse, String> {
 
 #[tauri::command]
 fn debug_continue() -> Result<DebugStepResponse, String> {
-    let guard = get_debug_session().lock().map_err(|_| "Debug mutex poisoned")?;
+    let guard = get_debug_session()
+        .lock()
+        .map_err(|_| "Debug mutex poisoned")?;
     let session = guard.as_ref().ok_or("Debug session not started")?;
-    
+
     let trace = session.get_trace();
     let current = session.get_variables();
-    
+
     Ok(DebugStepResponse {
         success: true,
         state: "finished".to_string(),
@@ -359,12 +478,14 @@ fn debug_continue() -> Result<DebugStepResponse, String> {
 
 #[tauri::command]
 fn debug_get_trace() -> Result<DebugTraceResponse, String> {
-    let guard = get_debug_session().lock().map_err(|_| "Debug mutex poisoned")?;
+    let guard = get_debug_session()
+        .lock()
+        .map_err(|_| "Debug mutex poisoned")?;
     let session = guard.as_ref().ok_or("Debug session not started")?;
-    
+
     let trace = session.get_trace();
     let total_gas: u64 = trace.iter().map(|s| s.gas_consumed).sum();
-    
+
     Ok(DebugTraceResponse {
         success: true,
         trace: trace.to_vec(),
@@ -381,18 +502,20 @@ async fn query_history(
     query_type: String,
 ) -> Result<serde_json::Value, String> {
     let client_guard = lock_mut(&state.chrononode_client)?;
-    let client = client_guard.as_ref().ok_or("ChronoNode client not initialized")?;
+    let client = client_guard
+        .as_ref()
+        .ok_or("ChronoNode client not initialized")?;
 
     match query_type.as_str() {
-        "blocks" => {
-            client.get_block_range("baals-local", 0, 100).map_err(|e| e.to_string())
-        }
-        "transactions" => {
-            client.get_tx_by_sender("baals-local", &contract_address).map_err(|e| e.to_string())
-        }
-        "events" => {
-            client.get_events("baals-local", "DormancyOracleResult").map_err(|e| e.to_string())
-        }
+        "blocks" => client
+            .get_block_range("baals-local", 0, 100)
+            .map_err(|e| e.to_string()),
+        "transactions" => client
+            .get_tx_by_sender("baals-local", &contract_address)
+            .map_err(|e| e.to_string()),
+        "events" => client
+            .get_events("baals-local", "DormancyOracleResult")
+            .map_err(|e| e.to_string()),
         _ => Err("Invalid query type".to_string()),
     }
 }
@@ -403,17 +526,158 @@ async fn verify_proof(
     proof: serde_json::Value,
 ) -> Result<bool, String> {
     let client_guard = lock_mut(&state.chrononode_client)?;
-    let client = client_guard.as_ref().ok_or("ChronoNode client not initialized")?;
+    let client = client_guard
+        .as_ref()
+        .ok_or("ChronoNode client not initialized")?;
 
     client.verify_proof(proof).map_err(|e| e.to_string())
 }
 
+fn build_artifact_record(
+    graph: &VisualGraph,
+    build_output: &ArtifactBuildOutput,
+) -> CanvasResult<ArtifactRecord> {
+    let wasm_bytes = std::fs::read(&build_output.wasm_path).map_err(CanvasError::Io)?;
+    let wasm_hash = hash_bytes_prefixed(&wasm_bytes);
+    let abi: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&build_output.abi_path).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&build_output.manifest_path).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let safety_report: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&build_output.safety_report_path).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let canonical_graph: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&build_output.canonical_graph_path).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+
+    let mut wit_entries: Vec<_> = std::fs::read_dir(&build_output.wit_dir)
+        .map_err(CanvasError::Io)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CanvasError::Io)?;
+    wit_entries.sort_by_key(|entry| entry.file_name());
+    let mut wit_files = Vec::new();
+    for entry in wit_entries {
+        if !entry.file_type().map_err(CanvasError::Io)?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let content = std::fs::read_to_string(entry.path()).map_err(CanvasError::Io)?;
+        wit_files.push(WitFileEntry { name, content });
+    }
+
+    let graph_hash = canonical_graph_hash(graph)?;
+    let manifest_hash = hash_value_prefixed(&canonicalize_json_value(&manifest))?;
+    let safety_report_hash = hash_value_prefixed(&canonicalize_json_value(&safety_report))?;
+    let name = manifest
+        .get("name")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| graph.name.clone());
+    let wit_package = manifest
+        .pointer("/abi/wit_package")
+        .and_then(|value| value.as_str())
+        .unwrap_or("baals:contract@1.0.0")
+        .to_string();
+    let wit_hash = manifest
+        .pointer("/abi/wit_hash")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    let updated_at = manifest
+        .get("created_at")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let archive_pointer = manifest
+        .pointer("/archive/chrononode_pointer")
+        .and_then(|value| value.as_str())
+        .filter(|pointer| !pointer.is_empty())
+        .map(str::to_string);
+    let checkpoint_id = manifest
+        .pointer("/archive/checkpoint_id")
+        .and_then(|value| value.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let archive = if archive_pointer.is_some() {
+        ArchiveInfo {
+            status: "archived".to_string(),
+            storage_pointer: archive_pointer,
+            content_hash: None,
+            checkpoint_id,
+        }
+    } else {
+        ArchiveInfo {
+            status: "not_archived".to_string(),
+            storage_pointer: None,
+            content_hash: None,
+            checkpoint_id: None,
+        }
+    };
+
+    let mut node_types: Vec<String> = graph.nodes.iter().map(|n| n.node_type.clone()).collect();
+    node_types.sort();
+    node_types.dedup();
+    let lock_json = serde_json::json!({
+        "schema_version": "canvas.graph.lock.v1",
+        "graph_schema_version": graph.schema_version,
+        "project_name": graph.name,
+        "target_adapter": graph.metadata.get("target_adapter").cloned().unwrap_or_else(|| "baals".to_string()),
+        "graph_canonicalization": GRAPH_CANONICALIZATION,
+        "node_count": graph.nodes.len(),
+        "connection_count": graph.connections.len(),
+        "node_types": node_types,
+        "compiler": {
+            "name": env!("CARGO_PKG_NAME"),
+            "version": canvas_contracts::VERSION,
+        },
+        "graph_hash": graph_hash,
+        "wasm_hash": wasm_hash,
+    });
+    let validation_report = serde_json::json!({
+        "schema_version": "canvas.validation.v1",
+        "graph_hash": graph_hash,
+        "is_valid": safety_report.get("status").and_then(|v| v.as_str()) == Some("pass"),
+        "warnings": safety_report.get("warnings").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "errors": safety_report.get("errors").cloned().unwrap_or_else(|| serde_json::json!([])),
+    });
+
+    Ok(ArtifactRecord {
+        id: wasm_hash.clone(),
+        name,
+        graph_hash,
+        wasm_hash,
+        manifest_hash,
+        safety_report_hash,
+        wit_package,
+        wit_hash,
+        updated_at,
+        wasm_size_bytes: wasm_bytes.len(),
+        wasm_bytes: hex::encode(&wasm_bytes),
+        abi,
+        manifest,
+        safety_report,
+        canonical_graph,
+        wit_files,
+        lock: lock_json,
+        validation_report,
+        archive,
+        archive_path: None,
+    })
+}
+
 #[tauri::command]
 async fn export_audit_bundle(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     graph: VisualGraph,
 ) -> Result<serde_json::Value, String> {
-    let config = canvas_contracts::config::Config::default();
+    let config = Config::default();
     let temp_dir = std::env::temp_dir().join(format!(
         "canvas-audit-{}-{}",
         std::process::id(),
@@ -422,93 +686,111 @@ async fn export_audit_bundle(
             .map_err(|e| e.to_string())?
             .as_nanos()
     ));
-
-    let build_output = build_artifact_bundle(&graph, &config, &temp_dir).map_err(|e| e.to_string())?;
-
-    let bundle = (|| -> Result<serde_json::Value, CanvasError> {
-        let wasm_bytes = std::fs::read(&build_output.wasm_path).map_err(CanvasError::Io)?;
-        let abi: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&build_output.abi_path).map_err(CanvasError::Io)?,
-        )
-        .map_err(CanvasError::Serialization)?;
-        let manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&build_output.manifest_path).map_err(CanvasError::Io)?,
-        )
-        .map_err(CanvasError::Serialization)?;
-        let safety_report: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&build_output.safety_report_path).map_err(CanvasError::Io)?,
-        )
-        .map_err(CanvasError::Serialization)?;
-        let canonical_graph: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&build_output.canonical_graph_path).map_err(CanvasError::Io)?,
-        )
-        .map_err(CanvasError::Serialization)?;
-
-        let mut wit_files: Vec<serde_json::Value> = Vec::new();
-        let mut entries: Vec<_> = std::fs::read_dir(&build_output.wit_dir)
-            .map_err(CanvasError::Io)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(CanvasError::Io)?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            if !entry.file_type().map_err(CanvasError::Io)?.is_file() {
-                continue;
-            }
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let content = std::fs::read_to_string(entry.path()).map_err(CanvasError::Io)?;
-            wit_files.push(serde_json::json!({
-                "name": file_name,
-                "content": content,
-            }));
-        }
-
-        let mut node_types: Vec<String> = graph.nodes.iter().map(|n| n.node_type.clone()).collect();
-        node_types.sort();
-        node_types.dedup();
-
-        let lock_json = serde_json::json!({
-            "schema_version": "canvas.graph.lock.v1",
-            "graph_schema_version": graph.schema_version,
-            "project_name": graph.name,
-            "target_adapter": graph.metadata.get("target_adapter").cloned().unwrap_or_else(|| "baals".to_string()),
-            "graph_canonicalization": GRAPH_CANONICALIZATION,
-            "node_count": graph.nodes.len(),
-            "connection_count": graph.connections.len(),
-            "node_types": node_types,
-            "compiler": {
-                "name": env!("CARGO_PKG_NAME"),
-                "version": canvas_contracts::VERSION,
-            },
-            "graph_hash": canonical_graph_hash(&graph)?,
-            "wasm_hash": hash_bytes_prefixed(&wasm_bytes),
-        });
-
-        let validation_report = serde_json::json!({
-            "schema_version": "canvas.validation.v1",
-            "graph_hash": canonical_graph_hash(&graph)?,
-            "is_valid": safety_report.get("status").and_then(|v| v.as_str()) == Some("pass"),
-            "warnings": safety_report.get("warnings").cloned().unwrap_or_else(|| serde_json::json!([])),
-            "errors": safety_report.get("errors").cloned().unwrap_or_else(|| serde_json::json!([])),
-        });
-
-        Ok(serde_json::json!({
-            "wasm_bytes": hex::encode(wasm_bytes),
-            "abi": abi,
-            "manifest": manifest,
-            "safety_report": safety_report,
-            "canonical_graph": canonical_graph,
-            "wit_files": wit_files,
-            "lock": lock_json,
-            "validation_report": validation_report,
-            "archive": {
-                "status": "not_archived",
-                "storage_pointer": null,
-                "content_hash": null
-            }
-        }))
+    let build_output =
+        build_artifact_bundle(&graph, &config, &temp_dir).map_err(|e| e.to_string())?;
+    let archive_path = temp_dir.with_extension("canvasbundle.tar.zst");
+    let record = (|| -> CanvasResult<ArtifactRecord> {
+        let mut record = build_artifact_record(&graph, &build_output)?;
+        pack_artifact_bundle(&build_output.output_dir, &archive_path)?;
+        record.archive_path = Some(archive_path.to_string_lossy().to_string());
+        Ok(record)
     })();
-
     let _ = std::fs::remove_dir_all(&temp_dir);
+    let record = record.map_err(|e| e.to_string())?;
 
-    bundle.map_err(|e| e.to_string())
+    {
+        let mut registry = lock_mut(&state.registry)?;
+        if let Some(existing) = registry.iter_mut().find(|item| item.id == record.id) {
+            if let Some(old_path) = &existing.archive_path {
+                if old_path.as_str() != record.archive_path.as_deref().unwrap_or("") {
+                    let _ = std::fs::remove_file(old_path);
+                }
+            }
+            *existing = record.clone();
+        } else {
+            registry.push(record.clone());
+        }
+    }
+    serde_json::to_value(&record).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_artifacts(state: State<'_, AppState>) -> Result<Vec<ArtifactSummary>, String> {
+    let registry = lock_mut(&state.registry)?;
+    let mut summaries: Vec<ArtifactSummary> =
+        registry.iter().map(ArtifactRecord::summary).collect();
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.wasm_hash.cmp(&b.wasm_hash))
+    });
+    Ok(summaries)
+}
+
+#[tauri::command]
+fn get_artifact(state: State<'_, AppState>, id: String) -> Result<ArtifactRecord, String> {
+    let registry = lock_mut(&state.registry)?;
+    registry
+        .iter()
+        .rev()
+        .find(|record| {
+            record.id == id
+                || record.graph_hash == id
+                || record.wasm_hash == id
+                || record.manifest_hash == id
+                || record.safety_report_hash == id
+                || record.wit_package == id
+        })
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "No built artifact found for `{id}`. Generate an audit bundle in the editor first."
+            )
+        })
+}
+
+#[tauri::command]
+async fn archive_artifact(
+    state: State<'_, AppState>,
+    graph_hash: String,
+) -> Result<ArchiveInfo, String> {
+    let archive_path = {
+        let registry = lock_mut(&state.registry)?;
+        let record = registry
+            .iter()
+            .rev()
+            .find(|record| record.graph_hash == graph_hash || record.id == graph_hash)
+            .ok_or_else(|| format!("No built artifact found for `{graph_hash}`"))?;
+        record.archive_path.clone().ok_or_else(|| {
+            "No packed archive is available for this artifact; rebuild the audit bundle."
+                .to_string()
+        })?
+    };
+    let config = Config::default();
+    let env_url = std::env::var("CANVAS_CHRONONODE_URL").ok();
+    let chrononode_url = resolve_archive_chrononode_url(
+        None,
+        config.chrononode.api_url.as_deref(),
+        env_url.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let result = submit_artifact_bundle(std::path::Path::new(&archive_path), &chrononode_url)
+        .map_err(|e| e.to_string())?;
+    let archive = ArchiveInfo {
+        status: "archived".to_string(),
+        storage_pointer: Some(result.storage_pointer.clone()),
+        content_hash: Some(result.content_hash.clone()),
+        checkpoint_id: result.checkpoint_id.clone(),
+    };
+
+    let mut registry = lock_mut(&state.registry)?;
+    if let Some(record) = registry
+        .iter_mut()
+        .rev()
+        .find(|record| record.graph_hash == graph_hash || record.id == graph_hash)
+    {
+        record.archive = archive.clone();
+    }
+    Ok(archive)
 }

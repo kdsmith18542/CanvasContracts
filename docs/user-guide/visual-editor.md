@@ -56,6 +56,29 @@ entry shows the node name and a short description. See
 Shows selected node metadata and editable properties. Changes update the graph
 store (`useCanvasStore`) and participate in undo/redo.
 
+### Artifact Registry, WIT ABI, Safety Report & ChronoNode Archive
+
+Generate an audit bundle from the **Audit** panel (or the equivalent CLI
+`artifact build`) to populate the desktop session registry. The **Registry**
+pages load real records through Tauri (`list_artifacts` / `get_artifact`):
+
+- **Projects** lists built artifacts with links to graph, WASM, manifest, WIT
+  ABI and safety report views.
+- **Source Graph** shows the canonical node list/connection count.
+- **WASM Artifact** shows real manifest/ABI/WIT hashes, size, validation and
+  archive metadata plus the generated WIT files.
+- **WIT Interface** shows the actual WIT package, hash, ABI method schemas and
+  generated `.wit` file contents.
+- **Security Report** shows the signed safety report fields: runtime/WASM
+  metrics, warnings/errors, imports/exports, trust assumptions, CoreIR and
+  value-flow sections.
+- **ChronoNode Archive** shows live status, storage pointer, content hash and
+  checkpoint id. The **Archive to ChronoNode** button calls the Tauri
+  `archive_artifact` command, which submits the packed bundle to the configured
+  ChronoNode endpoint (`CANVAS_CHRONONODE_URL` or `[chrononode] api_url`);
+  network or configuration errors are shown inline, and no mock receipt is
+  ever fabricated.
+
 ## Workflow
 
 1. **Build** — add nodes and configure properties (for example `WriteStorage`

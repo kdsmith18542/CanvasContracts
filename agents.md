@@ -478,6 +478,14 @@ signatures never satisfy `--trusted-signers`.
   nodes/edges; `tauriService.toBackendGraph` converts them to
   `canvas.graph.v1` (UUID node ids, `node_type`, `connections`) before calling
   `analyze_patterns`, `validate_graph`, `compile_contract` or `debug_start`.
+- **Artifact registry / archive commands**: Tauri `AppState.registry` stores
+  real `ArtifactRecord`s built by `export_audit_bundle`; `list_artifacts`,
+  `get_artifact` (matches id/wasm/graph/manifest/safety-report hash or WIT
+  package) and `archive_artifact(graphHash)` (packs/submits via ChronoNode
+  `submit_artifact_bundle`, never fabricates mock archive receipts) back the
+  Registry pages in `RegistryPages.tsx` (Projects, Graph, Artifact, Manifest,
+  WIT Interface, Security Report). The UI has loading/empty/error states and
+  archive action; no static mock project/artifact/WIT/safety content remains.
 - **Windows line endings**: `.gitattributes` enforces `* text=auto eol=lf`.
 
 ## Testing the Desktop App

@@ -11,6 +11,8 @@ export const AuditExport: React.FC<AuditExportProps> = ({ graph }) => {
     const [loading, setLoading] = useState(false)
     const [bundle, setBundle] = useState<AuditBundleResult | null>(null)
     const [error, setError] = useState<string | null>(null)
+    const [archiveBusy, setArchiveBusy] = useState(false)
+    const [archiveError, setArchiveError] = useState<string | null>(null)
 
     const handleGenerate = async () => {
         setLoading(true)
@@ -23,6 +25,24 @@ export const AuditExport: React.FC<AuditExportProps> = ({ graph }) => {
             setError(e.message || 'Failed to export bundle')
         } finally {
             setLoading(false)
+        }
+    }
+
+    const handleArchive = async () => {
+        const graphHash = bundle?.manifest?.source?.graph_hash
+        if (!graphHash) {
+            setArchiveError('No artifact graph hash is available to archive')
+            return
+        }
+        setArchiveBusy(true)
+        setArchiveError(null)
+        try {
+            const info = await TauriService.archiveArtifact(graphHash)
+            setBundle((previous) => (previous ? { ...previous, archive: info } : previous))
+        } catch (e: any) {
+            setArchiveError(e.message || 'ChronoNode archive failed')
+        } finally {
+            setArchiveBusy(false)
         }
     }
 
@@ -137,9 +157,18 @@ export const AuditExport: React.FC<AuditExportProps> = ({ graph }) => {
                             <h4 className="font-semibold text-slate-300">ChronoNode Archive</h4>
                             <div className="text-[10px] text-slate-500 space-y-1">
                                 <div>Status: {bundle.archive?.status || 'not_archived'}</div>
-                                <div className="truncate">Pointer: {bundle.archive?.storage_pointer || bundle.manifest?.archive?.chrononode_pointer || 'not archived'}</div>
+                                <div className="truncate">Pointer: {bundle.archive?.storage_pointer || 'not archived'}</div>
                                 <div className="truncate">Content Hash: {bundle.archive?.content_hash || 'not available'}</div>
+                                {bundle.archive?.checkpoint_id && <div className="truncate">Checkpoint: {bundle.archive.checkpoint_id}</div>}
                             </div>
+                            <button
+                                onClick={() => void handleArchive()}
+                                disabled={archiveBusy}
+                                className="w-full bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white font-medium text-[11px] py-1.5 rounded"
+                            >
+                                {archiveBusy ? 'Submitting to ChronoNode...' : bundle.archive?.status === 'archived' ? 'Re-submit to ChronoNode' : 'Archive to ChronoNode'}
+                            </button>
+                            {archiveError && <div className="text-[10px] text-red-300 break-words">{archiveError}</div>}
                         </div>
 
                         <div className="bg-slate-950/40 border border-slate-800 rounded p-3 text-xs space-y-2">
