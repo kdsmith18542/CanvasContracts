@@ -455,6 +455,35 @@ fn valid_types_contract() -> CoreContract {
             sends: vec![],
         })
         .with_handler(Handler {
+            name: "burn".to_string(),
+            by: CallerSpec::Role("Minter".to_string()),
+            uses: vec![Effect::Write("data".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Bytes), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "data".to_string(),
+                        key: param_op(0),
+                        amount: param_op(1),
+                    },
+                ),
+                bind(
+                    1,
+                    false,
+                    ExprKind::AssetBurn {
+                        asset: "Coin".to_string(),
+                        cap: "Minter".to_string(),
+                        value: var(0),
+                    },
+                ),
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
             name: "calc".to_string(),
             by: CallerSpec::Anyone,
             uses: vec![Effect::Emit("Calc".to_string())],
@@ -1066,6 +1095,52 @@ fn corrupted_core_forms_are_refused_with_expected_codes() {
             code: "undeclared_asset",
             handler: Some("mint"),
             detail_contains: "Gold",
+        },
+    );
+
+    // Undeclared asset burned.
+    let mut bad_burn_asset = valid_types_contract();
+    let burn_handler = bad_burn_asset
+        .handlers
+        .iter_mut()
+        .find(|handler| handler.name == "burn")
+        .unwrap();
+    burn_handler.body[1] = bind(
+        1,
+        false,
+        ExprKind::AssetBurn {
+            asset: "Gold".to_string(),
+            cap: "Minter".to_string(),
+            value: var(0),
+        },
+    );
+    expect_violation(
+        &cli,
+        "undeclared_burn_asset",
+        &bad_burn_asset,
+        ExpectedViolation {
+            code: "undeclared_asset",
+            handler: Some("burn"),
+            detail_contains: "Gold",
+        },
+    );
+
+    // Burn without the named capability.
+    let mut no_burn_cap = valid_types_contract();
+    let burn_handler = no_burn_cap
+        .handlers
+        .iter_mut()
+        .find(|handler| handler.name == "burn")
+        .unwrap();
+    burn_handler.by = CallerSpec::Anyone;
+    expect_violation(
+        &cli,
+        "burn_capability_not_granted",
+        &no_burn_cap,
+        ExpectedViolation {
+            code: "capability_not_granted",
+            handler: Some("burn"),
+            detail_contains: "Minter",
         },
     );
 

@@ -710,6 +710,14 @@ pub enum ExprKind {
         left: Operand,
         right: Operand,
     },
+    /// Burns a linear amount of `asset` using the role capability `cap`,
+    /// returning `unit`. The value operand is consumed like any other use of
+    /// a linear binding.
+    AssetBurn {
+        asset: String,
+        cap: String,
+        value: Operand,
+    },
 }
 
 impl ExprKind {
@@ -777,6 +785,12 @@ impl ExprKind {
                 Cbor::Text(asset.clone()),
                 left.to_cbor(),
                 right.to_cbor(),
+            ]),
+            ExprKind::AssetBurn { asset, cap, value } => Cbor::Array(vec![
+                Cbor::Text("asset_burn".to_string()),
+                Cbor::Text(asset.clone()),
+                Cbor::Text(cap.clone()),
+                value.to_cbor(),
             ]),
         }
     }

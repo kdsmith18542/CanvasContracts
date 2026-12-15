@@ -708,6 +708,9 @@ impl<'a> Backend<'a> {
             ExprKind::AssetMint { .. } => self.error(
                 "CoreIR WASM back end does not support linear asset minting (AssetMint) because baals-wasm-v1 exposes no capability host function",
             ),
+            ExprKind::AssetBurn { .. } => self.error(
+                "CoreIR WASM back end does not support linear asset burning (AssetBurn) because baals-wasm-v1 exposes no capability host function",
+            ),
         }
     }
 
@@ -1270,6 +1273,9 @@ impl<'a> Backend<'a> {
             }
             ExprKind::AssetMint { .. } => {
                 return Err("CoreIR WASM back end does not support linear asset minting".to_string())
+            }
+            ExprKind::AssetBurn { .. } => {
+                return Err("CoreIR WASM back end does not support linear asset burning".to_string())
             }
         }
         Ok(())
@@ -5082,6 +5088,27 @@ mod tests {
         assert!(compile_core_contract(&payment)
             .unwrap_err()
             .contains("incoming call payment"));
+
+        let burn = CoreContract::new("Test")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_roles(&["Minter"])
+            .with_handler(named_handler(
+                "burn",
+                vec![bind(
+                    0,
+                    ExprKind::AssetBurn {
+                        asset: "Coin".to_string(),
+                        cap: "Minter".to_string(),
+                        value: Operand::Lit(Literal::UInt(1)),
+                    },
+                )],
+            ));
+        assert!(compile_core_contract(&burn)
+            .unwrap_err()
+            .contains("linear asset burning"));
 
         let unsupported_key = CoreContract::new("Test")
             .with_storage(vec![StorageField {

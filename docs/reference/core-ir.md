@@ -35,7 +35,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge`, `AssetBurn` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -107,8 +107,8 @@ rules that the Lean semantics will define:
   checked against Rust `sha2` by differential tests). Other operand types
   abort with `type_mismatch` (`expected: "bytes or text"`).
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
-  once by a later operand (storage put, send, merge). Reusing it aborts with
-  `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
+  once by a later operand (storage put, send, merge, burn). Reusing it aborts
+  with `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
 - **Typed storage maps:** each `Map<K, V>` storage field stores values of its
   declared `V`. `uint` and `asset` maps are amount maps: missing keys read
   `0`, `PutStorage` adds a `uint` with checked addition (overflow aborts) and
@@ -130,8 +130,11 @@ rules that the Lean semantics will define:
 - **Storage amounts:** `StorageTake { map, key, amount }` removes an amount and aborts
   with `InsufficientBalance { map, available, requested }` if the balance is
   too small; `PutStorage` adds a `uint` into the map entry with a checked add.
-- **Capabilities:** `AssetMint` requires the capability role named in the
-  expression to have been granted by the handler's `by role` guard.
+- **Capabilities:** `AssetMint` and `AssetBurn` require their asset to be
+  declared and the capability role named in the expression to have been
+  granted by the handler's `by role` guard. `AssetBurn { asset, cap, value }`
+  consumes `value` as a `uint` operand (normally a linear binding) and yields
+  `unit`; a non-`uint` value aborts with `type_mismatch`.
 - **Typestate:** `SetState` and `next_state` must name a declared state; a
   handler with `in_state` refuses to run in any other state (`WrongState`).
 - **Atomicity and messages:** the handler body runs against a working copy of
@@ -153,8 +156,8 @@ and an executable reference interpreter (`CanvasCore.Semantics`) that mirrors
 the Rust rules: guards, checked 128-bit arithmetic (signed division/remainder
 truncated toward zero, with `i128::MIN / -1` and `i128::MIN % -1` rejecting as
 overflow), linear-value use counting, storage maps keyed by tagged
-big-endian/UTF-8 bytes, capability-gated minting, typestate and atomic queued
-sends. `CanvasCore.Examples` defines the same `Token` and `Escrow` contracts in
+big-endian/UTF-8 bytes, capability-gated minting/burning, typestate and atomic
+queued sends. `CanvasCore.Examples` defines the same `Token` and `Escrow` contracts in
 Lean and checks their scenarios at compile time with `#guard`; a few small
 facts are proved (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`).
@@ -190,10 +193,11 @@ JSON for:
 - **linear_rules** — dropped and reused linear coins leave storage untouched
   (3 calls);
 - **toolbox** - every `CoreType` variant, every expression form (including
-  linear `Payment` with caller payment values and missing-payment abort), abort
+  linear `Payment` with caller payment values and missing-payment abort, and
+  linear `AssetBurn` with authorized burn and unauthorized abort), abort
   reasons, `u128`/`i128` edge cases, truncated signed division and remainder
   (including `i128::MIN % -1` overflow) and key encodings for
-  bytes/text/bool/int keys (36 calls).
+  bytes/text/bool/int keys (38 calls).
 - **typed_storage** - `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 - **bounded_maps** - `Map<text, u128, 2>` and `Map<text, text, 1>` fill to
@@ -329,8 +333,9 @@ bounds overflow, or arguments overlapping the static data region; `text` and
 
 Address reads (`CallerAddress`/`ContractId`) hex-encode the 32 bytes written by
 the host into 64-character text. Unsupported CoreIR forms (`AssetMint`,
-`Payment`, non-`anyone` guards, sends, `max_entries`, decimal/unsupported
-keys/values, unsupported parameter types) are refused with reasons. The module
+`AssetBurn`, `Payment`, non-`anyone` guards, sends, `max_entries`,
+decimal/unsupported keys/values, unsupported parameter types) are refused with
+reasons. The module
 uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1` memory
 cap. Unit tests run compiled modules through wasmtime for multi-handler
 dispatch and the fail-closed fallback, parameter decoding and arity/width/bool

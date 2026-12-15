@@ -15,10 +15,10 @@
 //!
 //! `when` guards, `requires` preconditions, `ensures` postconditions (including
 //! pre-body `old(...)` snapshots), contract-level storage `invariant` clauses,
-//! `limit ... per call|day` clauses and the linear `payment` call value lower
-//! to CoreIR checks/counters/expressions (with generated daily counters for
-//! per-day limits). `docs/reference/ccl-text.md` documents the accepted
-//! grammar.
+//! `limit ... per call|day` clauses, the linear `payment` call value and
+//! capability-gated `Asset.burn` lower to CoreIR checks/counters/expressions
+//! (with generated daily counters for per-day limits).
+//! `docs/reference/ccl-text.md` documents the accepted grammar.
 
 pub mod ast;
 pub mod from_core;

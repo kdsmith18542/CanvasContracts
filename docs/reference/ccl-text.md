@@ -198,6 +198,12 @@ contract <Name> {
   - `Asset.mint(cap, amount)` — returns a linear asset value; requires the
     handler to be `by role <Role>` so `cap` is in scope (`Cap<Role>`);
   - `Asset.merge(a, b)` — checked merge of two amounts, linear result;
+  - `Asset.burn(cap, value)` — burns a linear asset value of the named asset,
+    consuming it and returning `unit`; requires the handler to be
+    `by role <Role>` so `cap` is in scope. It lowers to a non-linear CoreIR
+    `Bind { linear: false, expr: AssetBurn { asset, cap, value } }` (for
+    example `let burned = Coin.burn(cap, c)`); the value must be a live linear
+    value of the same asset;
   - `sha256(expr)` — built-in SHA-256 returning the 32-byte digest as `bytes`;
     accepts `bytes` (raw bytes) or `text` (UTF-8 bytes) and aborts at run time
     with `type_mismatch` (`expected: "bytes or text"`) on other values;
@@ -209,23 +215,25 @@ contract <Name> {
   linear CoreIR `Bind`, so referencing it twice, dropping it without consuming
   it, or using it in guards/specs (`when`/`requires`/`ensures`/`invariant`/
   `limit`/`old`) is refused. It can be consumed exactly once by a storage
-  `put` (amount/asset map), a linear `send ... <- payment`, or an asset merge
-  (`Native.merge(...)` when `Native` is declared), and a missing call
-  environment value aborts with `missing_env` (`payment`) in the Rust and
-  Lean interpreters. `payment` is a reserved expression word (cannot be a
-  parameter or local name). The WASM back end refuses `ExprKind::Payment`
-  because `baals-wasm-v1` currently exposes no call-value host function.
+  `put` (amount/asset map), a linear `send ... <- payment`, an asset merge
+  (`Native.merge(...)` when `Native` is declared), or `Native.burn(cap,
+  payment)` under a `by role` handler, and a missing call environment value
+  aborts with `missing_env` (`payment`) in the Rust and Lean interpreters.
+  `payment` is a reserved expression word (cannot be a parameter or local
+  name). The WASM back end refuses `ExprKind::Payment` because
+  `baals-wasm-v1` currently exposes no call-value host function.
 
 ## Rules enforced while lowering
 
 The front end refuses a bad program with a message naming the handler and the
 rule:
 
-- a linear value must be used exactly once (`take`, `mint`, `merge`,
+- a linear value must be used exactly once (`take`, `mint`, `merge`, `burn`,
   `payment`): using it twice, dropping it, or copying it with `let` is an
   error;
-- `Asset.mint` needs `cap` in scope from `by role <Role>`; `cap` is only valid
-  as its first argument;
+- `Asset.mint` and `Asset.burn` need `cap` in scope from `by role <Role>`;
+  `cap` is only valid as the first argument of those calls; `Asset.burn` also
+  requires a live linear value of the named asset;
 - assets, roles, states, storage fields and names must be declared (and not
   duplicated); `initial`, `in`/`->` and explicit `state <- <State>` states must
   exist;
@@ -257,8 +265,9 @@ pre-state snapshots), contract-level storage `invariant` clauses,
 `limit ... per call|day` clauses and `payment` linear call values are modeled
 and lowered (see above); specs are not sent to an SMT solver yet, general
 value-flow analysis is not implemented, and handler-level `invariant` is
-refused with a message to declare it at contract level. Payment contracts are
-refused by the WASM back end until BaaLS provides a call-value host function.
+refused with a message to declare it at contract level. Payment and
+asset-burning contracts are refused by the WASM back end until BaaLS provides
+call-value and capability host functions.
 
 ## Printing CoreIR back to text
 
@@ -346,7 +355,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (29 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (30 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -406,6 +415,9 @@ requirement, canonical/CoreIR/CCL round-trips, hidden-map collision avoidance,
 static constant/signed-literal validation, linearity and malformed clause
 errors), and `old(...)` postconditions (pre-body snapshot binding ordering,
 interpreter updates across calls, old-state failure rollback, CoreIR/CCL
-round-trip, nested/outside-ensures/linear/effect refusals), and `payment`
+round-trip, nested/outside-ensures/linear/effect refusals), `payment`
 linear call values (storage/send consumption, missing-payment abort, double
-use/drop/spec/reserved-name refusals, CoreIR/CCL round-trip).
+use/drop/spec/reserved-name refusals, CoreIR/CCL round-trip), and `burn`
+(role-capability burn lowering, interpreter balance reduction and unauthorized
+abort, missing-cap/double-burn/non-linear/wrong-asset refusals, CoreIR/CCL
+round-trip and non-linear CoreIR refusal).

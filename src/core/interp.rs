@@ -839,6 +839,30 @@ impl Frame<'_> {
                     }),
                 }
             }
+            ExprKind::AssetBurn { asset, cap, value } => {
+                let declared = self
+                    .contract
+                    .assets
+                    .iter()
+                    .any(|declaration| &declaration.name == asset);
+                if !declared {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "declared asset",
+                        found: "undeclared asset",
+                    });
+                }
+                if !self.capabilities.contains(cap) {
+                    return Err(AbortReason::MissingCapability(cap.clone()));
+                }
+                let value = self.operand(value)?;
+                match value {
+                    Value::UInt(_) => Ok(Value::Unit),
+                    other => Err(AbortReason::TypeMismatch {
+                        expected: "uint",
+                        found: other.type_name(),
+                    }),
+                }
+            }
         }
     }
 
@@ -1479,5 +1503,72 @@ mod tests {
         );
         assert_eq!(interpreter.state(), Some("Open"));
         assert_eq!(interpreter.balance("held", &text("escrow")).unwrap(), 5);
+    }
+
+    #[test]
+    fn asset_burn_requires_capability_and_uint_value() {
+        let burn_contract = |by: CallerSpec, value: Literal| {
+            CoreContract::new("Burn")
+                .with_assets(vec![AssetDecl {
+                    name: "Coin".to_string(),
+                    kind: AssetKind::Coin,
+                }])
+                .with_roles(&["Minter"])
+                .with_handler(Handler {
+                    name: "burn".to_string(),
+                    by,
+                    uses: vec![],
+                    in_state: None,
+                    next_state: None,
+                    params: vec![],
+                    body: vec![
+                        Stmt::Bind {
+                            result: ValueId(0),
+                            linear: true,
+                            expr: ExprKind::Const { value },
+                        },
+                        Stmt::Bind {
+                            result: ValueId(1),
+                            linear: false,
+                            expr: ExprKind::AssetBurn {
+                                asset: "Coin".to_string(),
+                                cap: "Minter".to_string(),
+                                value: Operand::Var(ValueId(0)),
+                            },
+                        },
+                    ],
+                    sends: vec![],
+                })
+        };
+
+        let mut interpreter = Interpreter::new(burn_contract(CallerSpec::Anyone, Literal::UInt(5)));
+        assert_eq!(
+            interpreter
+                .call("burn", &[], &Caller::anyone().with_role("Minter"))
+                .unwrap_err(),
+            AbortReason::MissingCapability("Minter".to_string())
+        );
+
+        let mut interpreter = Interpreter::new(burn_contract(
+            CallerSpec::Role("Minter".to_string()),
+            Literal::Bool(true),
+        ));
+        assert_eq!(
+            interpreter
+                .call("burn", &[], &Caller::anyone().with_role("Minter"))
+                .unwrap_err(),
+            AbortReason::TypeMismatch {
+                expected: "uint",
+                found: "bool",
+            }
+        );
+
+        let mut interpreter = Interpreter::new(burn_contract(
+            CallerSpec::Role("Minter".to_string()),
+            Literal::UInt(5),
+        ));
+        assert!(interpreter
+            .call("burn", &[], &Caller::anyone().with_role("Minter"))
+            .is_ok());
     }
 }

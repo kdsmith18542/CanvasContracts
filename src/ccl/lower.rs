@@ -991,7 +991,7 @@ impl LowerCtx<'_> {
                 }
                 if name == "cap" {
                     return self.error(format!(
-                        "handler `{}`: `cap` is only valid as the first argument of `Asset.mint(cap, amount)`",
+                        "handler `{}`: `cap` is only valid as the first argument of `Asset.mint(cap, amount)` or `Asset.burn(cap, value)`",
                         self.handler.name
                     ));
                 }
@@ -1286,12 +1286,79 @@ impl LowerCtx<'_> {
                 );
                 Ok(Operand::Var(id))
             }
+            "burn" => {
+                if !self.is_asset(target) {
+                    return self.error(format!(
+                        "handler `{}`: `{target}` is not a declared asset (cannot call `{target}.burn`)",
+                        self.handler.name
+                    ));
+                }
+                if args.len() != 2 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.burn` expects 2 arguments (`cap`, value)",
+                        self.handler.name
+                    ));
+                }
+                match &args[0] {
+                    Expr::Ident(name) if name == "cap" => {}
+                    _ => {
+                        return self.error(format!(
+                            "handler `{}`: the first argument to `{target}.burn` must be `cap`",
+                            self.handler.name
+                        ));
+                    }
+                }
+                let Some(cap) = self.capabilities.first().cloned() else {
+                    return self.error(format!(
+                        "handler `{}`: `cap` is not in scope for `{target}.burn(cap, value)`; declare the handler `by role <Role>`",
+                        self.handler.name
+                    ));
+                };
+                let value = self.lower_expr(&args[1])?;
+                let Operand::Var(id) = &value else {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.burn` value must be a linear asset value (from `take`, `mint`, `merge` or `payment`)",
+                        self.handler.name
+                    ));
+                };
+                let asset_of_value = match self.linear_live.get(id) {
+                    Some(entry) => entry.asset.clone(),
+                    None => {
+                        if let Some(existing) = self.linear_consumed.get(id).cloned() {
+                            return self.error(format!(
+                                "handler `{}`: linear value `{existing}` is used more than once",
+                                self.handler.name
+                            ));
+                        }
+                        return self.error(format!(
+                            "handler `{}`: `{target}.burn` value must be a linear asset value (from `take`, `mint`, `merge` or `payment`)",
+                            self.handler.name
+                        ));
+                    }
+                };
+                if asset_of_value != *target {
+                    return self.error(format!(
+                        "handler `{}`: cannot burn `{asset_of_value}` as `{target}`",
+                        self.handler.name
+                    ));
+                }
+                self.consume(&value)?;
+                let id = self.bind(
+                    false,
+                    ExprKind::AssetBurn {
+                        asset: target.to_string(),
+                        cap,
+                        value,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
             "put" => self.error(format!(
                 "handler `{}`: `{target}.put` can only be used as a statement",
                 self.handler.name
             )),
             other => self.error(format!(
-                "handler `{}`: unknown method `{target}.{other}` (supported: map.get, map.take, Asset.mint, Asset.merge)",
+                "handler `{}`: unknown method `{target}.{other}` (supported: map.get, map.take, Asset.mint, Asset.merge, Asset.burn)",
                 self.handler.name
             )),
         }

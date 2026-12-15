@@ -3000,6 +3000,148 @@ contract PaymentContract {
 }
 
 #[test]
+fn burn_consumes_linear_asset_with_role_capability_and_roundtrips() {
+    let source = r#"
+contract Burner {
+  asset Coin: u128
+  role Minter
+
+  storage {
+    balances: Map<Address, Coin>
+  }
+
+  handler burn_from(from: Address, amount: u128)
+    by role Minter
+    uses write(balances)
+  {
+    let c = balances.take(from, amount)
+    let burned = Coin.burn(cap, c)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains(
+            "    let c = balances.take(from, amount)\n    let burned = Coin.burn(cap, c)\n"
+        ),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let burn_from = core.handler("burn_from").unwrap();
+    assert_eq!(
+        burn_from.body,
+        vec![
+            bind(
+                0,
+                true,
+                ExprKind::StorageTake {
+                    map: "balances".to_string(),
+                    key: param_op(0),
+                    amount: param_op(1),
+                }
+            ),
+            bind(
+                1,
+                false,
+                ExprKind::AssetBurn {
+                    asset: "Coin".to_string(),
+                    cap: "Minter".to_string(),
+                    value: var(0),
+                }
+            ),
+        ]
+    );
+
+    let printed = core_to_text(&core).unwrap();
+    assert!(
+        printed.contains("let v0 = balances.take(from, amount)"),
+        "{printed}"
+    );
+    assert!(printed.contains("let v1 = Coin.burn(cap, v0)"), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("asset_burn", &core);
+
+    let mut interpreter = Interpreter::new(core.clone());
+    let alice = Value::Text("alice".to_string());
+    interpreter.set_balance("balances", &alice, 10).unwrap();
+    let error = interpreter
+        .call(
+            "burn_from",
+            &[alice.clone(), Value::UInt(4)],
+            &Caller::anyone(),
+        )
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Unauthorized("burn_from".to_string()));
+    assert_eq!(interpreter.balance("balances", &alice).unwrap(), 10);
+
+    let outcome = interpreter
+        .call(
+            "burn_from",
+            &[alice.clone(), Value::UInt(4)],
+            &Caller::anyone().with_role("Minter"),
+        )
+        .unwrap();
+    assert!(outcome.sends.is_empty());
+    assert_eq!(interpreter.balance("balances", &alice).unwrap(), 6);
+
+    let missing_cap = parse_contract(
+        "contract MissingBurnCap {\n  asset Coin: u128\n  storage {\n    balances: Map<Address, Coin>\n  }\n  handler h(from: Address, amount: u128)\n    by anyone\n    uses write(balances)\n  {\n    let c = balances.take(from, amount)\n    let burned = Coin.burn(cap, c)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_cap.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`cap` is not in scope for `Coin.burn(cap, value)`"),
+        "{error}"
+    );
+
+    let non_linear = parse_contract(
+        "contract NonLinearBurn {\n  asset Coin: u128\n  role Minter\n  handler h(amount: u128)\n    by role Minter\n    uses\n  {\n    let burned = Coin.burn(cap, amount)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = non_linear.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`Coin.burn` value must be a linear asset value"),
+        "{error}"
+    );
+
+    let wrong_asset = parse_contract(
+        "contract WrongAssetBurn {\n  asset Coin: u128\n  asset Native: u128\n  role Minter\n  storage {\n    native_balances: Map<Address, Native>\n  }\n  handler h(from: Address, amount: u128)\n    by role Minter\n    uses write(native_balances)\n  {\n    let n = native_balances.take(from, amount)\n    let burned = Coin.burn(cap, n)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = wrong_asset.to_core().unwrap_err().to_string();
+    assert!(error.contains("cannot burn `Native` as `Coin`"), "{error}");
+
+    let double_burn = parse_contract(
+        "contract DoubleBurn {\n  asset Coin: u128\n  role Minter\n  storage {\n    balances: Map<Address, Coin>\n  }\n  handler h(from: Address, amount: u128)\n    by role Minter\n    uses write(balances)\n  {\n    let c = balances.take(from, amount)\n    let first = Coin.burn(cap, c)\n    let second = Coin.burn(cap, c)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = double_burn.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("linear value `c` is used more than once"),
+        "{error}"
+    );
+
+    // CoreIR `AssetBurn` values must be linear bindings of the named asset.
+    let mut non_linear_core = core.clone();
+    non_linear_core.handlers[0].body[1] = bind(
+        1,
+        false,
+        ExprKind::AssetBurn {
+            asset: "Coin".to_string(),
+            cap: "Minter".to_string(),
+            value: param_op(1),
+        },
+    );
+    let error = core_to_text(&non_linear_core).unwrap_err().to_string();
+    assert!(
+        error.contains("`Coin.burn` value must be a linear asset binding"),
+        "{error}"
+    );
+}
+
+#[test]
 fn take_all_desugars_to_get_and_take_and_conserves_linear_assets() {
     let source = r#"
 contract Vault {

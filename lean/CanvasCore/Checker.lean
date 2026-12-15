@@ -264,6 +264,8 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
       pure (.assetMint asset cap (← decodeOperand amount))
   | .array [.text "asset_merge", .text asset, left, right] =>
       pure (.assetMerge asset (← decodeOperand left) (← decodeOperand right))
+  | .array [.text "asset_burn", .text asset, .text cap, value] =>
+      pure (.assetBurn asset cap (← decodeOperand value))
   | _ => throw "invalid ExprKind CBOR"
 
 partial def decodeStmt (item : Cbor) : Decode Stmt := do
@@ -544,6 +546,14 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
         if isDeclaredAsset state.contract asset then state
         else addViolation state (.undeclaredAsset state.handler.name asset)
       useOperand (useOperand state1 left) right
+  | .assetBurn asset cap value =>
+      let state1 :=
+        if isDeclaredAsset state.contract asset then state
+        else addViolation state (.undeclaredAsset state.handler.name asset)
+      let state2 :=
+        if state.capabilities.contains cap then state1
+        else addViolation state1 (.capabilityNotGranted state.handler.name cap)
+      useOperand state2 value
 
 def listEqNat (left right : List Nat) : Bool :=
   left.length == right.length &&

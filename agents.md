@@ -315,8 +315,9 @@ signatures never satisfy `--trusted-signers`.
   across supported types, ordering on matching uint/int/text, unit equality),
   `And`/`Or`/`Not`, `CallerAddress`/
   `ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`, `StorageTake`,
-  (`Payment` is refused: no BaaLS call-value host function),
   `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`, run-time `If`.
+  `Payment` (no BaaLS call-value host function) and `AssetBurn`/`AssetMint` (no
+  capability host function) are refused with reasons.
   Each handler is exported under its CoreIR name with BaaLS's
   `(args_ptr, args_len) -> i32` ABI; arguments are bincode `Vec<Vec<u8>>`
   (u64 LE count, then u64 LE length + raw bytes per arg) with canonical per-param
@@ -375,7 +376,12 @@ signatures never satisfy `--trusted-signers`.
   `payment` lowers lazily to a linear `ExprKind::Payment` bind (implicit
   `Native` asset), refuses double use/drop/spec use and reserved parameter or
   local names, and is accepted by Rust/Lean/CoreIR but refused by the WASM
-  backend (no BaaLS call-value host). `ensures` supports pre-handler
+  backend (no BaaLS call-value host). `Asset.burn(cap, value)` consumes a live
+  linear value of the named asset under a `by role <Role>` handler, lowers to
+  a non-linear `Bind` of `ExprKind::AssetBurn { asset, cap, value }`, refuses
+  missing capability, wrong asset, non-linear/dropped/reused values, and is
+  accepted by Rust/Lean/CoreIR/CCL but refused by the WASM backend (no
+  capability host function). `ensures` supports pre-handler
   `old(<expr>)` snapshots: lowering rewrites
   each occurrence to a pre-body `Expr` snapshot lowered after pre-body checks
   and before the body, stores it under an internal placeholder local, and uses

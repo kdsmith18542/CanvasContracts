@@ -499,6 +499,56 @@ impl HandlerConverter<'_> {
                     Some(asset.clone()),
                 ))
             }
+            ExprKind::AssetBurn { asset, cap, value } => {
+                ensure_expr_identifier("asset", asset)?;
+                if !self
+                    .contract
+                    .assets
+                    .iter()
+                    .any(|declared| declared.name == *asset)
+                {
+                    return self.error(format!("asset `{asset}` is not declared"));
+                }
+                match &self.handler.by {
+                    CallerSpec::Role(role) if role == cap => {}
+                    CallerSpec::Role(role) => {
+                        return self.error(format!(
+                            "`{asset}.burn` uses capability `{cap}` but the handler is `by role {role}`"
+                        ))
+                    }
+                    _ => {
+                        return self.error(format!(
+                            "`{asset}.burn` requires the handler to be `by role {cap}` so `cap` is in scope"
+                        ))
+                    }
+                }
+                let binding = match value {
+                    Operand::Var(id) => self.linear_bindings.get(id).cloned(),
+                    _ => None,
+                };
+                let Some(binding) = binding else {
+                    return self.error(format!(
+                        "`{asset}.burn` value must be a linear asset binding"
+                    ));
+                };
+                if binding.asset != *asset {
+                    return self.error(format!(
+                        "`{asset}.burn` cannot burn a `{}` value",
+                        binding.asset
+                    ));
+                }
+                let value_expr = self.operand_expr(value)?;
+                self.consume_operand(value, "`burn` value")?;
+                Ok((
+                    Expr::Call {
+                        target: asset.clone(),
+                        method: "burn".to_string(),
+                        args: vec![Expr::Ident("cap".to_string()), value_expr],
+                    },
+                    false,
+                    None,
+                ))
+            }
         }
     }
 

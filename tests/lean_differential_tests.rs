@@ -1614,6 +1614,33 @@ fn toolbox_contract() -> CoreContract {
             ],
             sends: vec![],
         })
+        .with_handler(Handler {
+            name: "burn".to_string(),
+            by: CallerSpec::Role("Admin".to_string()),
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::Const {
+                        value: Literal::UInt(3),
+                    },
+                ),
+                bind(
+                    1,
+                    false,
+                    ExprKind::AssetBurn {
+                        asset: "Coin".to_string(),
+                        cap: "Admin".to_string(),
+                        value: var(0),
+                    },
+                ),
+            ],
+            sends: vec![],
+        })
         .with_handler(simple_write_handler(
             "mint",
             CallerSpec::Role("Admin".to_string()),
@@ -1868,6 +1895,8 @@ fn toolbox_scenario() -> Scenario {
                 CallerJson::default().with_payment(25),
             ),
             call("pay", vec![text("missing")], CallerJson::default()),
+            call("burn", no_args(), admin.clone()),
+            call("burn", no_args(), nobody.clone()),
         ],
     }
 }
@@ -2287,6 +2316,7 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
         (32, "overflow"),
         (33, "divide_by_zero"),
         (35, "missing_env"),
+        (37, "unauthorized"),
     ];
     for (index, kind) in expected_aborts {
         assert_eq!(
@@ -2367,6 +2397,8 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
     assert_eq!(int_rem["events"][0]["data"][0]["value"], "-1");
     assert!(outcome.results[34].ok);
     assert_eq!(abort_kind(&outcome, 35).as_deref(), Some("missing_env"));
+    assert!(outcome.results[36].ok);
+    assert_eq!(abort_kind(&outcome, 37).as_deref(), Some("unauthorized"));
 }
 
 #[test]

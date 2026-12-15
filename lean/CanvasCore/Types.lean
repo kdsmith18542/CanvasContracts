@@ -111,6 +111,7 @@ inductive ExprKind where
   | storageTake (map : String) (key amount : Operand)
   | assetMint (asset cap : String) (amount : Operand)
   | assetMerge (asset : String) (left right : Operand)
+  | assetBurn (asset cap : String) (value : Operand)
   deriving Repr, DecidableEq
 
 inductive Stmt where

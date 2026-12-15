@@ -636,6 +636,16 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
             | .error e => .error e
         | .uint _, other => .error (.typeMismatch "uint" other.typeName)
         | other, _ => .error (.typeMismatch "uint" other.typeName)
+  | .assetBurn asset cap value =>
+      if !(frame.contract.assets.any (fun declaration => declaration.name == asset)) then
+        .error (.typeMismatch "declared asset" "undeclared asset")
+      else if !(frame.capabilities.contains cap) then
+        .error (.missingCapability cap)
+      else do
+        let (valueResult, frame1) ← evalOperand frame value
+        match valueResult with
+        | .uint _ => pure (.unit, frame1)
+        | other => .error (.typeMismatch "uint" other.typeName)
 
 mutual
 partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=

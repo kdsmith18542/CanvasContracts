@@ -256,6 +256,11 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       let left ← decodeOperand (← field j "left")
       let right ← decodeOperand (← field j "right")
       pure (.assetMerge asset left right)
+  | "asset_burn" => do
+      let asset ← fieldStr j "asset"
+      let cap ← fieldStr j "cap"
+      let value ← decodeOperand (← field j "value")
+      pure (.assetBurn asset cap value)
   | other => throw s!"unknown expression kind '{other}'"
 
 partial def decodeStmt (j : Json) : Decode Stmt := do
