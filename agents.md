@@ -404,6 +404,13 @@ signatures never satisfy `--trusted-signers`.
   or `incompatible:` lines, emits `canvas.schema-compat.v1` JSON with both
   CoreIR hashes, and exits non-zero on violations. Generated per-day limit
   counter maps are real lowered storage fields and participate in the layout.
+  `artifact::verify_artifact_manifest_upgrade` (CLI `artifact verify
+  --upgrade-from <previous>`) verifies the new bundle, loads lowered CoreIR
+  from both bundles (directories or packed archives, checking graph hash,
+  safety-report hash, `core_ir_hash`, `cbor_size_bytes` and `core.cbor` bytes
+  against the graph), runs the same compatibility check, refuses incompatible
+  upgrades with joined violation messages, and records the compatible
+  `SchemaCompatibility` in `ArtifactVerifyOutput.schema_compatibility`.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

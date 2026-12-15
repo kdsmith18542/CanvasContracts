@@ -23,7 +23,9 @@ use crate::{
     core::{
         graph_lowering::lower_graph,
         lean_checker::{locate_core_cli, run_lean_checker, CheckerViolation},
+        schema::{check_schema_compatibility, SchemaCompatibility},
         wasm_backend::compile_core_contract,
+        CoreContract,
     },
     error::{CanvasError, CanvasResult},
     node_packs::{resolve_lock_for_graph, NodePackLock, NodePackRegistry},
@@ -111,6 +113,9 @@ pub struct ArtifactVerifyOutput {
     pub core_ir_hash: Option<String>,
     /// Canonical hash of `core-check.json` when the Lean checker report is bound.
     pub core_check_hash: Option<String>,
+    /// Storage-schema compatibility report when verified against a previous
+    /// artifact (`verify_artifact_manifest_upgrade`).
+    pub schema_compatibility: Option<SchemaCompatibility>,
     pub signatures: SignatureCheck,
     pub safety_report_signatures: SignatureCheck,
 }
@@ -554,6 +559,149 @@ pub fn verify_artifact_manifest_with_trust(
         return Ok(output);
     }
     verify_artifact_directory(manifest_path, trust)
+}
+
+/// Verifies a new artifact manifest and checks that its lowered CoreIR
+/// storage/typestate schema is a backward-compatible upgrade of the previous
+/// artifact (directory or packed `*.canvasbundle.tar.zst`).
+///
+/// The new and previous bundles must both carry lowered CoreIR (`core.cbor`)
+/// whose bytes, safety-report `core_ir_hash`, manifest graph hash and safety
+/// report hash are internally consistent. Schema compatibility follows
+/// [`check_schema_compatibility`]: only appended storage fields and states are
+/// allowed, with existing order, names, types and effective initial state
+/// unchanged. Incompatible upgrades fail verification with the joined
+/// violation list.
+pub fn verify_artifact_manifest_upgrade(
+    manifest_path: &Path,
+    previous_manifest_path: &Path,
+    trust: Option<&TrustedSigners>,
+) -> CanvasResult<ArtifactVerifyOutput> {
+    let mut output = verify_artifact_manifest_with_trust(manifest_path, trust)?;
+    let new_contract = load_artifact_contract_for_upgrade(manifest_path)?;
+    let previous_contract = load_artifact_contract_for_upgrade(previous_manifest_path)?;
+    let compatibility = check_schema_compatibility(&previous_contract, &new_contract);
+    if !compatibility.compatible {
+        return Err(CanvasError::Validation(format!(
+            "Storage schema is not backward-compatible with the previous artifact: {}",
+            compatibility.violations.join("; ")
+        )));
+    }
+    output.schema_compatibility = Some(compatibility);
+    Ok(output)
+}
+
+/// Loads the lowered CoreIR contract from an artifact bundle after checking
+/// that its manifest hashes, safety report and `core.cbor` agree with the
+/// artifact's `graph.json`. Supports bundle directories and packed archives.
+fn load_artifact_contract_for_upgrade(manifest_path: &Path) -> CanvasResult<CoreContract> {
+    if bundle::is_bundle_archive(manifest_path) {
+        let unpacked = tempfile::tempdir().map_err(CanvasError::Io)?;
+        bundle::unpack_artifact_bundle(manifest_path, unpacked.path())?;
+        return load_artifact_contract_from_directory(
+            &unpacked.path().join("canvas.contract.json"),
+        );
+    }
+    load_artifact_contract_from_directory(manifest_path)
+}
+
+fn load_artifact_contract_from_directory(manifest_path: &Path) -> CanvasResult<CoreContract> {
+    let manifest = ContractManifest::read_from_path(manifest_path)?;
+    manifest.validate_required_fields()?;
+    let base_dir = manifest_path.parent().ok_or_else(|| {
+        CanvasError::Validation("Manifest path must have a parent directory".to_string())
+    })?;
+
+    let graph: VisualGraph = serde_json::from_str(
+        &std::fs::read_to_string(base_dir.join("graph.json")).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let graph_hash = canonical_graph_hash(&graph)?;
+    if graph_hash != manifest.source.graph_hash {
+        return Err(CanvasError::Validation(format!(
+            "Artifact `{}` graph hash mismatch: manifest={}, actual={}",
+            manifest_path.display(),
+            manifest.source.graph_hash,
+            graph_hash
+        )));
+    }
+
+    let safety_value: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(base_dir.join("safety-report.json")).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let safety_report_hash = hash_value_prefixed(&canonicalize_json_value(&safety_value))?;
+    if safety_report_hash != manifest.validation.safety_report_hash {
+        return Err(CanvasError::Validation(format!(
+            "Artifact `{}` safety report hash mismatch: manifest={}, actual={}",
+            manifest_path.display(),
+            manifest.validation.safety_report_hash,
+            safety_report_hash
+        )));
+    }
+    let safety_report: SafetyReport =
+        serde_json::from_value(safety_value).map_err(CanvasError::Serialization)?;
+    if safety_report.core_ir.status != "lowered" {
+        return Err(CanvasError::Validation(format!(
+            "Artifact `{}` has no lowered CoreIR (status `{}`); storage-schema upgrade compatibility needs a lowered CoreIR bundle",
+            manifest_path.display(),
+            safety_report.core_ir.status
+        )));
+    }
+
+    let lowered = lower_graph(&graph).map_err(|error| {
+        CanvasError::Validation(format!(
+            "Artifact `{}` graph does not lower to CoreIR: {}",
+            manifest_path.display(),
+            error.message
+        ))
+    })?;
+    let derived_bytes = lowered.contract.canonical_bytes().map_err(|error| {
+        CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
+    })?;
+    let derived_hash = lowered
+        .contract
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("CoreIR hashing failed: {error}")))?;
+    match safety_report.core_ir.core_ir_hash.as_deref() {
+        Some(reported) if reported == derived_hash => {}
+        Some(reported) => {
+            return Err(CanvasError::Validation(format!(
+                "Artifact `{}` safety report core_ir_hash mismatch: report={}, derived={}",
+                manifest_path.display(),
+                reported,
+                derived_hash
+            )));
+        }
+        None => {
+            return Err(CanvasError::Validation(format!(
+                "Artifact `{}` safety report has no core_ir_hash",
+                manifest_path.display()
+            )));
+        }
+    }
+    if safety_report.core_ir.cbor_size_bytes != Some(derived_bytes.len()) {
+        return Err(CanvasError::Validation(format!(
+            "Artifact `{}` safety report cbor_size_bytes mismatch: report={:?}, derived={}",
+            manifest_path.display(),
+            safety_report.core_ir.cbor_size_bytes,
+            derived_bytes.len()
+        )));
+    }
+    let core_path = base_dir.join(CORE_CBOR_FILE);
+    let core_bytes = std::fs::read(&core_path).map_err(|error| {
+        CanvasError::Validation(format!(
+            "CoreIR file `{}` is missing or unreadable: {error}",
+            core_path.display()
+        ))
+    })?;
+    if core_bytes != derived_bytes {
+        return Err(CanvasError::Validation(format!(
+            "CoreIR file `{}` does not match its graph",
+            core_path.display()
+        )));
+    }
+    Ok(lowered.contract)
 }
 
 fn verify_artifact_directory(
@@ -1027,6 +1175,7 @@ fn verify_artifact_directory(
         safety_report_hash,
         core_ir_hash,
         core_check_hash,
+        schema_compatibility: None,
         signatures,
         safety_report_signatures,
     })

@@ -377,7 +377,11 @@ JSON mode prints `{ "schema": "canvas.schema-compat.v1", "old_contract",
 "storage_fields_before", "storage_fields_after", "added_fields",
 "added_states", "violations" }` before exiting non-zero. Generated per-day
 limit counter maps are part of the lowered CoreIR storage and therefore take
-part in the same ordering rules.
+part in the same ordering rules. The same check is available on bundles with
+`canvas-contracts artifact verify --manifest <new> --upgrade-from <previous>`
+(see [CLI reference](cli.md#artifact-verify)); both artifacts must have
+lowered, internally consistent CoreIR, and incompatible upgrades fail
+verification with the violation list.
 
 ## Tests
 

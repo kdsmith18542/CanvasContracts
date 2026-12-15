@@ -13,8 +13,8 @@ use canvas_contracts::{
         hash::{canonical_graph_hash, hash_bytes_prefixed, GRAPH_CANONICALIZATION},
         inspect_artifact_manifest,
         manifest::ContractManifest,
-        sign_artifact_bundle, verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus,
-        TrustedSigners,
+        sign_artifact_bundle, verify_artifact_manifest_upgrade,
+        verify_artifact_manifest_with_trust, SignatureCheck, SignatureStatus, TrustedSigners,
     },
     ccl::{graph_to_ccl, parse_contract},
     chrononode::{
@@ -335,13 +335,17 @@ enum ArtifactCommands {
     },
     /// Verify artifact manifest hashes and signatures against local files
     Verify {
-        /// Path to canvas.contract.json
+        /// Path to canvas.contract.json (or packed .canvasbundle.tar.zst)
         #[arg(short, long)]
         manifest: String,
         /// Trusted signers file; when given (or CANVAS_TRUSTED_SIGNERS is set),
         /// a valid Ed25519 + ML-DSA-65 signature from one of them is required
         #[arg(long)]
         trusted_signers: Option<String>,
+        /// Previous artifact manifest (or packed bundle) to check storage-schema
+        /// upgrade compatibility against
+        #[arg(long)]
+        upgrade_from: Option<String>,
     },
     /// Sign artifact manifest with Ed25519 + ML-DSA-65 (hybrid)
     Sign {
@@ -586,8 +590,13 @@ fn main() -> CanvasResult<()> {
             ArtifactCommands::Verify {
                 manifest,
                 trusted_signers,
+                upgrade_from,
             } => {
-                verify_artifact(manifest, trusted_signers.as_deref())?;
+                verify_artifact(
+                    manifest,
+                    trusted_signers.as_deref(),
+                    upgrade_from.as_deref(),
+                )?;
             }
             ArtifactCommands::Sign {
                 manifest,
@@ -1098,11 +1107,29 @@ fn report_safety_report_signature_check(check: &SignatureCheck) {
     }
 }
 
-fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResult<()> {
+fn verify_artifact(
+    manifest: &str,
+    trusted_signers: Option<&str>,
+    upgrade_from: Option<&str>,
+) -> CanvasResult<()> {
     info!("Verifying artifact manifest {}", manifest);
     let trust = load_trusted_signers(trusted_signers)?;
-    let result =
-        verify_artifact_manifest_with_trust(std::path::Path::new(manifest), trust.as_ref())?;
+    let result = match upgrade_from {
+        Some(previous) => {
+            info!(
+                "Checking storage-schema upgrade compatibility against {}",
+                previous
+            );
+            verify_artifact_manifest_upgrade(
+                std::path::Path::new(manifest),
+                std::path::Path::new(previous),
+                trust.as_ref(),
+            )?
+        }
+        None => {
+            verify_artifact_manifest_with_trust(std::path::Path::new(manifest), trust.as_ref())?
+        }
+    };
     info!("Artifact verification status: {}", result.status);
     info!("Graph hash: {}", result.graph_hash);
     info!("Node-pack lock hash: {}", result.node_pack_lock_hash);
@@ -1115,6 +1142,18 @@ fn verify_artifact(manifest: &str, trusted_signers: Option<&str>) -> CanvasResul
     }
     if let Some(core_check_hash) = &result.core_check_hash {
         info!("CoreIR check hash: {}", core_check_hash);
+    }
+    if let Some(compatibility) = &result.schema_compatibility {
+        info!(
+            "Upgrade compatibility: compatible ({} -> {} storage field(s))",
+            compatibility.storage_fields_before, compatibility.storage_fields_after
+        );
+        for field in &compatibility.added_fields {
+            info!("Added storage field: {field}");
+        }
+        for state in &compatibility.added_states {
+            info!("Added state: {state}");
+        }
     }
     report_signature_check(&result.signatures);
     report_safety_report_signature_check(&result.safety_report_signatures);

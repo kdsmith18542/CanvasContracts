@@ -86,6 +86,11 @@ refused. It returns a deterministic `SchemaCompatibility` report with
 `compatible`, field counts, `added_fields`, `added_states` and `violations`.
 The CLI exposes the same check as `ccl check-upgrade --old <old.ccl> --new
 <new.ccl> [--json]`; the JSON report uses schema `canvas.schema-compat.v1`.
+`artifact verify --manifest <new> --upgrade-from <previous>` applies the same
+check to two artifact bundles (manifest paths or packed archives) after
+verifying the new bundle and checking both bundles' graph/safety-report/
+`core.cbor` consistency; incompatible upgrades fail with the joined violation
+messages and compatible verification prints the added fields/states.
 
 ## Reference interpreter
 

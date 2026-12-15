@@ -202,13 +202,14 @@ checking the WASM against the BaaLS runtime profile, re-deriving the
 deterministic build outputs, and checking signatures.
 
 ```bash
-canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
+canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>] [--upgrade-from <PREVIOUS>]
 ```
 
 | Option | Description |
 |--------|-------------|
-| `-m, --manifest <FILE>` | Path to `canvas.contract.json` |
+| `-m, --manifest <FILE>` | Path to `canvas.contract.json` (or a packed `.canvasbundle.tar.zst`) |
 | `--trusted-signers <FILE>` | Require a valid Ed25519 + ML-DSA-65 signature from a listed signer (also read from `CANVAS_TRUSTED_SIGNERS`) |
+| `--upgrade-from <PREVIOUS>` | Also check storage-schema compatibility against a previous artifact manifest or packed bundle |
 
 Verification first requires `graph.canonical.json` to match the canonical form
 of `graph.json`. It then recompiles the graph through the CoreIR/legacy
@@ -228,6 +229,15 @@ for the same CoreIR hash with a well-formed `checker_sha256`. A
 Verification prints the CoreIR hash (and checker report hash when bound) on
 success.
 
+With `--upgrade-from <PREVIOUS>`, both the verified bundle and the previous
+artifact (directory or packed bundle) must carry internally consistent lowered
+CoreIR (`graph.json`, `safety-report.json` `core_ir` metadata and `core.cbor`
+agree); verification then checks `core::schema::check_schema_compatibility`
+against the previous contract's storage fields and typestate. Appended storage
+fields/states are reported as compatible; removed, reordered, renamed, retyped
+or duplicate fields/states or an initial-state change fail verification with
+the violation list.
+
 Every signature present must verify. Without a trust list, an unsigned or
 signed-but-unpinned bundle passes with a warning, because an embedded public
 key alone doesn't say who signed.
@@ -241,6 +251,8 @@ never satisfy trust for either file.
 **Example:**
 ```bash
 canvas-contracts artifact verify --manifest dist/contracts/StorageRW/canvas.contract.json --trusted-signers keys/signer.json
+canvas-contracts artifact verify --manifest dist/contracts/StorageRW-v2/canvas.contract.json \
+  --upgrade-from dist/contracts/StorageRW-v1/canvas.contract.json
 ```
 
 ### `artifact keygen`

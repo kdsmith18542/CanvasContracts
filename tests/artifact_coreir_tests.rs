@@ -17,7 +17,8 @@ use canvas_contracts::core::graph_lowering::lower_graph;
 use canvas_contracts::core::CoreType;
 use canvas_contracts::types::{Connection, Port, Position, ValueType, VisualGraph, VisualNode};
 use canvas_contracts::{
-    build_artifact_bundle, inspect_artifact_manifest, verify_artifact_manifest, CoreCheckReport,
+    build_artifact_bundle, inspect_artifact_manifest, verify_artifact_manifest,
+    verify_artifact_manifest_upgrade, CoreCheckReport,
 };
 use std::process::Command;
 use uuid::Uuid;
@@ -772,6 +773,120 @@ fn verify_rejects_tampered_or_missing_trust_assumptions() {
 /// bundle's own `core-check.json`: a stored "accepted" report is only the
 /// builder's claim. The bundle is built with the real checker, then verified
 /// with a stand-in checker that refuses; verify has to fail.
+#[test]
+fn verify_checks_storage_upgrade_compatibility_against_previous_artifact() {
+    let (_old_tmp, old) = build_fixture("storage_rw");
+    let (_same_tmp, same) = build_fixture("storage_rw");
+    let verified =
+        verify_artifact_manifest_upgrade(&same.manifest_path, &old.manifest_path, None).unwrap();
+    let compatibility = verified
+        .schema_compatibility
+        .expect("upgrade compatibility report");
+    assert!(compatibility.compatible);
+    assert_eq!(compatibility.storage_fields_before, 1);
+    assert_eq!(compatibility.storage_fields_after, 1);
+    assert!(compatibility.added_fields.is_empty());
+    assert!(compatibility.added_states.is_empty());
+    assert!(compatibility.violations.is_empty());
+
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let accepted = Command::new(exe)
+        .args([
+            "artifact",
+            "verify",
+            "--manifest",
+            same.manifest_path.to_str().unwrap(),
+            "--upgrade-from",
+            old.manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        accepted.status.success(),
+        "artifact verify --upgrade-from failed: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let accepted_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&accepted.stdout),
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(
+        accepted_text.contains("Upgrade compatibility: compatible (1 -> 1 storage field(s))"),
+        "{accepted_text}"
+    );
+
+    // A previous packed bundle is accepted as the comparison artifact.
+    let archive_tmp = tempfile::tempdir().unwrap();
+    let archive = archive_tmp.path().join("old.canvasbundle.tar.zst");
+    canvas_contracts::artifact::bundle::pack_artifact_bundle(&old.output_dir, &archive).unwrap();
+    let verified = verify_artifact_manifest_upgrade(&same.manifest_path, &archive, None).unwrap();
+    assert!(verified
+        .schema_compatibility
+        .as_ref()
+        .is_some_and(|report| report.compatible));
+
+    // branching_true stores `Map<text, text>` while storage_rw stores
+    // `Map<text, u128>` under the same field name: incompatible retype.
+    let (_branch_tmp, branch) = build_fixture("branching_true");
+    let error = verify_artifact_manifest_upgrade(&branch.manifest_path, &old.manifest_path, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Storage schema is not backward-compatible with the previous artifact"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.contains(
+            "storage field `storage` changed type from Map<text, u128> to Map<text, text>"
+        ),
+        "unexpected error: {error}"
+    );
+
+    let refused = Command::new(exe)
+        .args([
+            "artifact",
+            "verify",
+            "--manifest",
+            branch.manifest_path.to_str().unwrap(),
+            "--upgrade-from",
+            old.manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "incompatible upgrade must fail verification"
+    );
+    let refused_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        refused_text
+            .contains("Storage schema is not backward-compatible with the previous artifact"),
+        "{refused_text}"
+    );
+
+    // A legacy bundle without lowered CoreIR cannot be used as an upgrade base.
+    let (_oracle_tmp, oracle) = build_fixture("dormancy_oracle");
+    let error = verify_artifact_manifest_upgrade(&same.manifest_path, &oracle.manifest_path, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has no lowered CoreIR") && error.contains("not_lowerable"),
+        "unexpected error: {error}"
+    );
+    let error = verify_artifact_manifest_upgrade(&oracle.manifest_path, &old.manifest_path, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has no lowered CoreIR") && error.contains("not_lowerable"),
+        "unexpected error: {error}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn verify_reruns_checker_instead_of_trusting_stored_report() {
