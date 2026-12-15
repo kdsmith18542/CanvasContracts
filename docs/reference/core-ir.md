@@ -234,10 +234,14 @@ returned storage/events/state are the post-body values), and checker
 effect/linear violation lemmas (`useOperand_preserves_violations`,
 `useOperand_linear_reuse_violation`,
 `checkStorageRead_undeclared_map`, `checkStorageRead_missing_read_effect`,
-`checkExpr_now_missing_effect`). `CanvasCore.Semantics` proves the arithmetic
-and contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`checkExpr_now_missing_effect`), and expression-level honest-effects
+preservation (`PreservesWorld`: `evalOperand_preserves_world_fields` and
+`evalExpr_preserves_world_fields` show no expression can change contract,
+capabilities, typestate, queued sends or emitted events; only storage can
+change, via `StorageTake`). `CanvasCore.Semantics` proves the arithmetic and
+contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). The full
-six-core-rule and checker-soundness development (full honest-effects
+six-core-rule and checker-soundness development (statement-level effect
 preservation, bounded execution and checker soundness/completeness) remains
 future work.
 

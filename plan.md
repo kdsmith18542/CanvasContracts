@@ -1253,7 +1253,29 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
         `checkExpr_now_missing_effect` (`now` without `uses now` produces
         `.missingEffect ... "now"`).
     - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
-      `plan.md`. Remaining proof work: full honest-effects preservation,
+      `plan.md`. Remaining proof work: statement-level honest-effects
+      preservation, bounded execution and checker soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
+65. **Lean proof lemmas: expression-level honest-effects preservation** - done:
+    - Extended `lean/CanvasCore/Proofs.lean` with `PreservesWorld frame
+      frame'` (contract, capabilities, typestate, queued sends and emitted
+      events unchanged), `PreservesWorld.refl`/`trans`,
+      `evalOperand_preserves_world_fields` and
+      `evalExpr_preserves_world_fields`: every CoreIR expression (constants,
+      parameters, caller/contract/block/time/payment reads, checked arithmetic,
+      comparisons, eager logic, hashing, Ed25519 verification, storage get/take,
+      mint/merge/burn) preserves those world fields on success; only
+      `StorageTake` changes storage, and operand reads only change linear
+      bookkeeping. This closes expression-level honest effects while keeping
+      storage changes confined to an explicit expression form.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining proof work: statement-level effect preservation,
       bounded execution and checker soundness/completeness.
     - Verified with `lake build` (27 jobs) and full
       `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,

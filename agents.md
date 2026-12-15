@@ -232,9 +232,13 @@ signatures never satisfy `--trusted-signers`.
   `CanvasCore.Checker` and proves rule-violation lemmas:
   `useOperand_preserves_violations`, `useOperand_linear_reuse_violation`,
   `checkStorageRead_undeclared_map`, `checkStorageRead_missing_read_effect`
-  and `checkExpr_now_missing_effect`. Full proofs of honest-effects
-  preservation, bounded execution and checker soundness/completeness remain
-  future work.
+  and `checkExpr_now_missing_effect`. Expression-level honest-effects
+  preservation is proved by `PreservesWorld` with
+  `evalOperand_preserves_world_fields` and
+  `evalExpr_preserves_world_fields` (no expression changes contract,
+  capabilities, typestate, sends or events; only `StorageTake` changes
+  storage). Full statement-level effect preservation, bounded execution and
+  checker soundness/completeness remain future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

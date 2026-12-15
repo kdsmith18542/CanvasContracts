@@ -106,7 +106,9 @@ truncated CBOR is refused before checking.
   typestate guard/transition and handler arity/authorization/linear-drop rules,
   message-evaluation isolation from storage/state, messages-after-commit
   (`execSend`/`execSends` only append to the queue; returned storage/events/
-  state are post-body values), and checker violation lemmas for linear reuse,
-  undeclared storage reads, missing read effects and missing `now` effects.
+  state are post-body values), checker violation lemmas for linear reuse,
+  undeclared storage reads, missing read effects and missing `now` effects,
+  and expression-level honest-effects preservation (`PreservesWorld`:
+  `evalOperand_preserves_world_fields`, `evalExpr_preserves_world_fields`).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

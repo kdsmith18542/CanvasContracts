@@ -749,4 +749,358 @@ theorem checkExpr_now_missing_effect (state : HandlerCheck)
   simp only [hnow]
   simp [addViolation]
 
+set_option linter.unusedSimpArgs false
+
+/-! ## Honest effects: expression evaluation preserves state/sends/events/capabilities -/
+
+/-- Frame fields that expression evaluation must never change: contract,
+capabilities, typestate, queued sends and emitted events. -/
+def PreservesWorld (frame frame' : Frame) : Prop :=
+  frame'.contract = frame.contract ∧
+  frame'.capabilities = frame.capabilities ∧
+  frame'.state = frame.state ∧
+  frame'.sends = frame.sends ∧
+  frame'.events = frame.events
+
+theorem PreservesWorld.refl (frame : Frame) : PreservesWorld frame frame :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem PreservesWorld.trans {a b c : Frame}
+    (hab : PreservesWorld a b) (hbc : PreservesWorld b c) : PreservesWorld a c :=
+  ⟨hbc.1.trans hab.1, hbc.2.1.trans hab.2.1, hbc.2.2.1.trans hab.2.2.1,
+    hbc.2.2.2.1.trans hab.2.2.2.1, hbc.2.2.2.2.trans hab.2.2.2.2⟩
+
+theorem evalOperand_preserves_world_fields (frame : Frame) (operand : Operand)
+    (value : Value) (frame' : Frame) (h : evalOperand frame operand = .ok (value, frame')) :
+    PreservesWorld frame frame' := by
+  have p := evalOperand_preserves_world frame operand value frame' h
+  exact ⟨p.1, p.2.1, p.2.2.2.1, p.2.2.2.2.2, p.2.2.2.2.1⟩
+
+/-- Evaluating any CoreIR expression cannot change the contract, capabilities,
+typestate, queued sends or emitted events (only storage can change, via
+`StorageTake`, and only linear-value bookkeeping changes during operand reads). -/
+theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
+    (value : Value) (frame' : Frame) (h : evalExpr frame expr = .ok (value, frame')) :
+    PreservesWorld frame frame' := by
+  cases expr with
+  | const _ =>
+      unfold evalExpr at h; cases h; exact PreservesWorld.refl frame
+  | param index =>
+      unfold evalExpr at h
+      cases harg : frame.args[index]? with
+      | none => simp [harg, bind, Except.bind] at h
+      | some arg =>
+          simp [harg, bind, Except.bind] at h
+          rcases h with ⟨_, hf⟩
+          rw [← hf]; exact PreservesWorld.refl frame
+  | callerAddress =>
+      unfold evalExpr at h
+      cases hc : frame.caller.address with
+      | none => simp [hc, bind, Except.bind] at h
+      | some address =>
+          simp [hc, bind, Except.bind] at h; rcases h with ⟨_, hf⟩; rw [← hf]; exact PreservesWorld.refl frame
+  | contractId =>
+      unfold evalExpr at h
+      cases hc : frame.caller.contract_id with
+      | none => simp [hc, bind, Except.bind] at h
+      | some id =>
+          simp [hc, bind, Except.bind] at h; rcases h with ⟨_, hf⟩; rw [← hf]; exact PreservesWorld.refl frame
+  | blockHeight =>
+      unfold evalExpr at h
+      cases hc : frame.caller.block_height with
+      | none => simp [hc, bind, Except.bind] at h
+      | some height =>
+          simp [hc, bind, Except.bind] at h; rcases h with ⟨_, hf⟩; rw [← hf]; exact PreservesWorld.refl frame
+  | now =>
+      unfold evalExpr at h
+      cases hc : frame.caller.block_timestamp with
+      | none => simp [hc, bind, Except.bind] at h
+      | some timestamp =>
+          simp [hc, bind, Except.bind] at h; rcases h with ⟨_, hf⟩; rw [← hf]; exact PreservesWorld.refl frame
+  | payment =>
+      unfold evalExpr at h
+      cases hc : frame.caller.payment with
+      | none => simp [hc, bind, Except.bind] at h
+      | some amount =>
+          simp [hc, bind, Except.bind] at h; rcases h with ⟨_, hf⟩; rw [← hf]; exact PreservesWorld.refl frame
+  | checkedBinOp op left right =>
+      unfold evalExpr at h
+      cases hl : evalOperand frame left with
+      | error e => simp [hl, bind, Except.bind] at h
+      | ok lpair =>
+          rcases lpair with ⟨lv, f1⟩
+          simp only [hl, bind, Except.bind] at h
+          cases hr : evalOperand f1 right with
+          | error e => simp [hr, bind, Except.bind] at h
+          | ok rpair =>
+              rcases rpair with ⟨rv, f2⟩
+              simp only [hr, bind, Except.bind] at h
+              cases hb : evalBinOp op lv rv with
+              | error e => simp [hb, bind, Except.bind] at h
+              | ok res =>
+                  simp only [hb, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                  rcases h with ⟨_, rfl⟩
+                  exact (evalOperand_preserves_world_fields frame left lv f1 hl).trans
+                    (evalOperand_preserves_world_fields f1 right rv f2 hr)
+  | compare op left right =>
+      unfold evalExpr at h
+      cases hl : evalOperand frame left with
+      | error e => simp [hl, bind, Except.bind] at h
+      | ok lpair =>
+          rcases lpair with ⟨lv, f1⟩
+          simp only [hl, bind, Except.bind] at h
+          cases hr : evalOperand f1 right with
+          | error e => simp [hr, bind, Except.bind] at h
+          | ok rpair =>
+              rcases rpair with ⟨rv, f2⟩
+              simp only [hr, bind, Except.bind] at h
+              cases hc : evalCompare op lv rv with
+              | error e => simp [hc, bind, Except.bind] at h
+              | ok res =>
+                  simp only [hc, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                  rcases h with ⟨_, rfl⟩
+                  exact (evalOperand_preserves_world_fields frame left lv f1 hl).trans
+                    (evalOperand_preserves_world_fields f1 right rv f2 hr)
+  | logicalAnd left right =>
+      unfold evalExpr at h
+      cases hl : evalOperand frame left with
+      | error e => simp [hl, bind, Except.bind] at h
+      | ok lpair =>
+          rcases lpair with ⟨lv, f1⟩
+          simp only [hl, bind, Except.bind] at h
+          cases hr : evalOperand f1 right with
+          | error e => simp [hr, bind, Except.bind] at h
+          | ok rpair =>
+              rcases rpair with ⟨rv, f2⟩
+              simp only [hr, bind, Except.bind] at h
+              cases lv <;> cases rv <;>
+                simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+              rcases h with ⟨_, rfl⟩
+              exact (evalOperand_preserves_world_fields frame left _ f1 hl).trans
+                (evalOperand_preserves_world_fields f1 right _ f2 hr)
+  | logicalOr left right =>
+      unfold evalExpr at h
+      cases hl : evalOperand frame left with
+      | error e => simp [hl, bind, Except.bind] at h
+      | ok lpair =>
+          rcases lpair with ⟨lv, f1⟩
+          simp only [hl, bind, Except.bind] at h
+          cases hr : evalOperand f1 right with
+          | error e => simp [hr, bind, Except.bind] at h
+          | ok rpair =>
+              rcases rpair with ⟨rv, f2⟩
+              simp only [hr, bind, Except.bind] at h
+              cases lv <;> cases rv <;>
+                simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+              rcases h with ⟨_, rfl⟩
+              exact (evalOperand_preserves_world_fields frame left _ f1 hl).trans
+                (evalOperand_preserves_world_fields f1 right _ f2 hr)
+  | not operand =>
+      unfold evalExpr at h
+      cases ho : evalOperand frame operand with
+      | error e => simp [ho, bind, Except.bind] at h
+      | ok opair =>
+          rcases opair with ⟨v1, f1⟩
+          simp only [ho, bind, Except.bind] at h
+          cases v1 <;> simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+          rcases h with ⟨_, rfl⟩
+          exact evalOperand_preserves_world_fields frame operand _ f1 ho
+  | hashSha256 input =>
+      unfold evalExpr at h
+      cases hi : evalOperand frame input with
+      | error e => simp [hi, bind, Except.bind] at h
+      | ok ipair =>
+          rcases ipair with ⟨v1, f1⟩
+          simp only [hi, bind, Except.bind] at h
+          cases v1 <;> simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+          all_goals rcases h with ⟨_, rfl⟩
+          all_goals exact evalOperand_preserves_world_fields frame input _ f1 hi
+  | verifySignature message signature publicKey =>
+      unfold evalExpr at h
+      cases hm : evalOperand frame message with
+      | error e => simp [hm, bind, Except.bind] at h
+      | ok mpair =>
+          rcases mpair with ⟨mv, f1⟩
+          simp only [hm, bind, Except.bind] at h
+          cases mv with
+          | bytes raw =>
+              simp only [pure, Except.pure, bind, Except.bind] at h
+              cases hs : evalOperand f1 signature with
+              | error e => simp [hs, bind, Except.bind] at h
+              | ok spair =>
+                  rcases spair with ⟨sv, f2⟩
+                  simp only [hs, bind, Except.bind] at h
+                  cases sv with
+                  | bytes raw2 =>
+                      simp only [pure, Except.pure, bind, Except.bind] at h
+                      cases hp : evalOperand f2 publicKey with
+                      | error e => simp [hp, bind, Except.bind] at h
+                      | ok ppair =>
+                          rcases ppair with ⟨pv, f3⟩
+                          simp only [hp, bind, Except.bind] at h
+                          cases pv with
+                          | bytes raw3 =>
+                              simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                              rcases h with ⟨_, rfl⟩
+                              exact ((evalOperand_preserves_world_fields frame message _ f1 hm).trans
+                                (evalOperand_preserves_world_fields f1 signature _ f2 hs)).trans
+                                (evalOperand_preserves_world_fields f2 publicKey _ f3 hp)
+                          | unit => simp at h
+                          | bool _ => simp at h
+                          | uint _ => simp at h
+                          | int _ => simp at h
+                          | text _ => simp at h
+                  | unit => simp at h
+                  | bool _ => simp at h
+                  | uint _ => simp at h
+                  | int _ => simp at h
+                  | text _ => simp at h
+          | text text =>
+              simp only [pure, Except.pure, bind, Except.bind] at h
+              cases hs : evalOperand f1 signature with
+              | error e => simp [hs, bind, Except.bind] at h
+              | ok spair =>
+                  rcases spair with ⟨sv, f2⟩
+                  simp only [hs, bind, Except.bind] at h
+                  cases sv with
+                  | bytes raw2 =>
+                      simp only [pure, Except.pure, bind, Except.bind] at h
+                      cases hp : evalOperand f2 publicKey with
+                      | error e => simp [hp, bind, Except.bind] at h
+                      | ok ppair =>
+                          rcases ppair with ⟨pv, f3⟩
+                          simp only [hp, bind, Except.bind] at h
+                          cases pv with
+                          | bytes raw3 =>
+                              simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                              rcases h with ⟨_, rfl⟩
+                              exact ((evalOperand_preserves_world_fields frame message _ f1 hm).trans
+                                (evalOperand_preserves_world_fields f1 signature _ f2 hs)).trans
+                                (evalOperand_preserves_world_fields f2 publicKey _ f3 hp)
+                          | unit => simp at h
+                          | bool _ => simp at h
+                          | uint _ => simp at h
+                          | int _ => simp at h
+                          | text _ => simp at h
+                  | unit => simp at h
+                  | bool _ => simp at h
+                  | uint _ => simp at h
+                  | int _ => simp at h
+                  | text _ => simp at h
+          | unit => simp at h
+          | bool _ => simp at h
+          | uint _ => simp at h
+          | int _ => simp at h
+  | storageGet map key =>
+      cases hmap : ensureMap frame.contract map with
+      | error e => simp [evalExpr, hmap, bind, bind, Except.bind] at h
+      | ok _ =>
+          simp only [evalExpr, hmap, bind, Except.bind] at h
+          cases hk : evalOperand frame key with
+          | error e => simp [hk, bind, Except.bind] at h
+          | ok kpair =>
+              rcases kpair with ⟨kv, f1⟩
+              simp only [hk, bind, Except.bind] at h
+              cases hkb : keyBytesOrError kv with
+              | error e => simp [hkb, bind, Except.bind] at h
+              | ok keyBytes =>
+                  simp only [hkb, bind, Except.bind] at h
+                  split at h
+                  · simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                    rcases h with ⟨_, rfl⟩
+                    exact evalOperand_preserves_world_fields frame key kv f1 hk
+                  · split at h
+                    · simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                      rcases h with ⟨_, rfl⟩
+                      exact evalOperand_preserves_world_fields frame key kv f1 hk
+                    · split at h
+                      · simp [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                        rcases h with ⟨_, rfl⟩
+                        exact evalOperand_preserves_world_fields frame key kv f1 hk
+                      · simp at h
+  | storageTake map key amount =>
+      cases hmap : ensureMap frame.contract map with
+      | error e => simp [evalExpr, hmap, bind, bind, Except.bind] at h
+      | ok _ =>
+          simp only [evalExpr, hmap, bind, Except.bind] at h
+          cases hk : evalOperand frame key with
+          | error e => simp [hk, bind, Except.bind] at h
+          | ok kpair =>
+              rcases kpair with ⟨kv, f1⟩
+              simp only [hk, bind, Except.bind] at h
+              cases hkb : keyBytesOrError kv with
+              | error e => simp [hkb, bind, Except.bind] at h
+              | ok keyBytes =>
+                  simp only [hkb, bind, Except.bind] at h
+                  cases ha : evalOperand f1 amount with
+                  | error e => simp [ha, bind, Except.bind] at h
+                  | ok apair =>
+                      rcases apair with ⟨av, f2⟩
+                      simp only [ha, bind, Except.bind] at h
+                      cases av with
+                      | uint requested =>
+                          simp only [bind, Except.bind] at h
+                          split at h
+                          · simp at h
+                          · split at h
+                            · simp at h
+                            · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+                              rcases h with ⟨_, rfl⟩
+                              exact (evalOperand_preserves_world_fields frame key kv f1 hk).trans
+                                (evalOperand_preserves_world_fields f1 amount (.uint requested) f2 ha)
+                      | unit => simp at h
+                      | bool _ => simp at h
+                      | int _ => simp at h
+                      | text _ => simp at h
+                      | bytes _ => simp at h
+  | assetMint asset cap amount =>
+      by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
+      · by_cases hcap : frame.capabilities.contains cap = true
+        · obtain ⟨n, f1, hval, _, hframe⟩ :=
+            evalExpr_assetMint_result frame asset cap amount value frame' hdecl hcap h
+          rw [hframe]
+          exact evalOperand_preserves_world_fields frame amount (.uint n) f1 hval
+        · have hcapMem : cap ∉ frame.capabilities := by simpa using hcap
+          simp [evalExpr, hdecl, hcapMem, bind, bind, Except.bind] at h
+      · have hfalse : frame.contract.assets.any
+            (fun declaration => declaration.name == asset) = false := by simpa using hdecl
+        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+  | assetMerge asset left right =>
+      by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
+      · obtain ⟨a, b, lv, rv, f1, f2, sum, hleft, _, hright, _, _, _, hframe⟩ :=
+          evalExpr_assetMerge_result frame asset left right value frame' hdecl h
+        rw [hframe]
+        exact (evalOperand_preserves_world_fields frame left lv f1 hleft).trans
+          (evalOperand_preserves_world_fields f1 right rv f2 hright)
+      · have hfalse : frame.contract.assets.any
+            (fun declaration => declaration.name == asset) = false := by simpa using hdecl
+        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+  | assetBurn asset cap burnValue =>
+      by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
+      · by_cases hcap : frame.capabilities.contains cap = true
+        · have hcapMem : cap ∈ frame.capabilities := List.contains_iff_mem.mp hcap
+          simp [evalExpr, hdecl, hcapMem, bind, Except.bind] at h
+          cases hv : evalOperand frame burnValue with
+          | error e => simp [hv, bind, Except.bind] at h
+          | ok vpair =>
+              rcases vpair with ⟨vv, f1⟩
+              simp [hv, bind, Except.bind] at h
+              cases vv with
+              | uint n =>
+                  dsimp at h
+                  change Except.ok (Value.unit, f1) = Except.ok (value, frame') at h
+                  simp only [Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                  rw [← h.2]
+                  exact evalOperand_preserves_world_fields frame burnValue (.uint n) f1 hv
+              | unit => simp at h
+              | bool _ => simp at h
+              | int _ => simp at h
+              | text _ => simp at h
+              | bytes _ => simp at h
+        · have hcapMem : cap ∉ frame.capabilities := by simpa using hcap
+          simp [evalExpr, hdecl, hcapMem, bind, bind, Except.bind] at h
+      · have hfalse : frame.contract.assets.any
+            (fun declaration => declaration.name == asset) = false := by simpa using hdecl
+        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+
 end CanvasCore
