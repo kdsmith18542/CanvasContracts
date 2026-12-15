@@ -1284,6 +1284,29 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+66. **Lean bounded-execution proofs: total statement semantics** - done:
+    - Replaced `partial def execStmt` / `execStatements` in
+      `lean/CanvasCore/Semantics.lean` with total definitions by well-founded
+      recursion on `sizeOf` (`termination_by sizeOf stmt` / `sizeOf
+      statements`; `decreasing_by cases taken <;> simp_all <;> omega` for the
+      `If` branch). CoreIR's loop-free statement trees therefore always
+      terminate in the kernel-checked semantics, not just operationally.
+    - Added `lean/CanvasCore/Proofs.lean` bounded-execution lemmas:
+      `ite_branch_size_lt` (the chosen `If` branch is strictly smaller than the
+      `Stmt.ite` node), `execStatements_nil`, `execStatements_cons_ok`
+      (successful list execution evaluates the first statement then the rest)
+      and `execStmt_ite_ok` (a successful `If` evaluates a boolean condition
+      and executes exactly one branch).
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining proof work: statement-level effect preservation and
+      checker soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

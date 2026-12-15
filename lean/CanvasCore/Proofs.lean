@@ -993,7 +993,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
           | int _ => simp at h
   | storageGet map key =>
       cases hmap : ensureMap frame.contract map with
-      | error e => simp [evalExpr, hmap, bind, bind, Except.bind] at h
+      | error e => simp [evalExpr, hmap, bind, Except.bind] at h
       | ok _ =>
           simp only [evalExpr, hmap, bind, Except.bind] at h
           cases hk : evalOperand frame key with
@@ -1020,7 +1020,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
                       · simp at h
   | storageTake map key amount =>
       cases hmap : ensureMap frame.contract map with
-      | error e => simp [evalExpr, hmap, bind, bind, Except.bind] at h
+      | error e => simp [evalExpr, hmap, bind, Except.bind] at h
       | ok _ =>
           simp only [evalExpr, hmap, bind, Except.bind] at h
           cases hk : evalOperand frame key with
@@ -1061,10 +1061,10 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
           rw [hframe]
           exact evalOperand_preserves_world_fields frame amount (.uint n) f1 hval
         · have hcapMem : cap ∉ frame.capabilities := by simpa using hcap
-          simp [evalExpr, hdecl, hcapMem, bind, bind, Except.bind] at h
+          simp [evalExpr, hdecl, hcapMem, bind, Except.bind] at h
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
-        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+        simp [evalExpr, hfalse, bind, Except.bind] at h
   | assetMerge asset left right =>
       by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
       · obtain ⟨a, b, lv, rv, f1, f2, sum, hleft, _, hright, _, _, _, hframe⟩ :=
@@ -1074,7 +1074,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
           (evalOperand_preserves_world_fields f1 right rv f2 hright)
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
-        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+        simp [evalExpr, hfalse, bind, Except.bind] at h
   | assetBurn asset cap burnValue =>
       by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
       · by_cases hcap : frame.capabilities.contains cap = true
@@ -1098,9 +1098,56 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
               | text _ => simp at h
               | bytes _ => simp at h
         · have hcapMem : cap ∉ frame.capabilities := by simpa using hcap
-          simp [evalExpr, hdecl, hcapMem, bind, bind, Except.bind] at h
+          simp [evalExpr, hdecl, hcapMem, bind, Except.bind] at h
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
-        simp [evalExpr, hfalse, bind, bind, Except.bind] at h
+        simp [evalExpr, hfalse, bind, Except.bind] at h
+
+/-! ## Bounded execution: loop-free statement evaluation terminates structurally -/
+
+/-- The recursive `If` branch is strictly smaller than its `Stmt.ite` node,
+the well-founded measure behind the total `execStmt`/`execStatements`
+definitions. -/
+theorem ite_branch_size_lt (condition : Operand) (thenBody elseBody : List Stmt)
+    (taken : Bool) :
+    sizeOf (if taken then thenBody else elseBody) <
+      sizeOf (Stmt.ite condition thenBody elseBody) := by
+  cases taken <;> simp <;> omega
+
+theorem execStatements_nil (frame : Frame) : execStatements frame [] = .ok frame := by
+  simp [execStatements]
+
+/-- A successful statement-list execution splits into its first statement and
+the remaining list, showing each top-level statement is evaluated once. -/
+theorem execStatements_cons_ok (frame frame' : Frame) (stmt : Stmt) (rest : List Stmt)
+    (h : execStatements frame (stmt :: rest) = .ok frame') :
+    ∃ frame1, execStmt frame stmt = .ok frame1 ∧ execStatements frame1 rest = .ok frame' := by
+  simp only [execStatements] at h
+  cases hs : execStmt frame stmt with
+  | error e => simp [hs, bind, Except.bind] at h
+  | ok frame1 =>
+      simp only [hs, bind, Except.bind] at h
+      exact ⟨frame1, rfl, h⟩
+
+/-- A successful run-time `If` evaluates its boolean condition and executes
+exactly one branch body. -/
+theorem execStmt_ite_ok (frame frame' : Frame) (condition : Operand)
+    (thenBody elseBody : List Stmt)
+    (h : execStmt frame (.ite condition thenBody elseBody) = .ok frame') :
+    ∃ taken frame1, evalOperand frame condition = .ok (.bool taken, frame1) ∧
+      execStatements frame1 (if taken then thenBody else elseBody) = .ok frame' := by
+  simp only [execStmt] at h
+  cases hc : evalOperand frame condition with
+  | error e => simp [hc, bind, Except.bind] at h
+  | ok pair =>
+      rcases pair with ⟨cv, f1⟩
+      simp only [hc, bind, Except.bind] at h
+      cases cv with
+      | bool taken => exact ⟨taken, f1, rfl, h⟩
+      | unit => simp at h
+      | uint _ => simp at h
+      | int _ => simp at h
+      | text _ => simp at h
+      | bytes _ => simp at h
 
 end CanvasCore

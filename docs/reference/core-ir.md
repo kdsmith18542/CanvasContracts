@@ -238,12 +238,16 @@ effect/linear violation lemmas (`useOperand_preserves_violations`,
 preservation (`PreservesWorld`: `evalOperand_preserves_world_fields` and
 `evalExpr_preserves_world_fields` show no expression can change contract,
 capabilities, typestate, queued sends or emitted events; only storage can
-change, via `StorageTake`). `CanvasCore.Semantics` proves the arithmetic and
-contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+change, via `StorageTake`), and bounded execution: `execStmt`/`execStatements`
+are total by well-founded recursion on `sizeOf` instead of `partial def`,
+`ite_branch_size_lt` proves the `If` branch measure decreases, and
+`execStatements_nil`, `execStatements_cons_ok` and `execStmt_ite_ok` show
+loop-free execution is structural and an `If` executes exactly one branch.
+`CanvasCore.Semantics` proves the arithmetic and contract facts
+(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). The full
 six-core-rule and checker-soundness development (statement-level effect
-preservation, bounded execution and checker soundness/completeness) remains
-future work.
+preservation and checker soundness/completeness) remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

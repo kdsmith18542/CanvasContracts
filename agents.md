@@ -237,8 +237,12 @@ signatures never satisfy `--trusted-signers`.
   `evalOperand_preserves_world_fields` and
   `evalExpr_preserves_world_fields` (no expression changes contract,
   capabilities, typestate, sends or events; only `StorageTake` changes
-  storage). Full statement-level effect preservation, bounded execution and
-  checker soundness/completeness remain future work.
+  storage). Bounded execution is proved structurally: `execStmt` and
+  `execStatements` are total well-founded definitions on `sizeOf` (no
+  `partial`), with `ite_branch_size_lt`, `execStatements_nil`,
+  `execStatements_cons_ok` and `execStmt_ite_ok` showing loop-free execution
+  and single-branch `If` semantics. Full statement-level effect preservation
+  and checker soundness/completeness remain future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

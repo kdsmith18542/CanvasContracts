@@ -20,7 +20,10 @@ Executable reference interpreter for `canvas.core.v1`, mirroring
 - `hashSha256` hashes `Bytes` or UTF-8 `Text` into a 32-byte `Bytes` digest
   using a pure Lean SHA-256 implementation checked against Rust `sha2`;
 - outgoing messages are queued and returned only after the state change is
-  saved; any abort leaves storage and typestate untouched.
+  saved; any abort leaves storage and typestate untouched;
+- statement execution (`execStmt`/`execStatements`) is total by well-founded
+  recursion on `sizeOf`, so CoreIR's loop-free statement trees always
+  terminate (`ite_branch_size_lt` is the branch measure decrease).
 
 The Rust and Lean interpreters are meant to be run on the same CoreIR
 contracts and transaction histories (differential testing); any disagreement
@@ -670,7 +673,7 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
         | other => .error (.typeMismatch "uint" other.typeName)
 
 mutual
-partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
+def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
   match stmt with
   | .bind result linear expr =>
       if frame.env.any (fun entry => entry.1 == result) then
@@ -721,13 +724,17 @@ partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
       | .bool taken =>
           execStatements frame1 (if taken then thenBody else elseBody)
       | other => .error (.typeMismatch "bool" other.typeName)
+termination_by sizeOf stmt
+decreasing_by
+  cases taken <;> simp_all <;> omega
 
-partial def execStatements (frame : Frame) (statements : List Stmt) : Run Frame :=
+def execStatements (frame : Frame) (statements : List Stmt) : Run Frame :=
   match statements with
   | [] => .ok frame
   | stmt :: rest => do
       let frame1 ← execStmt frame stmt
       execStatements frame1 rest
+termination_by sizeOf statements
 end
 
 def execSend (frame : Frame) (send : SendMessage) : Run Frame := do
