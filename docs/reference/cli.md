@@ -48,9 +48,11 @@ canvas-contracts compile --input <FILE> --output <FILE>
 | `-o, --output <FILE>` | Output WASM file |
 | `-O, --optimize` | Enable optimization |
 
-Graphs that lower to CoreIR are compiled through the CoreIR WASM back end
+Graphs that lower to CoreIR (including `VerifySignature`/`DecodeProof` graphs
+such as `DormancyOracle`) are compiled through the CoreIR WASM back end
 (`contract.wasm` matches `artifact build` for the same graph); graphs outside
-the current lowering subset keep the legacy graph → AST → WASM pipeline.
+the current lowering subset (for example mixed-type storage maps) keep the
+legacy graph → AST → WASM pipeline.
 
 **Example:**
 ```bash
@@ -157,18 +159,20 @@ little-endian integer storage keys/values. CoreIR-lowered artifacts emitted by
 the CoreIR WASM back end use keys `<map name> 0x00 <UTF-8 key>` and typed values
 (16-byte little-endian u128, 1-byte bool, raw text/bytes).
 
-`VerifySignature` lowers to `env.baals_verify_signature`: byte operands travel
-as `(ptr << 32) | len` descriptors (static `message`/`signature`/`public_key`
-properties become data segments; `message` is UTF-8, `signature` and
-`public_key` are hex) and wired byte outputs (such as `DecodeProof.address`)
-pass their descriptor straight through. `DecodeProof` folds its constant
-`proof_json` property at compile time into `chain_id`, `address` and
-`dormant_since_block` (also when lowering to CoreIR, as typed `Const` binds); a
-connected/dynamic `proof_json` is refused. Graphs that use nodes with no BaaLS
-host function yet (ChronoNode, Resurgence, cross-contract calls, value
-transfer, dynamic proof JSON) are refused at build time; `simulate --graph`
-still runs them. A bundled DormancyOracle example is
-covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
+`VerifySignature` lowers to CoreIR `ExprKind::VerifySignature` and, through the
+CoreIR WASM back end, to `env.baals_verify_signature` (`pubkey_ptr,
+pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len` -> 1 only for a valid
+signature). Constant `message`/`signature`/`public_key` values become typed
+operands (`message` is UTF-8 text/bytes, `signature` and `public_key` are
+hex-decoded bytes) and connected byte values (such as `DecodeProof.address`
+as text) pass through; malformed signature/key bytes verify as `false`.
+`DecodeProof` folds its constant `proof_json` property at compile time into
+`chain_id`, `address` and `dormant_since_block` (typed `Const` binds when
+lowering to CoreIR); a connected/dynamic `proof_json` is refused. ChronoNode,
+Resurgence and dynamic proof JSON still need BaaLS host functions and are
+refused at build time; `simulate --graph` still runs them. `DormancyOracle`
+now lowers end to end and builds through the CoreIR back end; its golden
+hashes are covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
@@ -185,9 +189,10 @@ there), or at `lean/.lake/build/bin/core_cli(.exe)`. The build runs it on
 `core-check.json` (`canvas.core-check.v1`, including `checker_sha256` for the
 checker binary), and binds its canonical hash in
 `manifest.validation.core_check_hash` (covered by the manifest signature).
-Graphs CoreIR cannot express yet record `core_ir.status: "not_lowerable"` with
-the lowering reason, emit no CoreIR files, and keep the legacy graph → AST →
-WASM build. `core-check.json` is environment-dependent, so it is kept out of
+Graphs CoreIR cannot express yet (for example `tests/fixtures/mixed_storage.json`,
+whose one storage map mixes `u128` and `text` values) record
+`core_ir.status: "not_lowerable"` with the lowering reason, emit no CoreIR
+files, and keep the legacy graph → AST → WASM build. `core-check.json` is environment-dependent, so it is kept out of
 the reproducible signed safety report and bound separately in the manifest.
 
 `node-pack.lock` pins every official node pack (`@canvas/...`) that provides a

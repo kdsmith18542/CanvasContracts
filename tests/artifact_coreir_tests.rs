@@ -169,8 +169,46 @@ fn branching_true_artifact_emits_text_storage_coreir() {
 }
 
 #[test]
-fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
+fn dormancy_oracle_artifact_lowers_verify_signature_and_embeds_value_flow() {
+    let graph = load_fixture("dormancy_oracle");
+    let lowered = lower_graph(&graph).unwrap();
     let (_tmp, output) = build_fixture("dormancy_oracle");
+    let core_path = output.core_path.as_ref().expect("core.cbor path");
+    assert_eq!(
+        std::fs::read(core_path).unwrap(),
+        lowered.contract.canonical_bytes().unwrap()
+    );
+    let report: SafetyReport =
+        serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
+            .unwrap();
+    assert_eq!(report.core_ir.status, "lowered");
+    assert_eq!(
+        report.core_ir.core_ir_hash.as_deref(),
+        Some(lowered.contract.core_ir_hash().unwrap().as_str())
+    );
+    assert_eq!(
+        report.trust_assumptions,
+        vec!["Ed25519 signature verification (classical)".to_string()]
+    );
+    assert_eq!(
+        report.value_flow,
+        Some(analyze_value_flow(&lowered.contract))
+    );
+    assert!(report
+        .wasm
+        .imports
+        .iter()
+        .any(|import| import == "env.baals_verify_signature"));
+    let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
+    assert_eq!(
+        verified.core_ir_hash.as_deref(),
+        Some(lowered.contract.core_ir_hash().unwrap().as_str())
+    );
+}
+
+#[test]
+fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
+    let (_tmp, output) = build_fixture("mixed_storage");
     assert!(output.core_path.is_none());
     assert!(output.core_check_path.is_none());
     assert!(!output.output_dir.join("core.cbor").exists());
@@ -180,20 +218,16 @@ fn unsupported_graph_reports_not_lowerable_without_coreir_files() {
         serde_json::from_str(&std::fs::read_to_string(&output.safety_report_path).unwrap())
             .unwrap();
     assert_eq!(report.core_ir.status, "not_lowerable");
-    assert_eq!(
-        report.trust_assumptions,
-        vec!["Ed25519 signature verification (classical)".to_string()]
-    );
     assert!(report.core_ir.core_ir_hash.is_none());
     assert!(report.core_ir.contract.is_none());
     assert!(report.core_ir.notes.is_empty());
     let reason = report.core_ir.reason.as_deref().unwrap_or_default();
-    assert!(reason.contains("VerifySignature"), "reason: {reason}");
-    let unsupported = reason.split(" (supported nodes:").next().unwrap_or(reason);
     assert!(
-        !unsupported.contains("DecodeProof"),
-        "DormancyOracle's only unsupported node should be VerifySignature: {reason}"
+        reason.contains("mixed-type storage is not lowered"),
+        "reason: {reason}"
     );
+    assert!(report.trust_assumptions.is_empty());
+    assert!(report.value_flow.is_none());
 
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
     assert!(manifest.validation.core_check_hash.is_none());
@@ -384,7 +418,7 @@ fn built_wasm_runs_with_coreir_storage_semantics() {
 
 #[test]
 fn verify_rejects_core_check_hash_bound_to_non_lowerable_graph() {
-    let (_tmp, output) = build_fixture("dormancy_oracle");
+    let (_tmp, output) = build_fixture("mixed_storage");
     let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
     manifest.validation.core_check_hash = Some(format!("sha256:{}", "0".repeat(64)));
     manifest.write_to_path(&output.manifest_path).unwrap();
@@ -447,7 +481,7 @@ fn verify_requires_lean_checker_binding_for_lowered_coreir() {
 
 #[test]
 fn verify_rejects_tampered_not_lowerable_reason() {
-    let (_tmp, output) = build_fixture("dormancy_oracle");
+    let (_tmp, output) = build_fixture("mixed_storage");
     let report_path = &output.safety_report_path;
     let mut report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
@@ -470,11 +504,11 @@ fn verify_rejects_tampered_not_lowerable_reason() {
     // A not_lowerable bundle must not ship a stray core.cbor either.
     let report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
-    let lowered = lower_graph(&load_fixture("dormancy_oracle"));
+    let lowered = lower_graph(&load_fixture("mixed_storage"));
     assert!(lowered.is_err());
     let mut restored_report = report.clone();
     restored_report["core_ir"]["reason"] = serde_json::json!(
-        canvas_contracts::core::graph_lowering::lower_graph(&load_fixture("dormancy_oracle"))
+        canvas_contracts::core::graph_lowering::lower_graph(&load_fixture("mixed_storage"))
             .unwrap_err()
             .to_string()
     );
@@ -915,17 +949,19 @@ fn verify_checks_storage_upgrade_compatibility_against_previous_artifact() {
     );
 
     // A legacy bundle without lowered CoreIR cannot be used as an upgrade base.
-    let (_oracle_tmp, oracle) = build_fixture("dormancy_oracle");
-    let error = verify_artifact_manifest_upgrade(&same.manifest_path, &oracle.manifest_path, None)
-        .unwrap_err()
-        .to_string();
+    let (_unsupported_tmp, unsupported) = build_fixture("mixed_storage");
+    let error =
+        verify_artifact_manifest_upgrade(&same.manifest_path, &unsupported.manifest_path, None)
+            .unwrap_err()
+            .to_string();
     assert!(
         error.contains("has no lowered CoreIR") && error.contains("not_lowerable"),
         "unexpected error: {error}"
     );
-    let error = verify_artifact_manifest_upgrade(&oracle.manifest_path, &old.manifest_path, None)
-        .unwrap_err()
-        .to_string();
+    let error =
+        verify_artifact_manifest_upgrade(&unsupported.manifest_path, &old.manifest_path, None)
+            .unwrap_err()
+            .to_string();
     assert!(
         error.contains("has no lowered CoreIR") && error.contains("not_lowerable"),
         "unexpected error: {error}"

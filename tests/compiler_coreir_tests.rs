@@ -19,29 +19,32 @@ fn load_fixture(name: &str) -> VisualGraph {
 }
 
 #[test]
-fn compile_with_coreir_uses_backend_for_storage_rw_and_falls_back_for_dormancy_oracle() {
+fn compile_with_coreir_uses_backend_for_lowerable_fixtures_and_falls_back_for_unsupported_nodes() {
     let config = Config::default();
     let compiler = Compiler::new(&config).unwrap();
 
-    let storage_graph = load_fixture("storage_rw");
-    let lowered = lower_graph(&storage_graph).unwrap();
-    let expected_hash = lowered.contract.core_ir_hash().unwrap();
-    let expected_wasm = compile_core_contract(&lowered.contract).unwrap().wasm_bytes;
-    let result = compiler.compile_with_coreir(&storage_graph).unwrap();
-    assert_eq!(
-        result.metadata.get("backend").map(String::as_str),
-        Some("coreir")
-    );
-    assert_eq!(result.metadata.get("core_ir_hash"), Some(&expected_hash));
-    assert_eq!(result.wasm_bytes, expected_wasm);
+    for fixture in ["storage_rw", "dormancy_oracle"] {
+        let graph = load_fixture(fixture);
+        let lowered = lower_graph(&graph).unwrap();
+        let expected_hash = lowered.contract.core_ir_hash().unwrap();
+        let expected_wasm = compile_core_contract(&lowered.contract).unwrap().wasm_bytes;
+        let result = compiler.compile_with_coreir(&graph).unwrap();
+        assert_eq!(
+            result.metadata.get("backend").map(String::as_str),
+            Some("coreir"),
+            "{fixture}"
+        );
+        assert_eq!(result.metadata.get("core_ir_hash"), Some(&expected_hash));
+        assert_eq!(result.wasm_bytes, expected_wasm, "{fixture}");
+    }
 
-    let oracle = load_fixture("dormancy_oracle");
+    let unsupported = load_fixture("mixed_storage");
     assert!(
-        lower_graph(&oracle).is_err(),
-        "dormancy_oracle stays outside the lowering subset"
+        lower_graph(&unsupported).is_err(),
+        "mixed_storage graph stays outside the lowering subset"
     );
-    let legacy = compiler.compile(&oracle).unwrap();
-    let fallback = compiler.compile_with_coreir(&oracle).unwrap();
+    let legacy = compiler.compile(&unsupported).unwrap();
+    let fallback = compiler.compile_with_coreir(&unsupported).unwrap();
     assert_eq!(
         fallback.metadata.get("backend").map(String::as_str),
         Some("legacy")
@@ -92,13 +95,40 @@ fn cli_compile_uses_coreir_backend_for_lowerable_graphs_and_legacy_fallback() {
         .unwrap();
     assert!(
         compile.status.success(),
+        "dormancy compile failed: {}{}",
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let oracle_expected = compile_core_contract(
+        &lower_graph(&load_fixture("dormancy_oracle"))
+            .unwrap()
+            .contract,
+    )
+    .unwrap()
+    .wasm_bytes;
+    assert_eq!(std::fs::read(&oracle_out).unwrap(), oracle_expected);
+
+    let unsupported = load_fixture("mixed_storage");
+    let unsupported_out = tmp.path().join("mixed_storage.wasm");
+    let compile = Command::new(exe)
+        .args([
+            "compile",
+            "--input",
+            "tests/fixtures/mixed_storage.json",
+            "--output",
+        ])
+        .arg(&unsupported_out)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
         "compile fallback failed: {}{}",
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
     );
     let legacy = Compiler::new(&Config::default())
         .unwrap()
-        .compile(&load_fixture("dormancy_oracle"))
+        .compile(&unsupported)
         .unwrap();
-    assert_eq!(std::fs::read(&oracle_out).unwrap(), legacy.wasm_bytes);
+    assert_eq!(std::fs::read(&unsupported_out).unwrap(), legacy.wasm_bytes);
 }

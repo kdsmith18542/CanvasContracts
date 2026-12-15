@@ -815,6 +815,24 @@ impl Parser {
                         let mut args = args.into_iter();
                         return Ok(Expr::Sha256(Box::new(args.next().unwrap())));
                     }
+                    if name == "verify_signature" {
+                        self.bump();
+                        let args = self.parse_args()?;
+                        if args.len() != 3 {
+                            return Err(CclError::new(
+                                token.line,
+                                token.col,
+                                "`verify_signature` expects 3 arguments (message, signature, public_key)"
+                                    .to_string(),
+                            ));
+                        }
+                        let mut args = args.into_iter();
+                        return Ok(Expr::VerifySignature {
+                            message: Box::new(args.next().unwrap()),
+                            signature: Box::new(args.next().unwrap()),
+                            public_key: Box::new(args.next().unwrap()),
+                        });
+                    }
                     if name == "int" {
                         return self.parse_int_literal(token.line, token.col);
                     }
@@ -835,7 +853,7 @@ impl Parser {
                         token.line,
                         token.col,
                         format!(
-                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)`, `int(N)` and `old(x)` are built-in functions)"
+                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)`, `verify_signature(message, signature, public_key)`, `int(N)` and `old(x)` are built-in functions)"
                         ),
                     ));
                 }

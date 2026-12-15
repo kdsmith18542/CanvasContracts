@@ -78,6 +78,10 @@ structure Caller where
   block_height : Option Nat := none
   block_timestamp : Option Nat := none
   payment : Option Nat := none
+  /-- Host-attested valid `(message, signature, public_key)` triples for
+  `verifySignature` (the Lean reference semantics models Ed25519 verification
+  as a BaaLS host oracle; malformed/absent triples verify as false). -/
+  verifiedSignatures : List (List UInt8 × List UInt8 × List UInt8) := []
   deriving Repr, DecidableEq
 
 structure OutgoingMessage where
@@ -576,6 +580,24 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       | .bytes raw => pure (.bytes (sha256Bytes raw), frame1)
       | .text text => pure (.bytes (sha256Bytes text.toUTF8.toList), frame1)
       | other => .error (.typeMismatch "bytes or text" other.typeName)
+  | .verifySignature message signature publicKey => do
+      let (messageValue, frame1) ← evalOperand frame message
+      let messageBytes ← match messageValue with
+        | .bytes raw => pure raw
+        | .text text => pure text.toUTF8.toList
+        | other =>
+            (Except.error (.typeMismatch "bytes or text" other.typeName) : Run (List UInt8))
+      let (signatureValue, frame2) ← evalOperand frame1 signature
+      let signatureBytes ← match signatureValue with
+        | .bytes raw => pure raw
+        | other => (Except.error (.typeMismatch "bytes" other.typeName) : Run (List UInt8))
+      let (publicKeyValue, frame3) ← evalOperand frame2 publicKey
+      let publicKeyBytes ← match publicKeyValue with
+        | .bytes raw => pure raw
+        | other => (Except.error (.typeMismatch "bytes" other.typeName) : Run (List UInt8))
+      let valid := frame3.caller.verifiedSignatures.any (fun entry =>
+        entry.1 == messageBytes && entry.2.1 == signatureBytes && entry.2.2 == publicKeyBytes)
+      pure (.bool valid, frame3)
   | .storageGet map key => do
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key

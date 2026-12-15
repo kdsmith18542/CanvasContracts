@@ -128,6 +128,7 @@ fn caller(address: Option<&str>, roles: &[&str], actors: &[(&str, &str)]) -> Cal
         block_height: None,
         block_timestamp: None,
         payment: None,
+        verified_signatures: Vec::new(),
     }
 }
 
@@ -925,6 +926,147 @@ fn hash_scenario() -> Scenario {
             ),
             call("hash_param", vec![Value::Bytes(vec![b'a'; 64])], anyone()),
             call("hash_uint", vec![Value::UInt(7)], anyone()),
+        ],
+    }
+}
+
+const SIGNATURE_MESSAGE: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+const SIGNATURE_HEX: &str = "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503";
+const PUBLIC_KEY_HEX: &str = "9a7d96547c998e805816a8843d88cb9d8ad7da58f1e56eeefd974306a5dab8b1";
+
+/// Contract exercising `ExprKind::VerifySignature`: valid/tampered/malformed
+/// Ed25519 inputs, text and bytes messages, and type mismatches. Rust verifies
+/// Ed25519 directly; the callers carry the verified triples as the Lean host
+/// oracle.
+fn signature_scenario() -> Scenario {
+    let flags_map = StorageField {
+        name: "flags".to_string(),
+        ty: CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(CoreType::Bool),
+            max_entries: None,
+        },
+    };
+    let check = |name: &str,
+                 params: Vec<Param>,
+                 message: Operand,
+                 signature: Operand,
+                 public_key: Operand| {
+        Handler {
+            name: name.to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("flags".to_string())],
+            in_state: None,
+            next_state: None,
+            params,
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::VerifySignature {
+                        message,
+                        signature,
+                        public_key,
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "flags".to_string(),
+                    key: lit(Literal::Text("ok".to_string())),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        }
+    };
+    let contract = CoreContract::new("Signature")
+        .with_storage(vec![flags_map])
+        .with_handler(check(
+            "check",
+            vec![
+                param("message", CoreType::Bytes),
+                param("signature", CoreType::Bytes),
+                param("public_key", CoreType::Bytes),
+            ],
+            param_op(0),
+            param_op(1),
+            param_op(2),
+        ))
+        .with_handler(check(
+            "check_text",
+            vec![],
+            lit(Literal::Text(SIGNATURE_MESSAGE.to_string())),
+            lit(Literal::Bytes(hex::decode(SIGNATURE_HEX).unwrap())),
+            lit(Literal::Bytes(hex::decode(PUBLIC_KEY_HEX).unwrap())),
+        ))
+        .with_handler(check(
+            "bad_message",
+            vec![param("message", uint_ty())],
+            param_op(0),
+            lit(Literal::Bytes(hex::decode(SIGNATURE_HEX).unwrap())),
+            lit(Literal::Bytes(hex::decode(PUBLIC_KEY_HEX).unwrap())),
+        ))
+        .with_handler(check(
+            "bad_signature",
+            vec![
+                param("message", CoreType::Bytes),
+                param("signature", CoreType::Text),
+                param("public_key", CoreType::Bytes),
+            ],
+            param_op(0),
+            param_op(1),
+            param_op(2),
+        ));
+    let signature = hex::decode(SIGNATURE_HEX).unwrap();
+    let public_key = hex::decode(PUBLIC_KEY_HEX).unwrap();
+    let oracle = caller(None, &[], &[]).with_verified_signature(
+        SIGNATURE_MESSAGE.as_bytes(),
+        &signature,
+        &public_key,
+    );
+    let mut tampered = signature.clone();
+    tampered[0] ^= 0xff;
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call(
+                "check",
+                vec![
+                    Value::Bytes(SIGNATURE_MESSAGE.as_bytes().to_vec()),
+                    Value::Bytes(signature.clone()),
+                    Value::Bytes(public_key.clone()),
+                ],
+                oracle.clone(),
+            ),
+            call(
+                "check",
+                vec![
+                    Value::Bytes(SIGNATURE_MESSAGE.as_bytes().to_vec()),
+                    Value::Bytes(tampered),
+                    Value::Bytes(public_key.clone()),
+                ],
+                oracle.clone(),
+            ),
+            call("check_text", vec![], oracle.clone()),
+            call(
+                "check",
+                vec![
+                    Value::Bytes(SIGNATURE_MESSAGE.as_bytes().to_vec()),
+                    Value::Bytes(vec![1, 2, 3]),
+                    Value::Bytes(public_key.clone()),
+                ],
+                oracle.clone(),
+            ),
+            call("bad_message", vec![Value::UInt(5)], oracle.clone()),
+            call(
+                "bad_signature",
+                vec![
+                    Value::Bytes(SIGNATURE_MESSAGE.as_bytes().to_vec()),
+                    Value::Text("not-bytes".to_string()),
+                    Value::Bytes(public_key),
+                ],
+                oracle,
+            ),
         ],
     }
 }
@@ -2127,6 +2269,34 @@ fn hash_semantics_hashes_text_bytes_and_rejects_non_hashable() {
     assert_eq!(error["found"], "uint");
     assert!(outcome.results[4].events.is_empty());
     assert!(outcome.storage.is_empty());
+}
+
+#[test]
+fn signature_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("signature", &signature_scenario());
+}
+
+#[test]
+fn signature_scenario_verifies_ed25519_and_rejects_bad_types() {
+    let outcome = run_scenario(&signature_scenario()).unwrap();
+    let results: Vec<serde_json::Value> = outcome
+        .results
+        .iter()
+        .map(|result| serde_json::to_value(result).unwrap())
+        .collect();
+    assert!(outcome.results.iter().take(4).all(|result| result.ok));
+    assert_eq!(
+        outcome.storage[0].entries[0].value,
+        Value::Bool(false),
+        "the last stored result comes from the malformed signature call"
+    );
+    assert_eq!(outcome.results[0].events.len(), 0);
+    assert_eq!(results[4]["error"]["kind"], "type_mismatch");
+    assert_eq!(results[4]["error"]["expected"], "bytes or text");
+    assert_eq!(results[4]["error"]["found"], "uint");
+    assert_eq!(results[5]["error"]["kind"], "type_mismatch");
+    assert_eq!(results[5]["error"]["expected"], "bytes");
+    assert_eq!(results[5]["error"]["found"], "text");
 }
 
 #[test]

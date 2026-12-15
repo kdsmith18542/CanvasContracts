@@ -14,6 +14,7 @@ use super::{
     AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, ExprKind, Handler,
     Literal, Operand, SendMessage, Stmt, ValueId,
 };
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -706,6 +707,45 @@ impl Frame<'_> {
                     found: other.type_name(),
                 }),
             },
+            ExprKind::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                let message_bytes = match self.operand(message)? {
+                    Value::Bytes(raw) => raw,
+                    Value::Text(text) => text.into_bytes(),
+                    other => {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: "bytes or text",
+                            found: other.type_name(),
+                        })
+                    }
+                };
+                let signature_bytes = match self.operand(signature)? {
+                    Value::Bytes(raw) => raw,
+                    other => {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: "bytes",
+                            found: other.type_name(),
+                        })
+                    }
+                };
+                let public_key_bytes = match self.operand(public_key)? {
+                    Value::Bytes(raw) => raw,
+                    other => {
+                        return Err(AbortReason::TypeMismatch {
+                            expected: "bytes",
+                            found: other.type_name(),
+                        })
+                    }
+                };
+                Ok(Value::Bool(verify_ed25519_bytes(
+                    &message_bytes,
+                    &signature_bytes,
+                    &public_key_bytes,
+                )))
+            }
             ExprKind::StorageGet { map, key } => {
                 let value_type = self.map_value_type(map)?;
                 let key_value = self.operand(key)?;
@@ -889,6 +929,22 @@ impl Frame<'_> {
         });
         Ok(())
     }
+}
+
+/// Verifies an Ed25519 signature over raw message bytes. Malformed signature
+/// or public-key bytes are an invalid signature (`false`), matching the
+/// `VerifySignature` graph node and BaaLS host function.
+fn verify_ed25519_bytes(message: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
+    let Ok(signature) = Signature::from_slice(signature) else {
+        return false;
+    };
+    let Ok(public_key): Result<[u8; 32], _> = public_key.try_into() else {
+        return false;
+    };
+    let Ok(public_key) = VerifyingKey::from_bytes(&public_key) else {
+        return false;
+    };
+    public_key.verify(message, &signature).is_ok()
 }
 
 fn eval_logical(is_and: bool, left: Value, right: Value) -> Result<Value, AbortReason> {
@@ -1570,5 +1626,134 @@ mod tests {
         assert!(interpreter
             .call("burn", &[], &Caller::anyone().with_role("Minter"))
             .is_ok());
+    }
+
+    #[test]
+    fn verify_signature_checks_ed25519_and_reports_type_mismatches() {
+        const MESSAGE: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        const SIGNATURE_HEX: &str = "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503";
+        const PUBLIC_KEY_HEX: &str =
+            "9a7d96547c998e805816a8843d88cb9d8ad7da58f1e56eeefd974306a5dab8b1";
+        let signature = hex::decode(SIGNATURE_HEX).unwrap();
+        let public_key = hex::decode(PUBLIC_KEY_HEX).unwrap();
+        let contract = CoreContract::new("Signature")
+            .with_storage(vec![StorageField {
+                name: "results".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Text),
+                    value: Box::new(CoreType::Bool),
+                    max_entries: None,
+                },
+            }])
+            .with_handler(Handler {
+                name: "check".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![Effect::Write("results".to_string())],
+                in_state: None,
+                next_state: None,
+                params: vec![
+                    Param {
+                        name: "message".to_string(),
+                        ty: CoreType::Text,
+                    },
+                    Param {
+                        name: "signature".to_string(),
+                        ty: CoreType::Bytes,
+                    },
+                    Param {
+                        name: "public_key".to_string(),
+                        ty: CoreType::Bytes,
+                    },
+                ],
+                body: vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::VerifySignature {
+                            message: Operand::Param(0),
+                            signature: Operand::Param(1),
+                            public_key: Operand::Param(2),
+                        },
+                    },
+                    Stmt::PutStorage {
+                        map: "results".to_string(),
+                        key: Operand::Lit(Literal::Text("ok".to_string())),
+                        value: Operand::Var(ValueId(0)),
+                    },
+                ],
+                sends: vec![],
+            });
+        let mut interpreter = Interpreter::new(contract);
+        let stored =
+            |interpreter: &Interpreter| interpreter.storage_value("results", &text("ok")).unwrap();
+        let valid_args = vec![
+            text(MESSAGE),
+            Value::Bytes(signature.clone()),
+            Value::Bytes(public_key.clone()),
+        ];
+        interpreter
+            .call("check", &valid_args, &Caller::anyone())
+            .unwrap();
+        assert_eq!(stored(&interpreter), Value::Bool(true));
+
+        let mut tampered = signature.clone();
+        tampered[0] ^= 0xff;
+        interpreter
+            .call(
+                "check",
+                &[
+                    text(MESSAGE),
+                    Value::Bytes(tampered),
+                    Value::Bytes(public_key.clone()),
+                ],
+                &Caller::anyone(),
+            )
+            .unwrap();
+        assert_eq!(stored(&interpreter), Value::Bool(false));
+
+        // Malformed signature/public-key bytes verify as false, not an abort.
+        interpreter
+            .call(
+                "check",
+                &[
+                    text(MESSAGE),
+                    Value::Bytes(vec![1, 2, 3]),
+                    Value::Bytes(vec![4, 5]),
+                ],
+                &Caller::anyone(),
+            )
+            .unwrap();
+        assert_eq!(stored(&interpreter), Value::Bool(false));
+
+        assert_eq!(
+            interpreter
+                .call(
+                    "check",
+                    &[
+                        Value::UInt(5),
+                        Value::Bytes(signature.clone()),
+                        Value::Bytes(public_key.clone()),
+                    ],
+                    &Caller::anyone(),
+                )
+                .unwrap_err(),
+            AbortReason::TypeMismatch {
+                expected: "bytes or text",
+                found: "uint",
+            }
+        );
+        assert_eq!(
+            interpreter
+                .call(
+                    "check",
+                    &[text(MESSAGE), text("not-bytes"), Value::Bytes(public_key),],
+                    &Caller::anyone(),
+                )
+                .unwrap_err(),
+            AbortReason::TypeMismatch {
+                expected: "bytes",
+                found: "text",
+            }
+        );
     }
 }

@@ -190,6 +190,12 @@ pub enum Expr {
     Not(Box<Expr>),
     /// Built-in `sha256(<expr>)` digest (bytes).
     Sha256(Box<Expr>),
+    /// Built-in `verify_signature(message, signature, public_key)` Ed25519 check (bool).
+    VerifySignature {
+        message: Box<Expr>,
+        signature: Box<Expr>,
+        public_key: Box<Expr>,
+    },
     /// Pre-handler snapshot `old(<expr>)`, valid only inside `ensures`.
     Old(Box<Expr>),
 }

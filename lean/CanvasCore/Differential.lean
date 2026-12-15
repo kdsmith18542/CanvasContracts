@@ -237,6 +237,11 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
   | "not" => pure (.not (← decodeOperand (← field j "operand")))
   | "hash_sha256" =>
       pure (.hashSha256 (← decodeOperand (← field j "input")))
+  | "verify_signature" => do
+      let message ← decodeOperand (← field j "message")
+      let signature ← decodeOperand (← field j "signature")
+      let publicKey ← decodeOperand (← field j "public_key")
+      pure (.verifySignature message signature publicKey)
   | "storage_get" => do
       let map ← fieldStr j "map"
       let key ← decodeOperand (← field j "key")
@@ -380,9 +385,22 @@ def decodeCaller (j : Json) : Decode Caller := do
     match ← fieldOpt j "payment" with
     | none => pure none
     | some value => pure (some (← decodeNatString value))
+  let verifiedSignatures ←
+    match ← fieldOpt j "verified_signatures" with
+    | none => pure []
+    | some value => do
+        let entries ← value.getArr?
+        entries.toList.mapM (fun entry => do
+          let arr ← entry.getArr?
+          match arr.toList with
+          | [messageJson, signatureJson, publicKeyJson] =>
+              pure (← decodeBytes messageJson, ← decodeBytes signatureJson,
+                    ← decodeBytes publicKeyJson)
+          | _ => throw "verified_signatures entry must be [message, signature, public_key]")
   pure { address := address, roles := roles, actors := actors,
          contract_id := contractId, block_height := blockHeight,
-         block_timestamp := blockTimestamp, payment := payment }
+         block_timestamp := blockTimestamp, payment := payment,
+         verifiedSignatures := verifiedSignatures }
 
 def decodeScenario (j : Json) : Decode Scenario := do
   let contract ← decodeContract (← field j "contract")

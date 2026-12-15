@@ -11,8 +11,11 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   `Interpreter.call` runs one handler call with `by` guards, typestate
   `in_state`/`next_state`, checked 128-bit signed/unsigned arithmetic,
   linear-value use counting, storage `take`/`put`, capability-gated minting,
-  atomic aborts and queued sends; plus small proved facts
-  (`maxU128_add_one_overflows`, `checkedSubU_underflow`, `call_keeps_contract`).
+  atomic aborts and queued sends; `verifySignature` models Ed25519
+  verification as a host oracle (`Caller.verifiedSignatures` triples from the
+  scenario JSON `verified_signatures`, with malformed/absent triples false);
+  plus small proved facts (`maxU128_add_one_overflows`,
+  `checkedSubU_underflow`, `call_keeps_contract`).
 - `CanvasCore/Proofs.lean` — machine-checked core-rule lemmas: `authorize`
   capability soundness (capabilities come only from `by role`, `anyone`/actor
   guards grant none), `AssetMint`/`AssetBurn` success requires a declared asset
@@ -28,8 +31,9 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   `src/core/differential.rs`, runs the calls on the Lean interpreter and prints
   the normalized outcome JSON. `tests/lean_differential_tests.rs` runs the same
   scenarios on the Rust interpreter and asserts both JSON outcomes are equal
-  (Token, Escrow, linear rules, and a 38-call Toolbox contract covering every
-  `CoreType`, every expression form and all abort reasons).
+  (Token, Escrow, linear rules, a `signature` scenario covering valid/tampered
+  Ed25519 verification and type mismatches, and a 38-call Toolbox contract
+  covering every `CoreType`, every expression form and all abort reasons).
 - `CanvasCore/Cbor.lean` — canonical CBOR decoder for CoreIR: shortest-form
   arguments only, definite lengths, map keys strictly ascending by encoded
   bytes, valid UTF-8, no tags/indefinite items/trailing bytes.
@@ -77,10 +81,13 @@ cargo test --test lean_checker_tests -- --nocapture
 lean/.lake/build/bin/core_cli check core.cbor
 ```
 
-`tests/lean_checker_tests.rs` checks that valid Token, Escrow and an
-`AllTypes` contract (every `CoreType`, `Literal`, `Effect` and expression form)
-are accepted, that 24 deliberately corrupted core forms are refused with the
-expected violation codes (`linear_dropped`, `linear_used_twice`,
+`tests/lean_checker_tests.rs` checks that valid Token, Escrow, `AllTypes`,
+`IfContract`, `Logic`, `Environment`, `Events`, `Hashing` and `Signature`
+contracts (covering every `CoreType`, `Literal`, `Effect` and expression form,
+including `verify_signature`) are accepted, that deliberately corrupted core
+forms (including a `verify_signature` operand with an unbound value) are
+refused with the expected violation codes (`linear_dropped`,
+`linear_used_twice`,
 `missing_effect`, `undeclared_storage_map`, `capability_not_granted`,
 `unknown_role`, `undeclared_asset`, `undeclared_storage_asset`,
 `param_out_of_range`, `missing_value`, `duplicate_binding`,

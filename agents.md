@@ -24,7 +24,8 @@ src/
                         harness + Lean checker client, graph→CoreIR lowering
                         (arithmetic, logic, storage, If,
                         GetSender/GetContractId/GetBlockHeight/
-                        GetBlockTimestamp/HashSha256/EmitEvent/Revert/
+                        GetBlockTimestamp/HashSha256/VerifySignature/
+                        DecodeProof/EmitEvent/Revert/
                         CallContract/TransferValue;
                         docs/reference/graph-migration.md), and the CoreIR→WASM
                         back end (wasm_backend.rs: WAT via `wat`, baals-wasm-v1,
@@ -261,6 +262,23 @@ signatures never satisfy `--trusted-signers`.
   CCL built-in `sha256(expr)` prints/parses/lowers; graph lowering accepts a
   string `input` property or connected bytes/text/address value and notes that
   GraphExecutor returns hex text while CoreIR stores typed bytes.
+- **Ed25519 (`VerifySignature`)**: `ExprKind::VerifySignature { message,
+  signature, public_key }` (CBOR/JSON `verify_signature`) accepts a `Bytes` or
+  UTF-8 `Text` message and `Bytes` signature/public key (`type_mismatch`
+  otherwise), returning `Bool`; malformed signature/key bytes verify as
+  `false`. Rust verifies with `ed25519-dalek`; Lean models verification as a
+  host oracle via `Caller.verifiedSignatures`, and differential scenario JSON
+  carries `CallerJson.verified_signatures` (valid triples) so both interpreters
+  agree. CCL built-in `verify_signature(message, signature, public_key)`
+  prints/parses/lowers and `from_core` round-trips it. Graph lowering accepts a
+  UTF-8 string `message` property or connected bytes/text/address value and
+  hex string `signature`/`public_key` properties (or connected `bytes`),
+  defaulting missing inputs to empty bytes (false), setting the result port as
+  value-producing and `last_value`; bad hex/types are refused. The CoreIR WASM
+  back end emits `env.baals_verify_signature` with
+  `(pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len) -> i32` and
+  treats only result `1` as true. Legacy graph->AST WASM keeps its byte
+  descriptor helper for the legacy path.
 - **DecodeProof (`DormancyProof` JSON)**: the node and compiler share
   `proof::parse_dormancy_proof` / `parse_dormancy_proof_node`. Graph lowering
   folds a constant `proof_json` property into `ExprKind::Const` binds for
@@ -321,8 +339,9 @@ signatures never satisfy `--trusted-signers`.
   `Param` binds, checked u128 and signed i128 binops, `Compare` (equality
   across supported types, ordering on matching uint/int/text, unit equality),
   `And`/`Or`/`Not`, `CallerAddress`/
-  `ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`, `StorageTake`,
-  `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`, run-time `If`.
+  `ContractId`/`BlockHeight`/`Now`, `HashSha256`, `VerifySignature`,
+  `StorageGet`, `StorageTake`, `AssetMerge` and linear binds, `PutStorage`,
+  `Emit`, `Revert`, run-time `If`.
   `Payment` (no BaaLS call-value host function) and `AssetBurn`/`AssetMint` (no
   capability host function) are refused with reasons.
   Each handler is exported under its CoreIR name with BaaLS's
@@ -516,10 +535,11 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   graphs (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
   `Map<text, u128 | asset | text | address | bool | bytes>` storage, linear
   `StorageTake`/`AssetMerge` amount operations, `GetSender`/`GetContractId`/
-  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, constant `DecodeProof`
-  folding, `EmitEvent`/`Revert`) and
+  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, `VerifySignature`,
+  constant `DecodeProof` folding, `EmitEvent`/`Revert`) and
   keeps the legacy graph → AST → WASM path for non-lowerable graphs
-  (`DormancyOracle`). Graphs that lower only to CoreIR forms the WASM back end
+  (`mixed_storage`; `DormancyOracle` now lowers through CoreIR). Graphs that
+  lower only to CoreIR forms the WASM back end
   refuses (e.g. `CallContract`/`TransferValue` queued sends, since
   `baals-wasm-v1` has no send/transfer host function; `AssetMint`,
   non-`anyone` guards, `max_entries`, unsupported parameter types and
@@ -532,12 +552,13 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.
-- Remaining graph node families (`VerifySignature` signature verification and
-  ChronoNode/Resurgence) are still refused by graph lowering; non-`End` merges
-  and branch-local value nodes (under a shared-tail result or with conditional
-  branch-local `GraphResult` events) lower, and scalar `WriteStorage` accepts
-  connected dynamic text keys. Constant `DecodeProof`
-  graphs lower now; dynamic `proof_json` remains refused.
+- Remaining graph node families (ChronoNode/Resurgence nodes and dynamic
+  `DecodeProof`) are still refused by graph lowering (and lack BaaLS host
+  functions); non-`End` merges and branch-local value nodes (under a shared-tail
+  result or with conditional branch-local `GraphResult` events) lower, and
+  scalar `WriteStorage` accepts connected dynamic text keys. Constant
+  `DecodeProof` and `VerifySignature` graphs lower now (`DormancyOracle`
+  included); dynamic `proof_json` remains refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

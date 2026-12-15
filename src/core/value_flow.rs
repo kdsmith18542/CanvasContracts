@@ -401,6 +401,7 @@ fn eval_expr(
             AbstractValue::UInt(left.checked_add(right))
         }
         ExprKind::AssetBurn { .. } => AbstractValue::Unknown,
+        ExprKind::VerifySignature { .. } => AbstractValue::Unknown,
     }
 }
 

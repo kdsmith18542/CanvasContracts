@@ -235,6 +235,16 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
         ),
         Expr::Not(operand) => format!("!{}", format_expr(operand, 6)),
         Expr::Sha256(inner) => format!("sha256({})", format_expr(inner, 0)),
+        Expr::VerifySignature {
+            message,
+            signature,
+            public_key,
+        } => format!(
+            "verify_signature({}, {}, {})",
+            format_expr(message, 0),
+            format_expr(signature, 0),
+            format_expr(public_key, 0)
+        ),
         Expr::Old(inner) => format!("old({})", format_expr(inner, 0)),
     };
     if precedence < context {

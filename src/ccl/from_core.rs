@@ -391,6 +391,27 @@ impl HandlerConverter<'_> {
                 self.consume_operand(input, "`sha256` input")?;
                 Ok((Expr::Sha256(Box::new(inner)), false, None))
             }
+            ExprKind::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                let message_expr = self.operand_expr(message)?;
+                self.consume_operand(message, "`verify_signature` message")?;
+                let signature_expr = self.operand_expr(signature)?;
+                self.consume_operand(signature, "`verify_signature` signature")?;
+                let public_key_expr = self.operand_expr(public_key)?;
+                self.consume_operand(public_key, "`verify_signature` public_key")?;
+                Ok((
+                    Expr::VerifySignature {
+                        message: Box::new(message_expr),
+                        signature: Box::new(signature_expr),
+                        public_key: Box::new(public_key_expr),
+                    },
+                    false,
+                    None,
+                ))
+            }
             ExprKind::StorageGet { map, key } => {
                 ensure_expr_identifier("storage map", map)?;
                 if !self.storage_types.contains_key(map) {

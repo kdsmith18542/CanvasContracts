@@ -2,12 +2,14 @@
   "status": "pass",
   "graph_hash": "sha256:e9427610cbfd83308405e849eca7ead29f0db70b3e0ebbba715937d6ff9c2b16",
   "node_pack_lock_hash": "sha256:2dbb42037eda05ff32e3df25f0440d8a8bdcd9a13a955877a4ce15c6e50da4d6",
-  "wasm_hash": "sha256:d82df34e1af5c32e48c4007836570a488de06f1044b4eaaef0019a913ecac331",
+  "wasm_hash": "sha256:c104fc0144938b2853b143213d653d1288f8445df2a45f8ec76960a3d5e94d12",
   "wit_hash": "sha256:3297aa65fc1b6a3d60796ed03eec3e87d1885663cc96bfcec1854dfd02d33faf",
-  "json_abi_hash": "sha256:521f3b55e387327a7a900ac461a5d4ad37ec1e84a9b938bd9168fac4e66de043",
-  "safety_report_hash": "sha256:43ce8f440d9c369e7e1c28b7342c2de5a2c46a6008da4fc1f6f0420d08cd81d3",
-  "wasm_size_bytes": 485,
+  "json_abi_hash": "sha256:7c582eab44a3f9f16282cdb24cd97ba34ceeb4287d061c046514911d12c03405",
+  "safety_report_hash": "sha256:8aebbfa5c957808417e554aaff6402857dcd34a3321480d896b7d8e3fcc6b4dd",
+  "wasm_size_bytes": 3928,
   "imports": [
+    "env.baals_emit_event",
+    "env.baals_storage_read",
     "env.baals_storage_write",
     "env.baals_verify_signature"
   ],

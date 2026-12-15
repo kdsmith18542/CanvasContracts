@@ -689,6 +689,13 @@ pub enum ExprKind {
     HashSha256 {
         input: Operand,
     },
+    /// Ed25519 signature verification over a `Bytes` or UTF-8 `Text` message
+    /// with `Bytes` signature and public key; yields a `Bool`.
+    VerifySignature {
+        message: Operand,
+        signature: Operand,
+        public_key: Operand,
+    },
     StorageGet {
         map: String,
         key: Operand,
@@ -765,6 +772,16 @@ impl ExprKind {
             ExprKind::HashSha256 { input } => {
                 Cbor::Array(vec![Cbor::Text("hash_sha256".to_string()), input.to_cbor()])
             }
+            ExprKind::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => Cbor::Array(vec![
+                Cbor::Text("verify_signature".to_string()),
+                message.to_cbor(),
+                signature.to_cbor(),
+                public_key.to_cbor(),
+            ]),
             ExprKind::StorageGet { map, key } => Cbor::Array(vec![
                 Cbor::Text("storage_get".to_string()),
                 Cbor::Text(map.clone()),

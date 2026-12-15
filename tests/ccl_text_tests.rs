@@ -4171,3 +4171,123 @@ fn send_source_rules_refuse_undeclared_assets_missing_effects_and_malformed_synt
     let error = compile_text(&missing_amount_paren).unwrap_err().to_string();
     assert!(error.contains("expected `(`"), "{error}");
 }
+
+#[test]
+fn verify_signature_builtin_lowers_roundtrips_and_checks_ed25519() {
+    const MESSAGE: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    const SIGNATURE_HEX: &str = "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503";
+    const PUBLIC_KEY_HEX: &str = "9a7d96547c998e805816a8843d88cb9d8ad7da58f1e56eeefd974306a5dab8b1";
+    let source = r#"
+contract Verifier {
+  storage {
+    results: Map<text, bool>
+  }
+
+  handler check(message: text, signature: bytes, public_key: bytes)
+    by anyone
+    uses write(results)
+  {
+    let ok = verify_signature(message, signature, public_key)
+    results.put("ok", ok)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains("    let ok = verify_signature(message, signature, public_key)\n"),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let handler = core.handler("check").unwrap();
+    assert_eq!(
+        handler.body,
+        vec![
+            bind(
+                0,
+                false,
+                ExprKind::VerifySignature {
+                    message: param_op(0),
+                    signature: param_op(1),
+                    public_key: param_op(2),
+                }
+            ),
+            Stmt::PutStorage {
+                map: "results".to_string(),
+                key: lit(Literal::Text("ok".to_string())),
+                value: var(0),
+            },
+        ]
+    );
+    let printed = core_to_text(&core).unwrap();
+    assert!(
+        printed.contains("let v0 = verify_signature(message, signature, public_key)"),
+        "{printed}"
+    );
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("verify_signature", &core);
+
+    let signature = hex::decode(SIGNATURE_HEX).unwrap();
+    let public_key = hex::decode(PUBLIC_KEY_HEX).unwrap();
+    let mut interpreter = Interpreter::new(core);
+    let ok_key = Value::Text("ok".to_string());
+    let valid = [
+        Value::Text(MESSAGE.to_string()),
+        Value::Bytes(signature.clone()),
+        Value::Bytes(public_key.clone()),
+    ];
+    interpreter
+        .call("check", &valid, &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter.storage_value("results", &ok_key).unwrap(),
+        Value::Bool(true)
+    );
+
+    let mut tampered = signature.clone();
+    tampered[0] ^= 0x01;
+    interpreter
+        .call(
+            "check",
+            &[
+                Value::Text(MESSAGE.to_string()),
+                Value::Bytes(tampered),
+                Value::Bytes(public_key),
+            ],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter.storage_value("results", &ok_key).unwrap(),
+        Value::Bool(false)
+    );
+
+    assert_eq!(
+        interpreter
+            .call(
+                "check",
+                &[
+                    Value::UInt(1),
+                    Value::Bytes(signature),
+                    Value::Bytes(vec![0u8; 32]),
+                ],
+                &Caller::anyone(),
+            )
+            .unwrap_err(),
+        AbortReason::TypeMismatch {
+            expected: "bytes or text",
+            found: "uint",
+        }
+    );
+
+    let bad_arity = parse_contract(
+        "contract Bad {\n  handler h()\n    by anyone\n    uses\n  {\n    let x = verify_signature(b\"00\", b\"00\")\n  }\n}\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        bad_arity.contains("`verify_signature` expects 3 arguments"),
+        "{bad_arity}"
+    );
+}

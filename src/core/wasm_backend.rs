@@ -121,6 +121,7 @@ enum HostFn {
     EmitEvent,
     Revert,
     HashSha256,
+    VerifySignature,
 }
 
 impl HostFn {
@@ -136,6 +137,7 @@ impl HostFn {
             HostFn::EmitEvent => "baals_emit_event",
             HostFn::Revert => "baals_revert",
             HostFn::HashSha256 => "baals_hash_sha256",
+            HostFn::VerifySignature => "baals_verify_signature",
         }
     }
 
@@ -151,6 +153,7 @@ impl HostFn {
             HostFn::EmitEvent => "$emit_event",
             HostFn::Revert => "$revert",
             HostFn::HashSha256 => "$hash_sha256",
+            HostFn::VerifySignature => "$verify_signature",
         }
     }
 
@@ -166,6 +169,8 @@ impl HostFn {
             HostFn::EmitEvent => "(param i32 i32 i32 i32)",
             HostFn::Revert => "(param i32 i32)",
             HostFn::HashSha256 => "(param i32 i32 i32)",
+            // pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len
+            HostFn::VerifySignature => "(param i32 i32 i32 i32 i32 i32) (result i32)",
         }
     }
 }
@@ -653,6 +658,16 @@ impl<'a> Backend<'a> {
             ExprKind::HashSha256 { input } => {
                 self.hosts.insert(HostFn::HashSha256);
                 self.scan_operand(input)
+            }
+            ExprKind::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                self.hosts.insert(HostFn::VerifySignature);
+                self.scan_operand(message)?;
+                self.scan_operand(signature)?;
+                self.scan_operand(public_key)
             }
             ExprKind::StorageGet { map, key } => {
                 if !self.storage.contains_key(map) {
@@ -1216,6 +1231,18 @@ impl<'a> Backend<'a> {
                     .ok_or_else(|| "internal error: hash buffer not allocated".to_string())?;
                 out.push_str(&format!(
                     "{pad}i32.const {a}\n{pad}i32.load offset=16\n{pad}local.tee $t0\n{pad}i32.const {TAG_TEXT}\n{pad}i32.eq\n{pad}local.get $t0\n{pad}i32.const {TAG_BYTES}\n{pad}i32.eq\n{pad}i32.or\n{pad}i32.eqz\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {a}\n{pad}i32.load\n{pad}i32.const {a}\n{pad}i32.load offset=4\n{pad}i32.const {buf}\n{pad}call $hash_sha256\n{pad}i32.const {dest}\n{pad}i32.const {buf}\n{pad}i32.store\n{pad}i32.const {dest}\n{pad}i32.const 32\n{pad}i32.store offset=4\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BYTES}\n{pad}i32.store offset=16\n"
+                ));
+            }
+            ExprKind::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                let m = self.operand_addr(message)?;
+                let s = self.operand_addr(signature)?;
+                let p = self.operand_addr(public_key)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {m}\n{pad}i32.load offset=16\n{pad}local.tee $t0\n{pad}i32.const {TAG_TEXT}\n{pad}i32.eq\n{pad}local.get $t0\n{pad}i32.const {TAG_BYTES}\n{pad}i32.eq\n{pad}i32.or\n{pad}i32.eqz\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {s}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_BYTES}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {p}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_BYTES}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {dest}\n{pad}i32.const {p}\n{pad}i32.load\n{pad}i32.const {p}\n{pad}i32.load offset=4\n{pad}i32.const {m}\n{pad}i32.load\n{pad}i32.const {m}\n{pad}i32.load offset=4\n{pad}i32.const {s}\n{pad}i32.load\n{pad}i32.const {s}\n{pad}i32.load offset=4\n{pad}call $verify_signature\n{pad}i32.const 1\n{pad}i32.eq\n{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
                 ));
             }
             ExprKind::StorageGet { map, key } => {
@@ -4180,6 +4207,72 @@ mod tests {
             )],
         );
         assert!(simulate(&bad).is_err());
+    }
+
+    #[test]
+    fn verify_signature_calls_host_and_rejects_bad_types() {
+        const MESSAGE: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        const SIGNATURE_HEX: &str = "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503";
+        const PUBLIC_KEY_HEX: &str =
+            "9a7d96547c998e805816a8843d88cb9d8ad7da58f1e56eeefd974306a5dab8b1";
+        let signature = hex::decode(SIGNATURE_HEX).unwrap();
+        let public_key = hex::decode(PUBLIC_KEY_HEX).unwrap();
+        let contract = |message: Literal, signature: Vec<u8>| {
+            contract_with(
+                vec![map("flags", CoreType::Bool)],
+                vec![
+                    bind(
+                        0,
+                        ExprKind::VerifySignature {
+                            message: Operand::Lit(message.clone()),
+                            signature: Operand::Lit(Literal::Bytes(signature.clone())),
+                            public_key: Operand::Lit(Literal::Bytes(public_key.clone())),
+                        },
+                    ),
+                    put("flags", "ok", var(0)),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(0)],
+                    },
+                ],
+            )
+        };
+
+        let valid = contract(Literal::Text(MESSAGE.to_string()), signature.clone());
+        let module = compile_core_contract(&valid).unwrap();
+        assert!(
+            module
+                .imports
+                .iter()
+                .any(|import| import == "env.baals_verify_signature"),
+            "{:?}",
+            module.imports
+        );
+        let result = simulate(&valid).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(1));
+        assert_eq!(
+            result.env_storage.get(b"flags\0ok".as_slice()).unwrap(),
+            &[1]
+        );
+
+        // Bytes message form and a tampered signature.
+        let mut tampered = signature;
+        tampered[0] ^= 0xff;
+        let invalid = contract(Literal::Bytes(MESSAGE.as_bytes().to_vec()), tampered);
+        let result = simulate(&invalid).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(0));
+        assert_eq!(
+            result.env_storage.get(b"flags\0ok".as_slice()).unwrap(),
+            &[0]
+        );
+
+        // A non-bytes/text message traps; an empty (but bytes-typed) signature
+        // simply verifies false.
+        let bad_message = contract(Literal::UInt(5), hex::decode(SIGNATURE_HEX).unwrap());
+        assert!(simulate(&bad_message).is_err());
+        let empty_signature = contract(Literal::Text(MESSAGE.to_string()), Vec::new());
+        let result = simulate(&empty_signature).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(0));
     }
 
     #[test]

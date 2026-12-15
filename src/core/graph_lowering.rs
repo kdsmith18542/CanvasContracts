@@ -9,9 +9,10 @@
 //! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
 //! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
 //! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
-//! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `DecodeProof` (constant
-//! `proof_json` property folded at compile time), `EmitEvent`, `Revert`,
-//! `CallContract` and `TransferValue`. The whole graph becomes one handler
+//! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `VerifySignature`,
+//! `DecodeProof` (constant `proof_json` property folded at compile time),
+//! `EmitEvent`, `Revert`, `CallContract` and `TransferValue`. The whole graph
+//! becomes one handler
 //! `main` with `by anyone`, no parameters and no typestate:
 //!
 //! - arithmetic lowers to checked u128 `CheckedBinOp` statements (legacy i64
@@ -32,12 +33,14 @@
 //!   `GraphExecutor` trace.
 //!
 //! Dynamic `If` conditions must be boolean values; both branches are lowered
-//! as `Stmt::If` branch bodies, branches may only merge at a shared `End`, and
-//! branch nodes that produce values are refused. Anything else (mixed storage
-//! value types, non-boolean conditions, negative integers,
-//! crypto/ChronoNode/Resurgence/runtime nodes, repeated amount writes to one
-//! key, reads of unwritten keys) is refused with a message naming the node and
-//! the reason.
+//! as `Stmt::If` branch bodies, which may merge at a shared node/tail.
+//! Branch-local value-producing nodes lower when their values do not escape
+//! the branch (with a shared-tail result or conditional branch-local
+//! `GraphResult` events). Anything else (mixed storage value types,
+//! non-boolean conditions, negative integers, ChronoNode/Resurgence nodes,
+//! invalid `DecodeProof`/`VerifySignature` inputs, repeated amount writes to
+//! one key, reads of unwritten keys) is refused with a message naming the node
+//! and the reason.
 
 use super::{
     AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, Effect,
@@ -74,6 +77,7 @@ const SUPPORTED_NODES: &[&str] = &[
     "GetBlockHeight",
     "GetBlockTimestamp",
     "HashSha256",
+    "VerifySignature",
     "DecodeProof",
     "EmitEvent",
     "Revert",
@@ -824,6 +828,29 @@ impl Lowerer<'_> {
                     node.id
                 ));
             }
+            "VerifySignature" => {
+                let message = self.resolve_verify_message(node)?;
+                let signature = self.resolve_verify_hex_input(node, "signature")?;
+                let public_key = self.resolve_verify_hex_input(node, "public_key")?;
+                let result = self.bind(
+                    false,
+                    ExprKind::VerifySignature {
+                        message,
+                        signature,
+                        public_key,
+                    },
+                );
+                self.values
+                    .insert((node.id, "result".to_string()), result.clone());
+                self.value_types
+                    .insert((node.id, "result".to_string()), CoreType::Bool);
+                self.last_value = Some(result);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "VerifySignature node `{}` lowered to ExprKind::VerifySignature (Ed25519 over the message bytes; constant `signature`/`public_key` properties are hex-decoded bytes and malformed signature/key bytes verify as false)",
+                    node.id
+                ));
+            }
             "DecodeProof" => {
                 if let Some(conn) = self.incoming(node.id, "proof_json") {
                     return Err(GraphLoweringError::new(format!(
@@ -1156,6 +1183,94 @@ impl Lowerer<'_> {
         }
     }
 
+    fn resolve_verify_message(
+        &mut self,
+        node: &GraphIRNode,
+    ) -> Result<Operand, GraphLoweringError> {
+        let label = format!("VerifySignature node `{}`", node.id);
+        if let Some(conn) = self.incoming(node.id, "message").cloned() {
+            let key = (conn.source, conn.source_port.clone());
+            let operand = self.values.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: input `message` is connected to node `{}` output `{}`, which produces no value",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            if let Some(ty) = self.value_types.get(&key) {
+                if !matches!(
+                    ty,
+                    CoreType::Bytes | CoreType::Text | CoreType::Address { .. }
+                ) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `message` is connected to node `{}` output `{}` of type {}; VerifySignature message expects bytes or text",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
+        }
+        match node.properties.get("message") {
+            None | Some(serde_json::Value::Null) => Ok(Operand::Lit(Literal::Bytes(Vec::new()))),
+            Some(serde_json::Value::String(text)) => {
+                Ok(Operand::Lit(Literal::Text(text.clone())))
+            }
+            Some(other) => Err(GraphLoweringError::new(format!(
+                "{}: input `message` must be a string property or connected bytes/text value, found {}",
+                label,
+                json_kind(other)
+            ))),
+        }
+    }
+
+    fn resolve_verify_hex_input(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+    ) -> Result<Operand, GraphLoweringError> {
+        let label = format!("VerifySignature node `{}`", node.id);
+        if let Some(conn) = self.incoming(node.id, port).cloned() {
+            let key = (conn.source, conn.source_port.clone());
+            let operand = self.values.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: input `{port}` is connected to node `{}` output `{}`, which produces no value",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            if let Some(ty) = self.value_types.get(&key) {
+                if !matches!(ty, CoreType::Bytes) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `{port}` is connected to node `{}` output `{}` of type {}; VerifySignature `{port}` expects bytes",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
+        }
+        match node.properties.get(port) {
+            None | Some(serde_json::Value::Null) => Ok(Operand::Lit(Literal::Bytes(Vec::new()))),
+            Some(serde_json::Value::String(text)) => {
+                let bytes = hex::decode(text).map_err(|error| {
+                    GraphLoweringError::new(format!(
+                        "{}: `{port}` property must be hex-encoded bytes: {error}",
+                        label
+                    ))
+                })?;
+                Ok(Operand::Lit(Literal::Bytes(bytes)))
+            }
+            Some(other) => Err(GraphLoweringError::new(format!(
+                "{}: `{port}` must be a hex string property or connected bytes value, found {}",
+                label,
+                json_kind(other)
+            ))),
+        }
+    }
+
     fn resolve_hash_input(&mut self, node: &GraphIRNode) -> Result<Operand, GraphLoweringError> {
         let label = format!("{} node `{}`", node.node_type, node.id);
         if let Some(conn) = self.incoming(node.id, "input").cloned() {
@@ -1376,7 +1491,15 @@ impl Lowerer<'_> {
 fn node_produces_result(node_type: &str) -> bool {
     matches!(
         node_type,
-        "Add" | "Subtract" | "Multiply" | "Divide" | "And" | "Or" | "Not" | "ReadStorage"
+        "Add"
+            | "Subtract"
+            | "Multiply"
+            | "Divide"
+            | "And"
+            | "Or"
+            | "Not"
+            | "ReadStorage"
+            | "VerifySignature"
     )
 }
 

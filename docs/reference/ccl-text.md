@@ -207,6 +207,12 @@ contract <Name> {
   - `sha256(expr)` — built-in SHA-256 returning the 32-byte digest as `bytes`;
     accepts `bytes` (raw bytes) or `text` (UTF-8 bytes) and aborts at run time
     with `type_mismatch` (`expected: "bytes or text"`) on other values;
+  - `verify_signature(message, signature, public_key)` — built-in Ed25519
+    verification returning `bool`; `message` may be `bytes` or `text` (UTF-8),
+    `signature` and `public_key` must be `bytes` (`type_mismatch` otherwise),
+    and malformed signature/key bytes verify as `false`. It lowers to a
+    non-linear `Bind` of `ExprKind::VerifySignature` and prints back through
+    `core_to_text`;
   - `old(expr)` — pre-handler snapshot expression, valid only inside
     `ensures` postconditions (see Specs above).
 - **Payment**: `payment` is the incoming native coin sent with the call
@@ -280,10 +286,12 @@ produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `Map<text, u128, 4>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
 `&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, `Halt` with
-`revert`, `Hash` with `sha256`, explicit `state <- <State>` transitions,
-`()` unit literals and `int(N)` signed literals, pure handlers with empty
-`uses`, and the migrated arithmetic/storage/branching/message/logic/system/
-event/revert/hash fixtures).
+`revert`, `Hash` with `sha256`, `Verifier` with
+`verify_signature(message, signature, public_key)`, explicit
+`state <- <State>` transitions, `()` unit literals and `int(N)` signed
+literals, pure handlers with empty `uses`, and the migrated arithmetic/
+storage/branching/message/logic/system/event/revert/hash/`DormancyOracle`
+fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: asset kind `vault`, send recipients that are
@@ -439,7 +447,9 @@ environment aborts and reserved-name refusals), a `Halt` contract covering
 `revert "reason"` (nested in `if` branches, atomic `Reverted` aborts,
 statements-after-revert and non-string reason refusals), a `Hash` contract
 covering `sha256` on text/bytes/nested digests and non-hashable abort/arity
-refusals, and CoreIR → CCL text → CoreIR round-trips that preserve the exact
+refusals, a `Verifier` contract covering `verify_signature` on valid/tampered
+Ed25519 inputs, message/signature type mismatch aborts and arity refusals, and
+CoreIR → CCL text → CoreIR round-trips that preserve the exact
 CoreIR hash and pass the Lean checker (plus refusal cases for non-representable
 forms). It also checks
 source-level refusals for dropped/reused/copied linear values, missing
@@ -448,12 +458,14 @@ statements after `send`, non-linear sends, malformed send syntax, duplicate
 handlers and unsupported clauses.
 
 `tests/ccl_migration_tests.rs` (9 tests) checks graph → CCL migration for
-`simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
-`branching_false` (canonical text, parser fixed point, CoreIR equality with
-direct lowering, notes preserved, Lean checker acceptance; the branching
-fixtures produce `storage: Map<text, text>` with `storage.put("branch_result",
-"true_path" | "false_path")`), refusal of `dormancy_oracle` with its lowering
-reason, contract-name sanitization, and the `ccl migrate` / `ccl format` CLI
+`simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true`,
+`branching_false` and `dormancy_oracle` (canonical text, parser fixed point,
+CoreIR equality with direct lowering, notes preserved, Lean checker
+acceptance; the branching fixtures produce `storage: Map<text, text>` with
+`storage.put("branch_result", "true_path" | "false_path")`, and
+`dormancy_oracle` prints `verify_signature`, the guarded `storage.put` and
+`emit GraphResult`), refusal of `mixed_storage` with its lowering reason,
+contract-name sanitization, and the `ccl migrate` / `ccl format` CLI
 commands (text, `--json`, `--out`, errors). It also runs `ccl compile` on a
 two-handler, parameterised, typestate CCL contract (with and without
 `--check`), executes the emitted WASM for both handlers, checks the

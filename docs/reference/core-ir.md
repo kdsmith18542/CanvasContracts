@@ -18,14 +18,16 @@ it, and every back end translates it. The Rust implementation lives in
 > slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
 > `Map<text, u128 | text | bool>` storage, environment reads `GetSender`/
 > `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`,
-> `EmitEvent`, `Revert`, `CallContract` and `TransferValue` messages; see
+> `VerifySignature`, constant `DecodeProof`, `EmitEvent`, `Revert`,
+> `CallContract` and `TransferValue` messages; see
 > [`graph-migration.md`](graph-migration.md)) are implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
 > deterministic `core_ir` safety-report section, requires the Lean `core_cli`
 > checker (see below), and emits `contract.wasm` through the CoreIR WASM back
 > end (`src/core/wasm_backend.rs`, `baals-wasm-v1`). Still to come: converting
-> the remaining graph node types, extending the WASM back end to the rest of
-> CoreIR (parameters, sends, bounded-map `max_entries`, `AssetMint`), and
+> the remaining graph node types (ChronoNode/Resurgence nodes and dynamic
+> `DecodeProof`), extending the WASM back end to the rest of CoreIR (sends,
+> bounded-map `max_entries`, `AssetMint`, `AssetBurn`, `Payment`), and
 > retiring the legacy graph → AST → WASM fallback for non-lowerable graphs.
 
 ## Data model
@@ -35,7 +37,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge`, `AssetBurn` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `VerifySignature`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge`, `AssetBurn` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -145,6 +147,16 @@ rules that the Lean semantics will define:
   (the Lean reference interpreter implements SHA-256 in pure Lean and is
   checked against Rust `sha2` by differential tests). Other operand types
   abort with `type_mismatch` (`expected: "bytes or text"`).
+- **Ed25519 `VerifySignature`:** `VerifySignature { message, signature,
+  public_key }` (CBOR/JSON tag `verify_signature`) evaluates `message` as
+  `Bytes` or UTF-8 `Text`, requires `Bytes` for `signature` and `public_key`
+  (other types abort `type_mismatch` with `expected: "bytes"`), and returns a
+  `Bool`: true when the Ed25519 signature is valid, false for an invalid
+  signature or malformed signature/public-key bytes. Rust verifies with
+  `ed25519-dalek`; the Lean reference semantics models verification as a BaaLS
+  host oracle (`Caller.verifiedSignatures`), and differential scenarios supply
+  the actually-valid triple in `CallerJson.verified_signatures` so both
+  interpreters agree.
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge, burn). Reusing it aborts
   with `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
@@ -265,7 +277,11 @@ JSON for:
   an `If` branch and the non-reverting branch (5 calls).
 - **hash** — `HashSha256` over text, empty bytes, a parameter bytes value and
   a 64-byte multi-block message matching Rust `sha2`, plus the non-hashable
-  operand `type_mismatch` abort (5 calls; 99 total across all scenarios).
+  operand `type_mismatch` abort (5 calls).
+- **signature** — `VerifySignature` with a real valid Ed25519 signature,
+  tampered signature, malformed bytes, text and bytes messages, and the
+  non-message/non-bytes `type_mismatch` aborts (6 calls; 105 total across all
+  scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -334,7 +350,9 @@ supported subset is:
   types; ordering on matching `uint`/`int`/`text`; unit equality only),
   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
   `BlockHeight`, `Now`, `Payment` (refused: no BaaLS call-value host
-  function), `HashSha256`, `StorageGet`, `StorageTake` and
+  function), `HashSha256`, `VerifySignature` (`env.baals_verify_signature`,
+  arguments `pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len`,
+  returning 1 only for a valid signature), `StorageGet`, `StorageTake` and
   `AssetMerge` (checked addition for a declared asset), including
   `linear: true` binds, plus `PutStorage`, `Emit`, `Revert` and run-time `If`.
 
@@ -406,7 +424,8 @@ events, revert and refusal cases.
 - When the graph cannot lower yet, the section records
   `{ "status": "not_lowerable", "reason": "<lowering error>" }` and no
   `core.cbor` is written; the legacy graph → AST → WASM pipeline still builds
-  the WASM artifact (for example `DormancyOracle`).
+  the WASM artifact (for example `mixed_storage`, whose mixed-type storage
+  values CoreIR v1 maps cannot represent).
 - The Lean `core_cli` checker is required for every lowerable build. It is
   located through `CANVAS_LEAN_CORE_CLI`, next to the `canvas-contracts`
   executable (so release archives ship `core_cli(.exe)` alongside the CLI), or
@@ -445,12 +464,13 @@ events, revert and refusal cases.
   sorted list). `ArtifactVerifyOutput` exposes `core_ir_hash` and
   `core_check_hash`.
 
-`tests/artifact_coreir_tests.rs` (19 tests) covers the emitted CoreIR, the
+`tests/artifact_coreir_tests.rs` (22 tests) covers the emitted CoreIR, the
 checker sidecar/hash binding and checker binary hash, `not_lowerable`
 reporting/reason binding, reproducible WASM/ABI/graph rebuild rejections,
 safety-report status checks, trust-assumption derivation/tamper refusals,
-tamper/missing/foreign-hash rejections, built WASM execution and the CLI
-build/verify flow.
+tamper/missing/foreign-hash rejections, built WASM execution, the lowered
+`dormancy_oracle` artifact (VerifySignature + value-flow embedding) and the
+CLI build/verify flow.
 
 ### CLI compile integration
 
@@ -462,11 +482,11 @@ legacy graph → AST → WASM pipeline (`backend = "legacy"`). A graph that lowe
 but uses a CoreIR form the WASM back end refuses fails with the back-end
 reason, matching `artifact build`. Constant `DecodeProof` nodes lower to
 CoreIR `Const` binds for `chain_id`/`address` (text) and `dormant_since_block`
-(`u128`), so graphs using only supported nodes around a constant proof can be
-compiled through the CoreIR path. `tests/compiler_coreir_tests.rs` checks that
-`storage_rw` compiles byte-identically to the CoreIR back end via both the
-library helper and the CLI, and that `dormancy_oracle` (still refused on
-`VerifySignature`) keeps the legacy fallback.
+(`u128`), and `VerifySignature` lowers to `ExprKind::VerifySignature`, so
+`DormancyOracle` now compiles through the CoreIR path. `tests/compiler_coreir_tests.rs`
+checks that `storage_rw` and `dormancy_oracle` compile byte-identically to the
+CoreIR back end via both the library helper and the CLI, and that
+`mixed_storage` keeps the legacy fallback.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};

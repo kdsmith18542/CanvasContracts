@@ -92,6 +92,7 @@ fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
         "storage_rw",
         "branching_true",
         "branching_false",
+        "dormancy_oracle",
     ] {
         let graph = load_fixture(fixture);
         let migrated = graph_to_ccl(&graph).unwrap_or_else(|e| panic!("{fixture}: {e}"));
@@ -172,6 +173,27 @@ fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
                 .iter()
                 .any(|note| note.contains("holds text values")));
         }
+        if fixture == "dormancy_oracle" {
+            assert!(
+                migrated
+                    .text
+                    .contains("let v3 = verify_signature(v1, b\"f984d6ce"),
+                "{fixture}: verify_signature\n{}",
+                migrated.text
+            );
+            assert!(
+                migrated
+                    .text
+                    .contains("if v3 {\n      storage.put(\"attestations\", v2)"),
+                "{fixture}: branch\n{}",
+                migrated.text
+            );
+            assert!(
+                migrated.text.contains("emit GraphResult(v3)"),
+                "{fixture}: result event\n{}",
+                migrated.text
+            );
+        }
         assert_lean_accepts(fixture, &migrated.contract);
         eprintln!(
             "migrated {fixture}: {} CCL lines, {} note(s), {}",
@@ -183,25 +205,20 @@ fn supported_fixtures_migrate_to_canonical_ccl_with_fidelity() {
 }
 
 #[test]
-fn unsupported_fixtures_are_refused_with_lowering_reasons() {
-    let graph = load_fixture("dormancy_oracle");
+fn unsupported_graphs_are_refused_with_lowering_reasons() {
+    let graph = load_fixture("mixed_storage");
     let error = graph_to_ccl(&graph)
-        .expect_err("dormancy_oracle should be refused")
+        .expect_err("mixed storage graph should be refused")
         .to_string();
     assert!(
         error.contains("cannot migrate graph to CCL"),
-        "dormancy_oracle: {error}"
+        "mixed_storage: {error}"
     );
     assert!(
-        error.contains("cannot represent yet") && error.contains("VerifySignature"),
-        "dormancy_oracle: {error}"
+        error.contains("mixed-type storage is not lowered"),
+        "mixed_storage: {error}"
     );
-    let unsupported = error.split(" (supported nodes:").next().unwrap_or(&error);
-    assert!(
-        !unsupported.contains("DecodeProof"),
-        "DormancyOracle's only unsupported node should be VerifySignature: {error}"
-    );
-    eprintln!("refused migration dormancy_oracle: {error}");
+    eprintln!("refused migration mixed_storage: {error}");
 }
 
 #[test]
@@ -942,14 +959,34 @@ fn cli_ccl_migrate_reports_unsupported_graphs_and_invalid_text() {
             "ccl",
             "migrate",
             "--input",
-            "tests/fixtures/dormancy_oracle.json",
+            "tests/fixtures/mixed_storage.json",
         ])
         .output()
         .unwrap();
     assert!(!refused.status.success(), "unsupported graph must fail");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("DecodeProof"), "{stderr}");
-    assert!(stderr.contains("VerifySignature"), "{stderr}");
+    assert!(
+        stderr.contains("mixed-type storage is not lowered"),
+        "{stderr}"
+    );
+
+    // DormancyOracle now migrates end to end through VerifySignature.
+    let migrated = Command::new(exe)
+        .args([
+            "ccl",
+            "migrate",
+            "--input",
+            "tests/fixtures/dormancy_oracle.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "dormancy migration failed: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&migrated.stdout);
+    assert!(stdout.contains("verify_signature("), "{stdout}");
 
     let bad_source = temp_path("bad.ccl");
     std::fs::write(&bad_source, "contract Broken { handler h( }\n").unwrap();

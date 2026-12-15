@@ -256,6 +256,11 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
   | .array [.text "not", operand] => pure (.not (← decodeOperand operand))
   | .array [.text "hash_sha256", input] =>
       pure (.hashSha256 (← decodeOperand input))
+  | .array [.text "verify_signature", message, signature, publicKey] =>
+      pure (.verifySignature
+        (← decodeOperand message)
+        (← decodeOperand signature)
+        (← decodeOperand publicKey))
   | .array [.text "storage_get", .text map, key] =>
       pure (.storageGet map (← decodeOperand key))
   | .array [.text "storage_take", .text map, key, amount] =>
@@ -530,6 +535,8 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
   | .logicalOr left right => useOperand (useOperand state left) right
   | .not operand => useOperand state operand
   | .hashSha256 input => useOperand state input
+  | .verifySignature message signature publicKey =>
+      useOperand (useOperand (useOperand state message) signature) publicKey
   | .storageGet map key => checkStorageRead state map key
   | .storageTake map key amount =>
       useOperand (checkStorageRead state map key) amount

@@ -26,6 +26,13 @@ pub struct CallerJson {
     pub block_timestamp: Option<u128>,
     #[serde(default, with = "super::serde_decimal::opt_u128_decimal")]
     pub payment: Option<u128>,
+    /// Host-attested valid `(message, signature, public_key)` triples for the
+    /// Lean reference interpreter's Ed25519 host oracle. The Rust interpreter
+    /// verifies Ed25519 itself and ignores this field; scenarios that exercise
+    /// `VerifySignature` populate it with the triples that actually verify so
+    /// both interpreters agree.
+    #[serde(default)]
+    pub verified_signatures: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 }
 
 impl CallerJson {
@@ -39,6 +46,17 @@ impl CallerJson {
             block_timestamp: self.block_timestamp,
             payment: self.payment,
         }
+    }
+
+    pub fn with_verified_signature(
+        mut self,
+        message: &[u8],
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> Self {
+        self.verified_signatures
+            .push((message.to_vec(), signature.to_vec(), public_key.to_vec()));
+        self
     }
 
     pub fn with_contract_id(mut self, contract_id: &str) -> Self {
@@ -76,6 +94,7 @@ impl From<&Caller> for CallerJson {
             block_height: caller.block_height,
             block_timestamp: caller.block_timestamp,
             payment: caller.payment,
+            verified_signatures: Vec::new(),
         }
     }
 }

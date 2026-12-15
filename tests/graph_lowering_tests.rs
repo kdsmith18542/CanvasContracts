@@ -333,20 +333,90 @@ fn lowering_error(graph: &VisualGraph) -> String {
 }
 
 #[test]
-fn fixtures_coreir_v1_cannot_express_are_refused_with_reasons() {
-    let dormancy = lowering_error(&load_fixture("dormancy_oracle"));
+fn dormancy_oracle_lowers_faithfully_with_verify_signature_and_dynamic_branch() {
+    let graph = load_fixture("dormancy_oracle");
+    assert_lowering_fidelity("dormancy_oracle", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(handler.uses.len(), 2);
+    assert!(handler
+        .uses
+        .contains(&Effect::Write(STORAGE_MAP.to_string())));
+    assert!(handler
+        .uses
+        .contains(&Effect::Emit(RESULT_EVENT.to_string())));
+    assert!(matches!(
+        &handler.body[3],
+        Stmt::Bind {
+            result: ValueId(3),
+            linear: false,
+            expr: ExprKind::VerifySignature {
+                message: Operand::Var(ValueId(1)),
+                signature: Operand::Lit(Literal::Bytes(_)),
+                public_key: Operand::Lit(Literal::Bytes(_)),
+            },
+        }
+    ));
+    assert!(matches!(
+        &handler.body[4],
+        Stmt::If {
+            condition: Operand::Var(ValueId(3)),
+            then_body,
+            else_body,
+        } if then_body.len() == 1
+            && matches!(&then_body[0], Stmt::PutStorage { map, key: Operand::Lit(Literal::Text(key_text)), value: Operand::Var(ValueId(2)) } if map == STORAGE_MAP && key_text == "attestations")
+            && else_body.is_empty()
+    ));
+    assert!(matches!(
+        &handler.body[5],
+        Stmt::Emit { event, data } if event == RESULT_EVENT && data == &vec![Operand::Var(ValueId(3))]
+    ));
     assert!(
-        dormancy.contains("cannot represent yet") && dormancy.contains("VerifySignature"),
-        "{dormancy}"
+        lowered
+            .notes
+            .iter()
+            .any(|note| note.contains("VerifySignature")
+                && note.contains("ExprKind::VerifySignature"))
     );
-    let unsupported = dormancy
-        .split(" (supported nodes:")
-        .next()
-        .unwrap_or(&dormancy);
-    assert!(
-        !unsupported.contains("DecodeProof"),
-        "DecodeProof is supported now: {dormancy}"
+
+    // The fixture's real Ed25519 signature verifies, taking the true branch.
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("attestations".to_string()))
+            .unwrap(),
+        Value::UInt(800_000)
     );
+    assert!(outcome
+        .events
+        .iter()
+        .any(|event| event.event == RESULT_EVENT && event.data == vec![Value::Bool(true)]));
+
+    // A tampered signature yields false and skips the write.
+    let mut tampered = lowered.contract.clone();
+    if let Stmt::Bind {
+        expr:
+            ExprKind::VerifySignature {
+                signature: Operand::Lit(Literal::Bytes(bytes)),
+                ..
+            },
+        ..
+    } = &mut tampered.handlers[0].body[3]
+    {
+        bytes[0] ^= 0xff;
+    }
+    let mut interpreter = Interpreter::new(tampered);
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert!(interpreter.storage().is_empty());
+    assert!(outcome
+        .events
+        .iter()
+        .any(|event| event.event == RESULT_EVENT && event.data == vec![Value::Bool(false)]));
 }
 
 // ---------------------------------------------------------------------------
@@ -3852,10 +3922,35 @@ fn hash_sha256_refuses_missing_and_non_hashable_inputs() {
 
 #[test]
 fn unsupported_node_types_are_listed() {
-    let graph = single_node_graph("VerifySignature", |node| node);
+    let graph = single_node_graph("FetchChronoBlock", |node| node);
     let error = lowering_error(&graph);
     assert!(
-        error.contains("cannot represent yet") && error.contains("VerifySignature"),
+        error.contains("cannot represent yet") && error.contains("FetchChronoBlock"),
+        "{error}"
+    );
+}
+
+#[test]
+fn verify_signature_defaults_empty_inputs_to_false_and_refuses_bad_properties() {
+    let graph = single_node_graph("VerifySignature", |node| node);
+    assert_lowering_fidelity("verify_signature_empty", &graph);
+
+    let bad_hex = single_node_graph("VerifySignature", |node| {
+        node.with_property("signature", serde_json::json!("not-hex"))
+    });
+    let error = lowering_error(&bad_hex);
+    assert!(
+        error.contains("`signature` property must be hex-encoded bytes"),
+        "{error}"
+    );
+
+    let bad_type = single_node_graph("VerifySignature", |node| {
+        node.with_property("public_key", serde_json::json!(7))
+    });
+    let error = lowering_error(&bad_type);
+    assert!(
+        error.contains("`public_key` must be a hex string property or connected bytes value")
+            && error.contains("a number"),
         "{error}"
     );
 }

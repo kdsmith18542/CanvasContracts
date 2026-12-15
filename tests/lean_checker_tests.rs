@@ -779,6 +779,37 @@ fn hash_contract() -> CoreContract {
     })
 }
 
+fn verify_contract() -> CoreContract {
+    CoreContract::new("Signature").with_handler(Handler {
+        name: "check".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Emit("Checked".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![
+            param("message", CoreType::Bytes),
+            param("signature", CoreType::Bytes),
+            param("public_key", CoreType::Bytes),
+        ],
+        body: vec![
+            bind(
+                0,
+                false,
+                ExprKind::VerifySignature {
+                    message: param_op(0),
+                    signature: param_op(1),
+                    public_key: param_op(2),
+                },
+            ),
+            Stmt::Emit {
+                event: "Checked".to_string(),
+                data: vec![var(0)],
+            },
+        ],
+        sends: vec![],
+    })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -792,6 +823,34 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "Environment", &environment_contract());
     expect_valid(&cli, "Events", &events_contract());
     expect_valid(&cli, "Hashing", &hash_contract());
+    expect_valid(&cli, "Signature", &verify_contract());
+}
+
+#[test]
+fn verify_signature_operands_are_checked_for_bound_values() {
+    let Some(cli) = require_cli("verify_signature_operands_are_checked_for_bound_values") else {
+        return;
+    };
+    let mut bad_verify = verify_contract();
+    bad_verify.handlers[0].body[0] = bind(
+        0,
+        false,
+        ExprKind::VerifySignature {
+            message: var(9),
+            signature: param_op(1),
+            public_key: param_op(2),
+        },
+    );
+    expect_violation(
+        &cli,
+        "verify_signature_missing_operand",
+        &bad_verify,
+        ExpectedViolation {
+            code: "missing_value",
+            handler: Some("check"),
+            detail_contains: "9",
+        },
+    );
 }
 
 #[test]

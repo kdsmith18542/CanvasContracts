@@ -90,10 +90,11 @@ fn dormancy_oracle_golden_artifact_hashes_match() {
     check_golden("dormancy_oracle");
 }
 
-/// DormancyOracle lowers `DecodeProof` from its constant `proof_json` property
-/// and `VerifySignature` to `env.baals_verify_signature` with byte-array
-/// descriptors. The compiled module must satisfy the baals-wasm-v1 profile and
-/// run against the same `env` host functions the node links.
+/// DormancyOracle lowers `DecodeProof` from its constant `proof_json` property,
+/// `VerifySignature` to `ExprKind::VerifySignature` (`env.baals_verify_signature`)
+/// and the dynamic branch to `Stmt::If`, then compiles through the CoreIR WASM
+/// back end. The module must satisfy the baals-wasm-v1 profile and run against
+/// the same `env` host functions the node links.
 #[test]
 fn dormancy_oracle_builds_and_runs_for_baals_target() {
     let graph = load_fixture("dormancy_oracle");
@@ -102,12 +103,15 @@ fn dormancy_oracle_builds_and_runs_for_baals_target() {
     let output = build_artifact_bundle(&graph, &config, tmp.path()).unwrap();
     let verify = verify_artifact_manifest(&output.manifest_path).unwrap();
     assert_eq!(verify.status, "pass");
+    assert!(verify.core_ir_hash.is_some());
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
     assert_eq!(
         manifest.artifact.imports,
         vec![
+            "env.baals_emit_event".to_string(),
+            "env.baals_storage_read".to_string(),
             "env.baals_storage_write".to_string(),
-            "env.baals_verify_signature".to_string()
+            "env.baals_verify_signature".to_string(),
         ]
     );
 
@@ -118,20 +122,20 @@ fn dormancy_oracle_builds_and_runs_for_baals_target() {
         .simulate(&wasm_bytes, serde_json::json!({}), 1_000_000)
         .unwrap();
     assert_eq!(result.output["result"].as_i64(), Some(1));
-    // Storage keys are hashed to an i64 on the graph path and stored as 8
-    // little-endian bytes, as for every Canvas Contracts storage node.
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(b"attestations");
-    let mut key = [0u8; 8];
-    key.copy_from_slice(&digest[..8]);
-    key.reverse();
+    // CoreIR storage keys are `<map name> 0x00 <encoded key>` and amount-map
+    // values are 16-byte little-endian u128.
     let stored = result
         .env_storage
-        .get(key.as_slice())
+        .get(b"storage\0attestations".as_slice())
         .expect("verified oracle writes the attestation slot");
     assert_eq!(
         stored,
-        &800_000i64.to_le_bytes(),
+        &800_000u128.to_le_bytes(),
         "the decoded dormant_since_block is what gets stored"
+    );
+    assert_eq!(
+        result.events.len(),
+        1,
+        "true branch emits GraphResult(true)"
     );
 }

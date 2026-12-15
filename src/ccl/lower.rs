@@ -43,6 +43,13 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         | Expr::And { left, right }
         | Expr::Or { left, right } => first_identifier(left).or_else(|| first_identifier(right)),
         Expr::Not(inner) | Expr::Sha256(inner) | Expr::Old(inner) => first_identifier(inner),
+        Expr::VerifySignature {
+            message,
+            signature,
+            public_key,
+        } => first_identifier(message)
+            .or_else(|| first_identifier(signature))
+            .or_else(|| first_identifier(public_key)),
         Expr::UInt(_)
         | Expr::Int(_)
         | Expr::Unit
@@ -66,6 +73,11 @@ fn contains_old(expr: &Expr) -> bool {
         | Expr::And { left, right }
         | Expr::Or { left, right } => contains_old(left) || contains_old(right),
         Expr::Not(inner) | Expr::Sha256(inner) => contains_old(inner),
+        Expr::VerifySignature {
+            message,
+            signature,
+            public_key,
+        } => contains_old(message) || contains_old(signature) || contains_old(public_key),
         _ => false,
     }
 }
@@ -112,6 +124,15 @@ fn rewrite_old(expr: &Expr, old_exprs: &mut Vec<Expr>) -> Result<Expr, CclError>
         }),
         Expr::Not(inner) => Ok(Expr::Not(Box::new(rewrite_old(inner, old_exprs)?))),
         Expr::Sha256(inner) => Ok(Expr::Sha256(Box::new(rewrite_old(inner, old_exprs)?))),
+        Expr::VerifySignature {
+            message,
+            signature,
+            public_key,
+        } => Ok(Expr::VerifySignature {
+            message: Box::new(rewrite_old(message, old_exprs)?),
+            signature: Box::new(rewrite_old(signature, old_exprs)?),
+            public_key: Box::new(rewrite_old(public_key, old_exprs)?),
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -1083,6 +1104,27 @@ impl LowerCtx<'_> {
                 let input = self.lower_expr(inner)?;
                 self.consume(&input)?;
                 let id = self.bind(false, ExprKind::HashSha256 { input });
+                Ok(Operand::Var(id))
+            }
+            Expr::VerifySignature {
+                message,
+                signature,
+                public_key,
+            } => {
+                let message = self.lower_expr(message)?;
+                self.consume(&message)?;
+                let signature = self.lower_expr(signature)?;
+                self.consume(&signature)?;
+                let public_key = self.lower_expr(public_key)?;
+                self.consume(&public_key)?;
+                let id = self.bind(
+                    false,
+                    ExprKind::VerifySignature {
+                        message,
+                        signature,
+                        public_key,
+                    },
+                );
                 Ok(Operand::Var(id))
             }
             Expr::Old(_) => self.error(format!(
