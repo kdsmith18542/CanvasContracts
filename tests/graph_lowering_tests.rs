@@ -22,6 +22,7 @@ use canvas_contracts::types::{
     Connection, ExecutionContext, ExecutionTrace, Port, Position, ValueType, VisualGraph,
     VisualNode,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -2719,11 +2720,194 @@ fn emit_event_and_revert_refuse_dynamic_or_payload_inputs() {
 }
 
 #[test]
-fn unsupported_node_types_are_listed() {
+fn hash_sha256_lowers_to_digest_bytes_and_ccl() {
+    // Start -> HashSha256(input="abc") -> WriteStorage(digest=hash) -> End
+    let mut graph = VisualGraph::new("Hash");
+    let start = Uuid::new_v4();
+    let hash_node = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(hash_node, "HashSha256")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("input", "Input", ValueType::Bytes).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("hash", "Hash", ValueType::Bytes),
+            ])
+            .with_property("input", serde_json::json!("abc")),
+    );
+    graph.add_node(
+        flow_node(write, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("digest")),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", hash_node, "flow_in");
+    connect(&mut graph, hash_node, "flow_out", write, "flow_in");
+    connect(&mut graph, hash_node, "hash", write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body[0],
+        Stmt::Bind {
+            result: ValueId(0),
+            linear: false,
+            expr: ExprKind::HashSha256 {
+                input: Operand::Lit(Literal::Text("abc".to_string())),
+            },
+        }
+    );
+    assert_eq!(
+        handler.body[1],
+        Stmt::PutStorage {
+            map: STORAGE_MAP.to_string(),
+            key: Operand::Lit(Literal::Text("digest".to_string())),
+            value: Operand::Var(ValueId(0)),
+        }
+    );
+    assert_eq!(handler.uses, vec![Effect::Write(STORAGE_MAP.to_string())]);
+    assert_eq!(
+        lowered.contract.storage[0].ty,
+        CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(CoreType::Bytes),
+            max_entries: None,
+        }
+    );
+    assert!(lowered.notes.iter().any(|note| note.contains("HashSha256")
+        && note.contains("32-byte digest")
+        && note.contains("hex string")));
+    assert_lean_accepts("hash_sha256", &lowered);
+
+    let expected_digest = Sha256::digest(b"abc").to_vec();
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success);
+    assert_eq!(
+        context.storage.get("digest"),
+        Some(&serde_json::json!(hex::encode(&expected_digest)))
+    );
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("digest".to_string()))
+            .unwrap(),
+        Value::Bytes(expected_digest)
+    );
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "storage: Map<text, bytes>",
+        "let v0 = sha256(\"abc\")",
+        "storage.put(\"digest\", v0)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn hash_sha256_refuses_missing_and_non_hashable_inputs() {
     let graph = single_node_graph("HashSha256", |node| node);
     let error = lowering_error(&graph);
+    assert!(error.contains("missing input `input`"), "{error}");
+
+    let graph = single_node_graph("HashSha256", |node| {
+        node.with_property("input", serde_json::json!(5))
+    });
+    let error = lowering_error(&graph);
     assert!(
-        error.contains("cannot represent yet") && error.contains("HashSha256"),
+        error.contains("input `input` must be a string property or connected bytes/text value")
+            && error.contains("a number"),
+        "{error}"
+    );
+
+    let mut graph = VisualGraph::new("Bad Hash Input");
+    let start = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let hash_node = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(1))
+            .with_property("b", serde_json::json!(2)),
+    );
+    graph.add_node(flow_node(hash_node, "HashSha256").with_inputs(vec![
+        Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+        Port::new("input", "Input", ValueType::Bytes).required(),
+    ]));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", add, "flow_in");
+    connect(&mut graph, add, "flow_out", hash_node, "flow_in");
+    connect(&mut graph, add, "result", hash_node, "input");
+    connect(&mut graph, hash_node, "flow_out", end, "flow_in");
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("hash input expects bytes or text") && error.contains("u128"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unsupported_node_types_are_listed() {
+    let graph = single_node_graph("VerifySignature", |node| node);
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("cannot represent yet") && error.contains("VerifySignature"),
         "{error}"
     );
 }

@@ -105,6 +105,7 @@ inductive ExprKind where
   | logicalAnd (left right : Operand)
   | logicalOr (left right : Operand)
   | not (operand : Operand)
+  | hashSha256 (input : Operand)
   | storageGet (map : String) (key : Operand)
   | storageTake (map : String) (key amount : Operand)
   | assetMint (asset cap : String) (amount : Operand)

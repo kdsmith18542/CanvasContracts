@@ -17,8 +17,8 @@ it, and every back end translates it. The Rust implementation lives in
 > migration; see [`ccl-text.md`](ccl-text.md)) and the graph → CoreIR migration
 > slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
 > `Map<text, u128 | text | bool>` storage, environment reads `GetSender`/
-> `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `EmitEvent`, `Revert`,
-> `CallContract` and `TransferValue` messages; see
+> `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`,
+> `EmitEvent`, `Revert`, `CallContract` and `TransferValue` messages; see
 > [`graph-migration.md`](graph-migration.md)) are implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
 > deterministic `core_ir` safety-report section, and runs the Lean checker when
@@ -33,7 +33,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -94,6 +94,11 @@ rules that the Lean semantics will define:
   `Or` are evaluated and consumed before the result is computed; there is no
   short-circuiting). Non-boolean operands abort with `type_mismatch`
   (`expected: "bool"`), checking `left` before `right` for `And`/`Or`.
+- **SHA-256:** `HashSha256 { input }` hashes a `Bytes` value as raw bytes or a
+  `Text` value as its UTF-8 bytes and returns the 32-byte digest as `Bytes`
+  (the Lean reference interpreter implements SHA-256 in pure Lean and is
+  checked against Rust `sha2` by differential tests). Other operand types
+  abort with `type_mismatch` (`expected: "bytes or text"`).
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge). Reusing it aborts with
   `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
@@ -186,8 +191,10 @@ JSON for:
   branching and `missing_env` aborts for each field (6 calls).
 - **events** — `Stmt::Emit` with empty and operand payloads, `Stmt::Revert`
   after a storage write (atomic abort leaves storage untouched), revert inside
-  an `If` branch and the non-reverting branch (5 calls; 85 total across all
-  scenarios).
+  an `If` branch and the non-reverting branch (5 calls).
+- **hash** — `HashSha256` over text, empty bytes, a parameter bytes value and
+  a 64-byte multi-block message matching Rust `sha2`, plus the non-hashable
+  operand `type_mismatch` abort (5 calls; 90 total across all scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -227,10 +234,10 @@ Lean program re-checks the core form before a build is accepted.
   and exits `0` when accepted, `1` when refused. The Rust client is
   `core::lean_checker::run_lean_checker(cli, cbor) -> CheckerRun`.
 - `tests/lean_checker_tests.rs` accepts valid Token, Escrow, `AllTypes`,
-  `IfContract`, `Logic`, `Environment` and `Events` contracts (the `AllTypes`
-  contract uses every `CoreType`, `Literal`, `Effect` and expression form),
-  refuses 22 deliberately corrupted core forms with the expected violation
-  codes, and refuses non-canonical/truncated CBOR.
+  `IfContract`, `Logic`, `Environment`, `Events` and `Hashing` contracts (the
+  `AllTypes` contract uses every `CoreType`, `Literal`, `Effect` and expression
+  form), refuses 22 deliberately corrupted core forms with the expected
+  violation codes, and refuses non-canonical/truncated CBOR.
 
 ### Artifact build integration
 

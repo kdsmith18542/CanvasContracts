@@ -707,6 +707,32 @@ fn events_contract() -> CoreContract {
         })
 }
 
+fn hash_contract() -> CoreContract {
+    CoreContract::new("Hashing").with_handler(Handler {
+        name: "digest".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Emit("Hashed".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("raw", CoreType::Bytes)],
+        body: vec![
+            bind(0, false, ExprKind::HashSha256 { input: param_op(0) }),
+            bind(
+                1,
+                false,
+                ExprKind::HashSha256 {
+                    input: lit(Literal::Text("abc".to_string())),
+                },
+            ),
+            Stmt::Emit {
+                event: "Hashed".to_string(),
+                data: vec![var(0), var(1)],
+            },
+        ],
+        sends: vec![],
+    })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -719,6 +745,7 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "Logic", &logic_contract());
     expect_valid(&cli, "Environment", &environment_contract());
     expect_valid(&cli, "Events", &events_contract());
+    expect_valid(&cli, "Hashing", &hash_contract());
 }
 
 #[test]

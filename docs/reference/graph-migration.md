@@ -81,6 +81,7 @@ reviewer.
 | `GetContractId` | `bind vN = ContractId` with `CoreType::Text`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `missing_env` (`name: "contract_id"`) when the call environment has no contract ID. A legacy `contract_id` property override is refused |
 | `GetBlockHeight` | `bind vN = BlockHeight` with `CoreType::UInt { bits: 128 }`; a note records that `GraphExecutor` falls back to `0` while CoreIR aborts with `missing_env` (`name: "block_height"`) without an environment height. A legacy `height` property override is refused |
 | `GetBlockTimestamp` | `bind vN = Now` with `CoreType::UInt { bits: 128 }` plus `Effect::Now`; a note records that CoreIR reads the deterministic caller `block_timestamp` and aborts `missing_env` (`name: "now"`) without it while `GraphExecutor` returns the local wall clock |
+| `HashSha256` | `bind vN = HashSha256 { input }` with `CoreType::Bytes`; `input` is a string property (hashed as UTF-8) or a connected bytes/text/address value. A note records that CoreIR returns the 32-byte digest in `Bytes` while `GraphExecutor` returns the same digest as a lowercase hex string. Missing inputs, non-string properties and connected non-bytes/text values (for example `u128`) are refused |
 | `EmitEvent` | `Stmt::Emit { event: <constant identifier>, data: [] }` plus `Effect::Emit(event)` (and the constant event name as the `event_name` value port); a note records that `GraphExecutor` emits an empty payload. Connected/dynamic or non-identifier `event_name` inputs, connected `event_data` and non-empty/non-object `event_data` properties are refused |
 | `Revert` | `Stmt::Revert { reason: <constant string> }`; subsequent flow is unreachable and not lowered, with a note. Connected/dynamic `reason` inputs and missing/non-string `reason` properties are refused |
 | `CallContract` | value-less `SendMessage { route: <constant method identifier>, recipient: <contract_address>, value: None }` plus `Effect::Send(route)`; `contract_address` comes from a string property or a connected text/address value. Connected/non-identifier/dynamic methods, connected `arguments`, non-empty `arguments` properties (CoreIR `SendMessage` has no payload field) and nodes inside dynamic branches are refused. The `success`/`output` ports are not produced, and legacy `GraphExecutor` refuses local call execution |
@@ -103,6 +104,9 @@ reviewer.
   fallback state; notes record the `GraphExecutor` fallback differences
   (zero address, `0`, wall clock) and `Effect::Now` is added for
   `GetBlockTimestamp` so CCL migration prints `uses now`.
+- Hash nodes lower to `ExprKind::HashSha256` producing typed `Bytes` digests
+  (32 bytes). `GraphExecutor` treats string inputs as UTF-8 bytes and returns
+  hex text; the lowering note records the representation difference.
 - Event nodes lower to `Stmt::Emit` with an empty payload and an `Emit`
   effect; revert nodes lower to `Stmt::Revert` and stop flow (later flow nodes
   are skipped). Notes record both decisions. Event payloads are not modeled by
@@ -120,13 +124,17 @@ reviewer.
 `lower_graph` returns `GraphLoweringError` naming the node and limitation for:
 
 - **Unsupported node types**: `DecodeProof`, `VerifySignature`, ChronoNode,
-  Resurgence, `HashSha256`, etc. (the `dormancy_oracle` fixture is refused
-  listing `DecodeProof` and `VerifySignature`). They need CoreIR operations
-  that do not exist yet (crypto/proof and external data nodes).
+  Resurgence, etc. (the `dormancy_oracle` fixture is refused listing
+  `DecodeProof` and `VerifySignature`). They need CoreIR operations that do not
+  exist yet (signature/proof verification and external data nodes).
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **dynamic branch merges**
   (a non-`End` node reachable by both branches), and **value-producing nodes
   inside a dynamic branch**.
+- **Hash inputs**: `HashSha256` requires a string `input` property or a
+  connected `bytes`/`text`/`address` value; missing inputs, non-string
+  properties and connected values of other CoreIR types (e.g. `u128`
+  arithmetic results) are refused.
 - **Event and revert inputs**: `EmitEvent` requires a constant identifier
   `event_name` property (connected/dynamic and non-identifier names are
   refused) and refuses connected or non-empty/non-object `event_data`;
@@ -187,12 +195,14 @@ migration and Lean checker included), connected boolean logic (`ReadStorage`
 outcomes, system access graphs (`GetContractId`/`GetBlockHeight`/
 `GetBlockTimestamp` writing storage with environment-driven values, `uses now`
 migration and `missing_env` aborts), `EmitEvent` graphs (empty payload events,
-`uses emit(...)` and `emit Event()` CCL migration) and `Revert` graphs
+`uses emit(...)` and `emit Event()` CCL migration), `Revert` graphs
 (interpreter `Reverted` aborts, GraphExecutor trace failure and `revert
-"reason"` CCL migration), and refusal cases for every limitation above
-including non-boolean logic inputs, logic nodes inside dynamic branches,
-legacy system-access property overrides and dynamic/event-payload/revert
-inputs.
+"reason"` CCL migration), `HashSha256` graphs (`Map<text, bytes>` storage,
+`sha256("abc")` CCL migration, GraphExecutor hex string vs CoreIR `Bytes`
+digest comparison), and refusal cases for every limitation above including
+non-boolean logic inputs, logic nodes inside dynamic branches, legacy
+system-access property overrides, dynamic/event-payload/revert inputs and
+missing/non-hashable hash inputs.
 
 Message nodes cannot be compared against `GraphExecutor` because legacy
 `CallContract`/`TransferValue` refuse local execution and `GetSender` falls
@@ -233,7 +243,7 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   `manifest.validation.core_check_hash`), and records `not_lowerable` with the
   reason otherwise. Replacing the WASM path with the CoreIR back end waits for
   the remaining nodes.
-- Converting the remaining nodes (crypto/proof `HashSha256`/`VerifySignature`/
-  `DecodeProof`, external Chrono/Resurgence nodes, and merging/value-producing
+- Converting the remaining nodes (`VerifySignature`/`DecodeProof` crypto/proof
+  verification, external Chrono/Resurgence nodes, and merging/value-producing
   dynamic branches) comes with the back-end and library work; those graphs are
   refused by both `lower_graph` and `graph_to_ccl` with reasons.

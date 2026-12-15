@@ -234,6 +234,8 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       let right ← decodeOperand (← field j "right")
       pure (.logicalOr left right)
   | "not" => pure (.not (← decodeOperand (← field j "operand")))
+  | "hash_sha256" =>
+      pure (.hashSha256 (← decodeOperand (← field j "input")))
   | "storage_get" => do
       let map ← fieldStr j "map"
       let key ← decodeOperand (← field j "key")

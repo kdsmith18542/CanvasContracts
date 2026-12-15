@@ -155,6 +155,8 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Not(Box<Expr>),
+    /// Built-in `sha256(<expr>)` digest (bytes).
+    Sha256(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

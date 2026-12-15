@@ -201,6 +201,7 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
             format_expr(right, precedence + 1)
         ),
         Expr::Not(operand) => format!("!{}", format_expr(operand, 6)),
+        Expr::Sha256(inner) => format!("sha256({})", format_expr(inner, 0)),
     };
     if precedence < context {
         format!("({text})")

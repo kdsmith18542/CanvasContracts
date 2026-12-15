@@ -9,7 +9,7 @@
 //! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
 //! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
 //! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
-//! `GetBlockHeight`, `GetBlockTimestamp`, `EmitEvent`, `Revert`,
+//! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `EmitEvent`, `Revert`,
 //! `CallContract` and `TransferValue`. The whole graph becomes one handler
 //! `main` with `by anyone`, no parameters and no typestate:
 //!
@@ -72,6 +72,7 @@ const SUPPORTED_NODES: &[&str] = &[
     "GetContractId",
     "GetBlockHeight",
     "GetBlockTimestamp",
+    "HashSha256",
     "EmitEvent",
     "Revert",
     "CallContract",
@@ -685,6 +686,18 @@ impl Lowerer<'_> {
                     node.id
                 ));
             }
+            "HashSha256" => {
+                let input = self.resolve_hash_input(node)?;
+                let result = self.bind(false, ExprKind::HashSha256 { input });
+                self.values.insert((node.id, "hash".to_string()), result);
+                self.value_types
+                    .insert((node.id, "hash".to_string()), CoreType::Bytes);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "HashSha256 node `{}` lowered to ExprKind::HashSha256 returning a 32-byte digest in Bytes (GraphExecutor returns the same digest as a lowercase hex string)",
+                    node.id
+                ));
+            }
             "EmitEvent" => {
                 if let Some(conn) = self.incoming(node.id, "event_name") {
                     return Err(GraphLoweringError::new(format!(
@@ -952,6 +965,54 @@ impl Lowerer<'_> {
             serde_json::Value::Bool(flag) => Ok(Operand::Lit(Literal::Bool(*flag))),
             other => Err(GraphLoweringError::new(format!(
                 "{}: input `{port}` must be a boolean property or connected boolean value, found {}",
+                label,
+                json_kind(other)
+            ))),
+        }
+    }
+
+    fn resolve_hash_input(&mut self, node: &GraphIRNode) -> Result<Operand, GraphLoweringError> {
+        let label = format!("{} node `{}`", node.node_type, node.id);
+        if let Some(conn) = self.incoming(node.id, "input").cloned() {
+            let operand = self
+                .values
+                .get(&(conn.source, conn.source_port.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    GraphLoweringError::new(format!(
+                        "{}: input `input` is connected to node `{}` output `{}`, which produces no value",
+                        label, conn.source, conn.source_port
+                    ))
+                })?;
+            if let Some(ty) = self
+                .value_types
+                .get(&(conn.source, conn.source_port.clone()))
+            {
+                if !matches!(
+                    ty,
+                    CoreType::Bytes | CoreType::Text | CoreType::Address { .. }
+                ) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: input `input` is connected to node `{}` output `{}` of type {}; hash input expects bytes or text",
+                        label,
+                        conn.source,
+                        conn.source_port,
+                        core_type_label(ty)
+                    )));
+                }
+            }
+            return Ok(operand);
+        }
+        let property = node.properties.get("input").ok_or_else(|| {
+            GraphLoweringError::new(format!(
+                "{}: missing input `input` (no connection and no property)",
+                label
+            ))
+        })?;
+        match property {
+            serde_json::Value::String(text) => Ok(Operand::Lit(Literal::Text(text.clone()))),
+            other => Err(GraphLoweringError::new(format!(
+                "{}: input `input` must be a string property or connected bytes/text value, found {}",
                 label,
                 json_kind(other)
             ))),

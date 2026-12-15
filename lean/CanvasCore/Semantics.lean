@@ -17,6 +17,8 @@ Executable reference interpreter for `canvas.core.v1`, mirroring
   `bool`, `bytes`, ... maps overwrite on `put` and return typed defaults on
   `get` (type mismatches abort);
 - `assetMint` requires the capability role granted by `by role`;
+- `hashSha256` hashes `Bytes` or UTF-8 `Text` into a 32-byte `Bytes` digest
+  using a pure Lean SHA-256 implementation checked against Rust `sha2`;
 - outgoing messages are queued and returned only after the state change is
   saved; any abort leaves storage and typestate untouched.
 
@@ -373,6 +375,119 @@ def evalOperands (frame : Frame) (operands : List Operand) : Run (List Value × 
       let (values, frame2) ← evalOperands frame1 rest
       pure (value :: values, frame2)
 
+/-! ## SHA-256 (pure reference implementation for `ExprKind.hashSha256`) -/
+
+def mask32 (x : Nat) : Nat := x % 4294967296
+
+def xor32 (a b : Nat) : Nat := mask32 (Nat.xor (mask32 a) (mask32 b))
+
+def and32 (a b : Nat) : Nat := mask32 (Nat.land (mask32 a) (mask32 b))
+
+def not32 (a : Nat) : Nat := Nat.xor (mask32 a) 4294967295
+
+def rotr32 (x n : Nat) : Nat :=
+  let x := mask32 x
+  mask32 (x / 2 ^ n + (x % 2 ^ n) * 2 ^ (32 - n))
+
+def shr32 (x n : Nat) : Nat := mask32 x / 2 ^ n
+
+def sha256K : List Nat :=
+  [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+   0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+   0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+   0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+   0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+   0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+   0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+   0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+   0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+   0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+   0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+   0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+def sha256Pad (input : List UInt8) : List Nat :=
+  let bytes := input.map (fun byte => byte.toNat)
+  let len := bytes.length
+  let rem := (len + 1) % 64
+  let zeros := if rem <= 56 then 56 - rem else 120 - rem
+  let bitLen := len * 8
+  let lenBytes := (List.range 8).map
+    (fun i => (bitLen / 2 ^ (8 * (7 - i))) % 256)
+  bytes ++ [128] ++ List.replicate zeros 0 ++ lenBytes
+
+def sha256Chunks (fuel : Nat) (xs : List Nat) : List (List Nat) :=
+  match fuel with
+  | 0 => []
+  | fuel + 1 =>
+      match xs with
+      | [] => []
+      | _ => xs.take 64 :: sha256Chunks fuel (xs.drop 64)
+
+def sha256Schedule (block : List Nat) : List Nat :=
+  let w0 := (List.range 16).map (fun i =>
+    mask32 (block.getD (4 * i) 0 * 16777216 +
+            block.getD (4 * i + 1) 0 * 65536 +
+            block.getD (4 * i + 2) 0 * 256 +
+            block.getD (4 * i + 3) 0))
+  (List.range 48).foldl (fun (w : List Nat) (i : Nat) =>
+    let t := i + 16
+    let x := w.getD (t - 15) 0
+    let y := w.getD (t - 2) 0
+    let s0 := xor32 (rotr32 x 7) (xor32 (rotr32 x 18) (shr32 x 3))
+    let s1 := xor32 (rotr32 y 17) (xor32 (rotr32 y 19) (shr32 y 10))
+    let next := mask32 (w.getD (t - 16) 0 + s0 + w.getD (t - 7) 0 + s1)
+    w ++ [next]) w0
+
+def sha256Compress (hash block : List Nat) : List Nat :=
+  let w := sha256Schedule block
+  let h0 := hash.getD 0 0
+  let h1 := hash.getD 1 0
+  let h2 := hash.getD 2 0
+  let h3 := hash.getD 3 0
+  let h4 := hash.getD 4 0
+  let h5 := hash.getD 5 0
+  let h6 := hash.getD 6 0
+  let h7 := hash.getD 7 0
+  let state := (List.range 64).foldl (fun (s : List Nat) (i : Nat) =>
+    let a := s.getD 0 0
+    let b := s.getD 1 0
+    let c := s.getD 2 0
+    let d := s.getD 3 0
+    let e := s.getD 4 0
+    let f := s.getD 5 0
+    let g := s.getD 6 0
+    let h := s.getD 7 0
+    let s1 := xor32 (rotr32 e 6) (xor32 (rotr32 e 11) (rotr32 e 25))
+    let ch := xor32 (and32 e f) (and32 (not32 e) g)
+    let temp1 := mask32 (h + s1 + ch + sha256K.getD i 0 + w.getD i 0)
+    let s0 := xor32 (rotr32 a 2) (xor32 (rotr32 a 13) (rotr32 a 22))
+    let maj := xor32 (and32 a b) (xor32 (and32 a c) (and32 b c))
+    let temp2 := mask32 (s0 + maj)
+    [mask32 (temp1 + temp2), a, b, c, mask32 (d + temp1), e, f, g])
+    [h0, h1, h2, h3, h4, h5, h6, h7]
+  [mask32 (h0 + state.getD 0 0), mask32 (h1 + state.getD 1 0),
+   mask32 (h2 + state.getD 2 0), mask32 (h3 + state.getD 3 0),
+   mask32 (h4 + state.getD 4 0), mask32 (h5 + state.getD 5 0),
+   mask32 (h6 + state.getD 6 0), mask32 (h7 + state.getD 7 0)]
+
+def sha256WordBytes (word : Nat) : List UInt8 :=
+  [((word / 16777216) % 256).toUInt8,
+   ((word / 65536) % 256).toUInt8,
+   ((word / 256) % 256).toUInt8,
+   (word % 256).toUInt8]
+
+def sha256Bytes (input : List UInt8) : List UInt8 :=
+  let padded := sha256Pad input
+  let blocks := sha256Chunks ((padded.length + 63) / 64) padded
+  let initial := [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  let final := blocks.foldl (fun hash block => sha256Compress hash block) initial
+  List.flatten (final.map sha256WordBytes)
+
 def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
   match expr with
   | .const value => .ok (literalValue value, frame)
@@ -429,6 +544,12 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       match value with
       | .bool flag => pure (.bool (!flag), frame1)
       | other => .error (.typeMismatch "bool" other.typeName)
+  | .hashSha256 input => do
+      let (value, frame1) ← evalOperand frame input
+      match value with
+      | .bytes raw => pure (.bytes (sha256Bytes raw), frame1)
+      | .text text => pure (.bytes (sha256Bytes text.toUTF8.toList), frame1)
+      | other => .error (.typeMismatch "bytes or text" other.typeName)
   | .storageGet map key => do
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key

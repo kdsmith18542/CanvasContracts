@@ -711,11 +711,24 @@ impl Parser {
                     });
                 }
                 if matches!(self.peek_kind(), TokenKind::LParen) {
+                    if name == "sha256" {
+                        self.bump();
+                        let args = self.parse_args()?;
+                        if args.len() != 1 {
+                            return Err(CclError::new(
+                                token.line,
+                                token.col,
+                                "`sha256` expects 1 argument".to_string(),
+                            ));
+                        }
+                        let mut args = args.into_iter();
+                        return Ok(Expr::Sha256(Box::new(args.next().unwrap())));
+                    }
                     return Err(CclError::new(
                         token.line,
                         token.col,
                         format!(
-                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)`"
+                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)` is a built-in function)"
                         ),
                     ));
                 }

@@ -15,6 +15,7 @@ use super::{
     Literal, Operand, SendMessage, Stmt, ValueId,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -650,6 +651,14 @@ impl Frame<'_> {
                 Value::Bool(flag) => Ok(Value::Bool(!flag)),
                 other => Err(AbortReason::TypeMismatch {
                     expected: "bool",
+                    found: other.type_name(),
+                }),
+            },
+            ExprKind::HashSha256 { input } => match self.operand(input)? {
+                Value::Bytes(raw) => Ok(Value::Bytes(Sha256::digest(&raw).to_vec())),
+                Value::Text(text) => Ok(Value::Bytes(Sha256::digest(text.as_bytes()).to_vec())),
+                other => Err(AbortReason::TypeMismatch {
+                    expected: "bytes or text",
                     found: other.type_name(),
                 }),
             },

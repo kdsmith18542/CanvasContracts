@@ -8,6 +8,7 @@ use canvas_contracts::core::{
     Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
     Literal, Operand, OutgoingMessage, Param, SendMessage, Stmt, StorageField, Value, ValueId,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -315,6 +316,28 @@ contract Messaging {
     uses send(native)
   {
     send native to "0xcharity" asset Native(7)
+  }
+}
+"#;
+
+const HASH_CCL: &str = r#"
+contract Hash {
+  handler digest(label: text)
+    by anyone
+    uses emit(Digest)
+  {
+    let from_text = sha256(label)
+    let from_bytes = sha256(b"616263")
+    let chained = sha256(sha256("abc"))
+    emit Digest(from_text, from_bytes, chained)
+  }
+
+  handler bad(amount: u128)
+    by anyone
+    uses emit(Bad)
+  {
+    let digest = sha256(amount)
+    emit Bad(digest)
   }
 }
 "#;
@@ -1355,6 +1378,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("Messaging", MESSAGING_CCL),
         ("System", SYSTEM_CCL),
         ("Halt", REVERT_CCL),
+        ("Hash", HASH_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2294,6 +2318,80 @@ fn revert_statements_parse_print_lower_and_abort_atomically() {
     assert_eq!(
         branch_ok.events[0].data,
         vec![Value::Text("ok".to_string())]
+    );
+}
+
+#[test]
+fn sha256_builtin_parses_prints_lowers_and_hashes_text_and_bytes() {
+    let contract = parse_contract(HASH_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    for expected in [
+        "    let from_text = sha256(label)\n",
+        "    let from_bytes = sha256(b\"616263\")\n",
+        "    let chained = sha256(sha256(\"abc\"))\n",
+    ] {
+        assert!(
+            canonical.contains(expected),
+            "missing {expected:?}:\n{canonical}"
+        );
+    }
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    let digest = core.handler("digest").unwrap();
+    let hash_binds = digest
+        .body
+        .iter()
+        .filter(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Bind {
+                    expr: ExprKind::HashSha256 { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(hash_binds, 4);
+    assert_lean_accepts("Hash", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+    assert!(text.contains("sha256("), "{text}");
+
+    let bad_arity = HASH_CCL.replace("sha256(label)", "sha256()");
+    let error = compile_text(&bad_arity).unwrap_err().to_string();
+    assert!(error.contains("`sha256` expects 1 argument"), "{error}");
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    let outcome = interpreter
+        .call("digest", &[Value::Text("abc".to_string())], &anyone)
+        .unwrap();
+    let abc = Sha256::digest(b"abc").to_vec();
+    let nested = Sha256::digest(&abc).to_vec();
+    assert_eq!(
+        outcome.events[0].data,
+        vec![
+            Value::Bytes(abc.clone()),
+            Value::Bytes(abc),
+            Value::Bytes(nested),
+        ]
+    );
+    let mismatch = interpreter
+        .call("bad", &[Value::UInt(5)], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        mismatch,
+        AbortReason::TypeMismatch {
+            expected: "bytes or text",
+            found: "uint",
+        }
     );
 }
 

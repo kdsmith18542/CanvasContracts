@@ -120,7 +120,10 @@ contract <Name> {
     small;
   - `Asset.mint(cap, amount)` — returns a linear asset value; requires the
     handler to be `by role <Role>` so `cap` is in scope (`Cap<Role>`);
-  - `Asset.merge(a, b)` — checked merge of two amounts, linear result.
+  - `Asset.merge(a, b)` — checked merge of two amounts, linear result;
+  - `sha256(expr)` — built-in SHA-256 returning the 32-byte digest as `bytes`;
+    accepts `bytes` (raw bytes) or `text` (UTF-8 bytes) and aborts at run time
+    with `type_mismatch` (`expected: "bytes or text"`) on other values.
 
 ## Rules enforced while lowering
 
@@ -168,8 +171,9 @@ produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
 `&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, `Halt` with
-`revert`, pure handlers with empty `uses`, and the migrated arithmetic/
-storage/branching/message/logic/system/event/revert fixtures).
+`revert`, `Hash` with `sha256`, pure handlers with empty `uses`, and the
+migrated arithmetic/storage/branching/message/logic/system/event/revert/hash
+fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
@@ -232,7 +236,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (18 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (19 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -248,9 +252,11 @@ truth tables, eager evaluation and non-boolean aborts, a `System` contract
 covering `contract_id`, `block_height` and `now` (with `uses now`, missing
 environment aborts and reserved-name refusals), a `Halt` contract covering
 `revert "reason"` (nested in `if` branches, atomic `Reverted` aborts,
-statements-after-revert and non-string reason refusals), and CoreIR → CCL text
-→ CoreIR round-trips that preserve the exact CoreIR hash and pass the Lean
-checker (plus refusal cases for non-representable forms). It also checks
+statements-after-revert and non-string reason refusals), a `Hash` contract
+covering `sha256` on text/bytes/nested digests and non-hashable abort/arity
+refusals, and CoreIR → CCL text → CoreIR round-trips that preserve the exact
+CoreIR hash and pass the Lean checker (plus refusal cases for non-representable
+forms). It also checks
 source-level refusals for dropped/reused/copied linear values, missing
 capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
 statements after `send`, non-linear sends, malformed send syntax, duplicate

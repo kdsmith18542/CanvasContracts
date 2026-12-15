@@ -399,6 +399,11 @@ impl HandlerConverter<'_> {
                 self.consume_operand(operand, "`!` operand")?;
                 Ok((Expr::Not(Box::new(inner)), false, None))
             }
+            ExprKind::HashSha256 { input } => {
+                let inner = self.operand_expr(input)?;
+                self.consume_operand(input, "`sha256` input")?;
+                Ok((Expr::Sha256(Box::new(inner)), false, None))
+            }
             ExprKind::StorageGet { map, key } => {
                 ensure_expr_identifier("storage map", map)?;
                 if !self.storage_types.contains_key(map) {

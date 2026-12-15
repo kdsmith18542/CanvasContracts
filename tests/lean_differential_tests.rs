@@ -16,6 +16,7 @@ use canvas_contracts::core::{
     Effect, ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField, Value,
     ValueId,
 };
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -865,6 +866,64 @@ fn events_scenario() -> Scenario {
             call("abort_after_write", vec![Value::UInt(9)], anyone()),
             call("abort_in_branch", vec![Value::Bool(true)], anyone()),
             call("abort_in_branch", vec![Value::Bool(false)], anyone()),
+        ],
+    }
+}
+
+/// Contract exercising `ExprKind::HashSha256`: text and bytes inputs, empty
+/// and multi-block messages, and the non-hashable operand abort.
+fn hash_scenario() -> Scenario {
+    let hashed_handler = |name: &str, params: Vec<Param>, input: Operand| Handler {
+        name: name.to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Emit("Hashed".to_string())],
+        in_state: None,
+        next_state: None,
+        params,
+        body: vec![
+            bind(0, false, ExprKind::HashSha256 { input }),
+            Stmt::Emit {
+                event: "Hashed".to_string(),
+                data: vec![var(0)],
+            },
+        ],
+        sends: vec![],
+    };
+    let contract = CoreContract::new("Hashing")
+        .with_handler(hashed_handler(
+            "hash_text",
+            vec![],
+            lit(Literal::Text("abc".to_string())),
+        ))
+        .with_handler(hashed_handler(
+            "hash_empty",
+            vec![],
+            lit(Literal::Bytes(vec![])),
+        ))
+        .with_handler(hashed_handler(
+            "hash_param",
+            vec![param("raw", CoreType::Bytes)],
+            param_op(0),
+        ))
+        .with_handler(hashed_handler(
+            "hash_uint",
+            vec![param("amount", uint_ty())],
+            param_op(0),
+        ));
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("hash_text", vec![], anyone()),
+            call("hash_empty", vec![], anyone()),
+            call(
+                "hash_param",
+                vec![Value::Bytes(b"hello world".to_vec())],
+                anyone(),
+            ),
+            call("hash_param", vec![Value::Bytes(vec![b'a'; 64])], anyone()),
+            call("hash_uint", vec![Value::UInt(7)], anyone()),
         ],
     }
 }
@@ -1847,6 +1906,38 @@ fn events_semantics_emits_and_reverts_atomically() {
     assert_eq!(outcome.results[4].events.len(), 1);
     assert_eq!(outcome.results[4].events[0].event, "Mark");
     assert!(outcome.results[4].events[0].data.is_empty());
+    assert!(outcome.storage.is_empty());
+}
+
+#[test]
+fn hash_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("hash", &hash_scenario());
+}
+
+#[test]
+fn hash_semantics_hashes_text_bytes_and_rejects_non_hashable() {
+    let outcome = run_scenario(&hash_scenario()).unwrap();
+    let expected = [
+        Sha256::digest(b"abc").to_vec(),
+        Sha256::digest(b"").to_vec(),
+        Sha256::digest(b"hello world").to_vec(),
+        Sha256::digest(vec![b'a'; 64]).to_vec(),
+    ];
+    for (index, digest) in expected.iter().enumerate() {
+        assert!(outcome.results[index].ok, "call {index} should succeed");
+        assert_eq!(outcome.results[index].events.len(), 1);
+        assert_eq!(outcome.results[index].events[0].event, "Hashed");
+        assert_eq!(
+            outcome.results[index].events[0].data,
+            vec![Value::Bytes(digest.clone())]
+        );
+    }
+    assert!(!outcome.results[4].ok);
+    let error = serde_json::to_value(outcome.results[4].error.as_ref().unwrap()).unwrap();
+    assert_eq!(error["kind"], "type_mismatch");
+    assert_eq!(error["expected"], "bytes or text");
+    assert_eq!(error["found"], "uint");
+    assert!(outcome.results[4].events.is_empty());
     assert!(outcome.storage.is_empty());
 }
 

@@ -679,6 +679,11 @@ pub enum ExprKind {
     Not {
         operand: Operand,
     },
+    /// SHA-256 digest (32 bytes) of a `Bytes` value or the UTF-8 bytes of a
+    /// `Text` value.
+    HashSha256 {
+        input: Operand,
+    },
     StorageGet {
         map: String,
         key: Operand,
@@ -742,6 +747,9 @@ impl ExprKind {
             ]),
             ExprKind::Not { operand } => {
                 Cbor::Array(vec![Cbor::Text("not".to_string()), operand.to_cbor()])
+            }
+            ExprKind::HashSha256 { input } => {
+                Cbor::Array(vec![Cbor::Text("hash_sha256".to_string()), input.to_cbor()])
             }
             ExprKind::StorageGet { map, key } => Cbor::Array(vec![
                 Cbor::Text("storage_get".to_string()),

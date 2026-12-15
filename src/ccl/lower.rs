@@ -743,6 +743,12 @@ impl LowerCtx<'_> {
                 let id = self.bind(false, ExprKind::Not { operand });
                 Ok(Operand::Var(id))
             }
+            Expr::Sha256(inner) => {
+                let input = self.lower_expr(inner)?;
+                self.consume(&input)?;
+                let id = self.bind(false, ExprKind::HashSha256 { input });
+                Ok(Operand::Var(id))
+            }
             Expr::Call {
                 target,
                 method,
