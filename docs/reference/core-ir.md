@@ -264,12 +264,22 @@ Violation-preservation soundness is proved for `useOperand`,
 fold helpers (`foldl_checkStmt_preserves_violations`,
 `foldl_checkSend_preserves_violations`); linear-drop completeness is exposed
 by `foldl_addViolation_preserves_violations` and
-`linearDropped_mem_foldl`. `CanvasCore.Semantics` proves the arithmetic and
-contract facts
-(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`linearDropped_mem_foldl`. Checker state invariants
+(`useOperand_contract`/`_handler`, `checkExpr_contract`/`_handler`,
+`checkStmt_contract`/`_handler`, `checkSend_contract`/`_handler` and fold
+variants) show checking never changes the contract or handler being checked.
+`checkHandler` is factored into `handlerStart`, `handlerAfterBody`,
+`handlerAfterSends` and `finalizeHandlerCheck` (same behavior); handler-level
+completeness lemmas show unknown-role, undeclared in/next-state,
+linear-dropped, missing `send(route)` effect and undeclared send-asset
+violations reach `checkHandler`, and `checkContract_rejects_handler_violation`
+(with corollaries) lifts any of them to `checkContract` when the handler is in
+`contract.handlers`. `CanvasCore.Semantics` proves the arithmetic and contract
+facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
-soundness/completeness for handler bodies and linear-use rules remains future
-work.
+soundness/completeness (notably branch linear-balance and duplicate-binding
+completeness, and acceptance implies absence of every violation class) remains
+future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

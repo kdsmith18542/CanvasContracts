@@ -122,6 +122,10 @@ truncated CBOR is refused before checking.
   (undeclared map, missing `write(map)`/`emit(event)` effects, undeclared
   state), violation-preservation soundness for `checkExpr`/`checkStmt`/
   `checkStmts`/`checkSend`, and linear-drop fold lemmas
-  (`foldl_addViolation_preserves_violations`, `linearDropped_mem_foldl`).
+  (`foldl_addViolation_preserves_violations`, `linearDropped_mem_foldl`),
+  checker contract/handler state invariants, and handler-level completeness
+  for unknown roles, undeclared in/next states, linear drops after body/sends,
+  missing send effects and undeclared send assets, lifted to `checkContract`
+  via `checkContract_rejects_handler_violation`.
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

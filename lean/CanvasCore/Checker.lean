@@ -656,7 +656,7 @@ def checkSend (state : HandlerCheck) (send : SendMessage) : HandlerCheck :=
         else addViolation state2 (.undeclaredAsset state.handler.name transfer.asset)
       useOperand state3 transfer.amount
 
-def checkHandler (contract : CoreContract) (handler : Handler) : List Violation :=
+def handlerStart (contract : CoreContract) (handler : Handler) : HandlerCheck :=
   let capabilities : List String :=
     match handler.«by» with
     | .role role => [role]
@@ -676,14 +676,18 @@ def checkHandler (contract : CoreContract) (handler : Handler) : List Violation 
       | some state =>
           if isDeclaredState contract state then [] else [.undeclaredState handler.name state]
       | none => [])
-  let start : HandlerCheck := {
-    contract := contract
+  { contract := contract
     handler := handler
     capabilities := capabilities
-    violations := (initialViolations ++ stateViolations).reverse
-  }
-  let afterBody := handler.body.foldl checkStmt start
-  let afterSends := handler.sends.foldl checkSend afterBody
+    violations := (initialViolations ++ stateViolations).reverse }
+
+def handlerAfterBody (contract : CoreContract) (handler : Handler) : HandlerCheck :=
+  handler.body.foldl checkStmt (handlerStart contract handler)
+
+def handlerAfterSends (contract : CoreContract) (handler : Handler) : HandlerCheck :=
+  handler.sends.foldl checkSend (handlerAfterBody contract handler)
+
+def finalizeHandlerCheck (handler : Handler) (afterSends : HandlerCheck) : HandlerCheck :=
   let afterLinear := afterSends.linearLive.foldl
     (fun state id => addViolation state (.linearDropped handler.name id))
     afterSends
@@ -691,11 +695,12 @@ def checkHandler (contract : CoreContract) (handler : Handler) : List Violation 
   let allBindIds :=
     handler.body.foldl (fun acc stmt => acc ++ stmtBindIds stmt) []
   let duplicates := duplicateNatIds allBindIds
-  let withBranchDuplicates :=
-    duplicates.foldl
-      (fun state id => addViolation state (.duplicateBinding handler.name id))
-      afterLinear
-  withBranchDuplicates.violations.reverse
+  duplicates.foldl
+    (fun state id => addViolation state (.duplicateBinding handler.name id))
+    afterLinear
+
+def checkHandler (contract : CoreContract) (handler : Handler) : List Violation :=
+  (finalizeHandlerCheck handler (handlerAfterSends contract handler)).violations.reverse
 
 def checkCoreType (contract : CoreContract) (field : String) (ty : CoreType) :
     List Violation :=

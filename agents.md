@@ -256,8 +256,15 @@ signatures never satisfy `--trusted-signers`.
   `foldl_useOperand_preserves_violations`). Violation-preservation soundness
   is proved for `checkExpr`, `checkStmt`/`checkStmts`, `checkSend` and their
   fold helpers, with `foldl_addViolation_preserves_violations` and
-  `linearDropped_mem_foldl` covering linear-drop violation accumulation. Full
-  checker soundness/completeness remains future work.
+  `linearDropped_mem_foldl` covering linear-drop violation accumulation.
+  Checker state invariants show `checkExpr`/`checkStmt`/`checkSend` preserve
+  contract and handler; `checkHandler` is factored into `handlerStart`,
+  `handlerAfterBody`, `handlerAfterSends` and `finalizeHandlerCheck` with
+  handler-level completeness for unknown roles, undeclared in/next states,
+  linear drops, send effects and undeclared send assets, lifted to
+  `checkContract` via `checkContract_rejects_handler_violation`. Full checker
+  soundness/completeness (branch linear balance and duplicate-binding
+  completeness, acceptance soundness) remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

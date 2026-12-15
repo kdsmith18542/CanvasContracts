@@ -1391,6 +1391,35 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+71. **Lean checker soundness: state invariants and handler-level completeness** - done:
+    - Factored `checkHandler` in `lean/CanvasCore/Checker.lean` into
+      `handlerStart`, `handlerAfterBody`, `handlerAfterSends` and
+      `finalizeHandlerCheck` with identical checker behavior.
+    - Added `lean/CanvasCore/Proofs.lean` state-invariant lemmas showing
+      `useOperand`, `checkStorageRead`, `checkExpr`, `checkStmt`, `checkStmts`,
+      `checkSend` and their list folds preserve checked contract and handler
+      (e.g. `checkStmt_contract`, `checkStmt_handler`, `checkSend_contract`,
+      `foldl_checkSend_handler`).
+    - Added handler-level completeness lemmas: `checkHandler_unknown_role`,
+      `checkHandler_undeclared_in_state`, `checkHandler_undeclared_next_state`,
+      `checkHandler_linear_dropped` (live linear ID after body+sends produces
+      `Violation.linearDropped`), `checkHandler_send_missing_effect` and
+      `checkHandler_send_undeclared_asset`, backed by send-fold lemmas
+      (`checkSend_missing_effect`, `foldl_checkSend_missing_effect`,
+      `checkSend_undeclared_asset`, `foldl_checkSend_undeclared_asset`).
+    - Lifted handler violations to contracts with
+      `checkContract_rejects_handler_violation` plus corollaries for
+      unknown-role, linear-drop and send-missing-effect violations.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: branch linear-balance and
+      duplicate-binding completeness, and acceptance soundness.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

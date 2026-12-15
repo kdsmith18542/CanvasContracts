@@ -1604,4 +1604,508 @@ theorem linearDropped_mem_foldl (ids : List Nat) (handlerName : String)
           _ (by simp [addViolation])
       · exact ih _ hmem
 
+/-! ## Checker state invariants and handler-level completeness -/
+
+theorem addViolation_contract (state : HandlerCheck) (violation : Violation) :
+    (addViolation state violation).contract = state.contract := rfl
+
+theorem addViolation_handler (state : HandlerCheck) (violation : Violation) :
+    (addViolation state violation).handler = state.handler := rfl
+
+theorem useOperand_contract (state : HandlerCheck) (operand : Operand) :
+    (useOperand state operand).contract = state.contract := by
+  cases operand with
+  | lit _ => rfl
+  | param index =>
+      simp only [useOperand]
+      split <;> rfl
+  | var id =>
+      simp only [useOperand]
+      split
+      · rfl
+      · split
+        · rfl
+        · split
+          · rfl
+          · split <;> rfl
+
+theorem useOperand_handler (state : HandlerCheck) (operand : Operand) :
+    (useOperand state operand).handler = state.handler := by
+  cases operand with
+  | lit _ => rfl
+  | param index =>
+      simp only [useOperand]
+      split <;> rfl
+  | var id =>
+      simp only [useOperand]
+      split
+      · rfl
+      · split
+        · rfl
+        · split
+          · rfl
+          · split <;> rfl
+
+theorem checkStorageRead_contract (state : HandlerCheck) (map : String)
+    (operand : Operand) :
+    (checkStorageRead state map operand).contract = state.contract := by
+  unfold checkStorageRead
+  split
+  · simp [useOperand_contract, addViolation_contract]
+  · split <;> simp [useOperand_contract, addViolation_contract]
+
+theorem checkStorageRead_handler (state : HandlerCheck) (map : String)
+    (operand : Operand) :
+    (checkStorageRead state map operand).handler = state.handler := by
+  unfold checkStorageRead
+  split
+  · simp [useOperand_handler, addViolation_handler]
+  · split <;> simp [useOperand_handler, addViolation_handler]
+
+theorem checkExpr_contract (state : HandlerCheck) (expr : ExprKind) :
+    (checkExpr state expr).contract = state.contract := by
+  cases expr with
+  | const _ | callerAddress | contractId | blockHeight | payment => rfl
+  | param index =>
+      simp only [checkExpr]
+      split <;> simp [addViolation_contract]
+  | now =>
+      simp only [checkExpr]
+      split <;> simp [addViolation_contract]
+  | checkedBinOp _ left right | compare _ left right
+  | logicalAnd left right | logicalOr left right =>
+      simp only [checkExpr]
+      rw [useOperand_contract, useOperand_contract]
+  | not operand | hashSha256 operand =>
+      simp only [checkExpr]
+      exact useOperand_contract state operand
+  | verifySignature message signature publicKey =>
+      simp only [checkExpr]
+      rw [useOperand_contract, useOperand_contract, useOperand_contract]
+  | storageGet map key =>
+      simp only [checkExpr]
+      exact checkStorageRead_contract state map key
+  | storageTake map key amount =>
+      simp only [checkExpr]
+      rw [useOperand_contract, checkStorageRead_contract]
+  | assetMint asset cap amount =>
+      simp only [checkExpr]
+      split <;> split <;>
+        simp [useOperand_contract, addViolation_contract]
+  | assetMerge asset left right =>
+      simp only [checkExpr]
+      split <;> simp [useOperand_contract, addViolation_contract]
+  | assetBurn asset cap value =>
+      simp only [checkExpr]
+      split <;> split <;>
+        simp [useOperand_contract, addViolation_contract]
+
+theorem checkExpr_handler (state : HandlerCheck) (expr : ExprKind) :
+    (checkExpr state expr).handler = state.handler := by
+  cases expr with
+  | const _ | callerAddress | contractId | blockHeight | payment => rfl
+  | param index =>
+      simp only [checkExpr]
+      split <;> simp [addViolation_handler]
+  | now =>
+      simp only [checkExpr]
+      split <;> simp [addViolation_handler]
+  | checkedBinOp _ left right | compare _ left right
+  | logicalAnd left right | logicalOr left right =>
+      simp only [checkExpr]
+      rw [useOperand_handler, useOperand_handler]
+  | not operand | hashSha256 operand =>
+      simp only [checkExpr]
+      exact useOperand_handler state operand
+  | verifySignature message signature publicKey =>
+      simp only [checkExpr]
+      rw [useOperand_handler, useOperand_handler, useOperand_handler]
+  | storageGet map key =>
+      simp only [checkExpr]
+      exact checkStorageRead_handler state map key
+  | storageTake map key amount =>
+      simp only [checkExpr]
+      rw [useOperand_handler, checkStorageRead_handler]
+  | assetMint asset cap amount =>
+      simp only [checkExpr]
+      split <;> split <;>
+        simp [useOperand_handler, addViolation_handler]
+  | assetMerge asset left right =>
+      simp only [checkExpr]
+      split <;> simp [useOperand_handler, addViolation_handler]
+  | assetBurn asset cap value =>
+      simp only [checkExpr]
+      split <;> split <;>
+        simp [useOperand_handler, addViolation_handler]
+
+theorem foldl_useOperand_contract (operands : List Operand) (state : HandlerCheck) :
+    (operands.foldl useOperand state).contract = state.contract := by
+  induction operands generalizing state with
+  | nil => rfl
+  | cons op rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, useOperand_contract]
+
+theorem foldl_useOperand_handler (operands : List Operand) (state : HandlerCheck) :
+    (operands.foldl useOperand state).handler = state.handler := by
+  induction operands generalizing state with
+  | nil => rfl
+  | cons op rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, useOperand_handler]
+
+theorem checkStmt_contract (state : HandlerCheck) (stmt : Stmt) :
+    (checkStmt state stmt).contract = state.contract := by
+  cases stmt with
+  | bind result linear expr =>
+      simp only [checkStmt]
+      split
+      · simp [addViolation_contract, checkExpr_contract]
+      · split <;> simp [checkExpr_contract]
+  | putStorage map key value =>
+      simp only [checkStmt]
+      split
+      · simp [useOperand_contract, addViolation_contract]
+      · split <;> simp [useOperand_contract, addViolation_contract]
+  | setState target =>
+      simp only [checkStmt]
+      split <;> simp [addViolation_contract]
+  | emit event data =>
+      simp only [checkStmt]
+      split
+      · simp [foldl_useOperand_contract]
+      · simp [foldl_useOperand_contract, addViolation_contract]
+  | revert reason => simp [checkStmt]
+  | ite condition thenBody elseBody =>
+      simp only [checkStmt]
+      exact useOperand_contract state condition
+
+theorem checkStmt_handler (state : HandlerCheck) (stmt : Stmt) :
+    (checkStmt state stmt).handler = state.handler := by
+  cases stmt with
+  | bind result linear expr =>
+      simp only [checkStmt]
+      split
+      · simp [addViolation_handler, checkExpr_handler]
+      · split <;> simp [checkExpr_handler]
+  | putStorage map key value =>
+      simp only [checkStmt]
+      split
+      · simp [useOperand_handler, addViolation_handler]
+      · split <;> simp [useOperand_handler, addViolation_handler]
+  | setState target =>
+      simp only [checkStmt]
+      split <;> simp [addViolation_handler]
+  | emit event data =>
+      simp only [checkStmt]
+      split
+      · simp [foldl_useOperand_handler]
+      · simp [foldl_useOperand_handler, addViolation_handler]
+  | revert reason => simp [checkStmt]
+  | ite condition thenBody elseBody =>
+      simp only [checkStmt]
+      exact useOperand_handler state condition
+
+theorem checkStmts_contract (stmts : List Stmt) (state : HandlerCheck) :
+    (checkStmts stmts state).contract = state.contract := by
+  induction stmts generalizing state with
+  | nil => simp [checkStmts]
+  | cons stmt rest ih =>
+      simp only [checkStmts]
+      rw [ih, checkStmt_contract]
+
+theorem checkStmts_handler (stmts : List Stmt) (state : HandlerCheck) :
+    (checkStmts stmts state).handler = state.handler := by
+  induction stmts generalizing state with
+  | nil => simp [checkStmts]
+  | cons stmt rest ih =>
+      simp only [checkStmts]
+      rw [ih, checkStmt_handler]
+
+theorem foldl_checkStmt_contract (stmts : List Stmt) (state : HandlerCheck) :
+    (stmts.foldl checkStmt state).contract = state.contract := by
+  induction stmts generalizing state with
+  | nil => rfl
+  | cons stmt rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, checkStmt_contract]
+
+theorem foldl_checkStmt_handler (stmts : List Stmt) (state : HandlerCheck) :
+    (stmts.foldl checkStmt state).handler = state.handler := by
+  induction stmts generalizing state with
+  | nil => rfl
+  | cons stmt rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, checkStmt_handler]
+
+theorem checkSend_contract (state : HandlerCheck) (send : SendMessage) :
+    (checkSend state send).contract = state.contract := by
+  unfold checkSend
+  cases hval : send.value with
+  | none =>
+      simp only [hval, useOperand_contract]
+      split <;> simp [addViolation_contract]
+  | some transfer =>
+      simp only [hval]
+      rw [useOperand_contract]
+      split
+      · split <;> simp [useOperand_contract, addViolation_contract]
+      · split <;> simp [useOperand_contract, addViolation_contract]
+
+theorem checkSend_handler (state : HandlerCheck) (send : SendMessage) :
+    (checkSend state send).handler = state.handler := by
+  unfold checkSend
+  cases hval : send.value with
+  | none =>
+      simp only [hval, useOperand_handler]
+      split <;> simp [addViolation_handler]
+  | some transfer =>
+      simp only [hval]
+      rw [useOperand_handler]
+      split
+      · split <;> simp [useOperand_handler, addViolation_handler]
+      · split <;> simp [useOperand_handler, addViolation_handler]
+
+theorem foldl_checkSend_contract (sends : List SendMessage) (state : HandlerCheck) :
+    (sends.foldl checkSend state).contract = state.contract := by
+  induction sends generalizing state with
+  | nil => rfl
+  | cons send rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, checkSend_contract]
+
+theorem foldl_checkSend_handler (sends : List SendMessage) (state : HandlerCheck) :
+    (sends.foldl checkSend state).handler = state.handler := by
+  induction sends generalizing state with
+  | nil => rfl
+  | cons send rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih, checkSend_handler]
+
+theorem checkSend_missing_effect (state : HandlerCheck) (send : SendMessage)
+    (huse : usesSend state.handler send.route = false) :
+    Violation.missingEffect state.handler.name s!"send({send.route})" ∈
+      (checkSend state send).violations := by
+  unfold checkSend
+  cases hval : send.value with
+  | none =>
+      simp only [hval, huse, Bool.not_false, ite_true]
+      apply useOperand_preserves_violations
+      simp [addViolation]
+  | some transfer =>
+      simp only [hval, huse, Bool.not_false, ite_true]
+      apply useOperand_preserves_violations
+      split
+      · apply useOperand_preserves_violations
+        simp [addViolation]
+      · apply mem_addViolation
+        apply useOperand_preserves_violations
+        simp [addViolation]
+
+theorem checkSend_undeclared_asset (state : HandlerCheck) (send : SendMessage)
+    (transfer : AssetTransfer) (hval : send.value = some transfer)
+    (hdecl : isDeclaredAsset state.contract transfer.asset = false) :
+    Violation.undeclaredAsset state.handler.name transfer.asset ∈
+      (checkSend state send).violations := by
+  unfold checkSend
+  simp only [hval, hdecl]
+  apply useOperand_preserves_violations
+  simp [addViolation]
+
+theorem foldl_checkSend_missing_effect (sends : List SendMessage) (state : HandlerCheck)
+    (send : SendMessage) (hmem : send ∈ sends)
+    (huse : usesSend state.handler send.route = false) :
+    Violation.missingEffect state.handler.name s!"send({send.route})" ∈
+      (sends.foldl checkSend state).violations := by
+  induction sends generalizing state with
+  | nil => simp at hmem
+  | cons head rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hmem with rfl | htail
+      · exact foldl_checkSend_preserves_violations rest _ _
+          (checkSend_missing_effect state send huse)
+      · have huse' : usesSend (checkSend state head).handler send.route = false := by
+          rw [checkSend_handler]; exact huse
+        simpa [checkSend_handler] using ih (checkSend state head) htail huse'
+
+theorem foldl_checkSend_undeclared_asset (sends : List SendMessage) (state : HandlerCheck)
+    (send : SendMessage) (transfer : AssetTransfer) (hmem : send ∈ sends)
+    (hval : send.value = some transfer)
+    (hdecl : isDeclaredAsset state.contract transfer.asset = false) :
+    Violation.undeclaredAsset state.handler.name transfer.asset ∈
+      (sends.foldl checkSend state).violations := by
+  induction sends generalizing state with
+  | nil => simp at hmem
+  | cons head rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hmem with rfl | htail
+      · exact foldl_checkSend_preserves_violations rest _ _
+          (checkSend_undeclared_asset state send transfer hval hdecl)
+      · have hdecl' : isDeclaredAsset (checkSend state head).contract transfer.asset = false := by
+          rw [checkSend_contract]; exact hdecl
+        simpa [checkSend_handler, checkSend_contract] using
+          ih (checkSend state head) htail hdecl'
+
+theorem foldl_addDuplicateBinding_preserves_violations (ids : List Nat) (handlerName : String)
+    (state : HandlerCheck) (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (ids.foldl (fun state id => addViolation state (.duplicateBinding handlerName id))
+      state).violations := by
+  induction ids generalizing state with
+  | nil => exact hv
+  | cons id rest ih =>
+      simp only [List.foldl_cons]
+      exact ih _ (mem_addViolation state _ v hv)
+
+theorem finalizeHandlerCheck_preserves_violations (handler : Handler)
+    (afterSends : HandlerCheck) (v : Violation)
+    (hv : v ∈ afterSends.violations) :
+    v ∈ (finalizeHandlerCheck handler afterSends).violations := by
+  unfold finalizeHandlerCheck
+  dsimp only
+  apply foldl_addDuplicateBinding_preserves_violations
+  apply foldl_addViolation_preserves_violations
+  exact hv
+
+theorem checkHandler_of_finalize_mem (contract : CoreContract) (handler : Handler)
+    (v : Violation)
+    (hv : v ∈ (finalizeHandlerCheck handler (handlerAfterSends contract handler)).violations) :
+    v ∈ checkHandler contract handler := by
+  simpa [checkHandler, List.mem_reverse] using hv
+
+theorem checkHandler_of_start_violation (contract : CoreContract) (handler : Handler)
+    (v : Violation) (hv : v ∈ (handlerStart contract handler).violations) :
+    v ∈ checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  apply finalizeHandlerCheck_preserves_violations
+  simp only [handlerAfterSends, handlerAfterBody]
+  exact foldl_checkSend_preserves_violations _ _ _
+    (foldl_checkStmt_preserves_violations _ _ _ hv)
+
+theorem handlerAfterBody_contract (contract : CoreContract) (handler : Handler) :
+    (handlerAfterBody contract handler).contract = contract := by
+  unfold handlerAfterBody
+  rw [foldl_checkStmt_contract]
+  simp [handlerStart]
+
+theorem handlerAfterBody_handler (contract : CoreContract) (handler : Handler) :
+    (handlerAfterBody contract handler).handler = handler := by
+  unfold handlerAfterBody
+  rw [foldl_checkStmt_handler]
+  simp [handlerStart]
+
+theorem handlerStart_unknown_role (contract : CoreContract) (handler : Handler)
+    (role : String) (hby : handler.«by» = .role role)
+    (hdecl : isDeclaredRole contract role = false) :
+    Violation.unknownRole handler.name role ∈ (handlerStart contract handler).violations := by
+  unfold handlerStart
+  simp [hby, hdecl]
+
+theorem handlerStart_undeclared_in_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hin : handler.inState = some state)
+    (hdecl : isDeclaredState contract state = false) :
+    Violation.undeclaredState handler.name state ∈
+      (handlerStart contract handler).violations := by
+  unfold handlerStart
+  simp [hin, hdecl]
+
+theorem handlerStart_undeclared_next_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hnext : handler.nextState = some state)
+    (hdecl : isDeclaredState contract state = false) :
+    Violation.undeclaredState handler.name state ∈
+      (handlerStart contract handler).violations := by
+  unfold handlerStart
+  simp [hnext, hdecl]
+
+theorem checkHandler_unknown_role (contract : CoreContract) (handler : Handler)
+    (role : String) (hby : handler.«by» = .role role)
+    (hdecl : isDeclaredRole contract role = false) :
+    Violation.unknownRole handler.name role ∈ checkHandler contract handler :=
+  checkHandler_of_start_violation contract handler _
+    (handlerStart_unknown_role contract handler role hby hdecl)
+
+theorem checkHandler_undeclared_in_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hin : handler.inState = some state)
+    (hdecl : isDeclaredState contract state = false) :
+    Violation.undeclaredState handler.name state ∈ checkHandler contract handler :=
+  checkHandler_of_start_violation contract handler _
+    (handlerStart_undeclared_in_state contract handler state hin hdecl)
+
+theorem checkHandler_undeclared_next_state (contract : CoreContract) (handler : Handler)
+    (state : String) (hnext : handler.nextState = some state)
+    (hdecl : isDeclaredState contract state = false) :
+    Violation.undeclaredState handler.name state ∈ checkHandler contract handler :=
+  checkHandler_of_start_violation contract handler _
+    (handlerStart_undeclared_next_state contract handler state hnext hdecl)
+
+theorem checkHandler_linear_dropped (contract : CoreContract) (handler : Handler) (id : Nat)
+    (hlive : id ∈ (handlerAfterSends contract handler).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  unfold finalizeHandlerCheck
+  dsimp only
+  apply foldl_addDuplicateBinding_preserves_violations
+  exact linearDropped_mem_foldl _ _ _ _ hlive
+
+theorem checkHandler_send_missing_effect (contract : CoreContract) (handler : Handler)
+    (send : SendMessage) (hmem : send ∈ handler.sends)
+    (huse : usesSend handler send.route = false) :
+    Violation.missingEffect handler.name s!"send({send.route})" ∈
+      checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  apply finalizeHandlerCheck_preserves_violations
+  have huse' : usesSend (handlerAfterBody contract handler).handler send.route = false := by
+    rw [handlerAfterBody_handler]; exact huse
+  have hfold := foldl_checkSend_missing_effect handler.sends
+    (handlerAfterBody contract handler) send hmem huse'
+  unfold handlerAfterSends
+  simpa [handlerAfterBody_handler] using hfold
+
+theorem checkHandler_send_undeclared_asset (contract : CoreContract) (handler : Handler)
+    (send : SendMessage) (transfer : AssetTransfer) (hmem : send ∈ handler.sends)
+    (hval : send.value = some transfer)
+    (hdecl : isDeclaredAsset contract transfer.asset = false) :
+    Violation.undeclaredAsset handler.name transfer.asset ∈ checkHandler contract handler := by
+  apply checkHandler_of_finalize_mem
+  apply finalizeHandlerCheck_preserves_violations
+  have hdecl' : isDeclaredAsset (handlerAfterBody contract handler).contract transfer.asset = false := by
+    rw [handlerAfterBody_contract]; exact hdecl
+  have hfold := foldl_checkSend_undeclared_asset handler.sends
+    (handlerAfterBody contract handler) send transfer hmem hval hdecl'
+  unfold handlerAfterSends
+  simpa [handlerAfterBody_handler] using hfold
+
+theorem checkContract_rejects_handler_violation (contract : CoreContract) (handler : Handler)
+    (v : Violation) (hmem : handler ∈ contract.handlers)
+    (hv : v ∈ checkHandler contract handler) :
+    v ∈ checkContract contract := by
+  have hfold : v ∈ contract.handlers.foldl
+      (fun acc handler => acc ++ checkHandler contract handler) [] := by
+    apply mem_foldl_append_of_mem (acc := [])
+    exact Or.inr ⟨handler, hmem, hv⟩
+  unfold checkContract
+  simp only [List.mem_append]
+  exact Or.inr hfold
+
+theorem checkContract_rejects_handler_unknown_role (contract : CoreContract)
+    (handler : Handler) (role : String) (hmem : handler ∈ contract.handlers)
+    (hby : handler.«by» = .role role) (hdecl : isDeclaredRole contract role = false) :
+    Violation.unknownRole handler.name role ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_unknown_role contract handler role hby hdecl)
+
+theorem checkContract_rejects_handler_linear_dropped (contract : CoreContract)
+    (handler : Handler) (id : Nat) (hmem : handler ∈ contract.handlers)
+    (hlive : id ∈ (handlerAfterSends contract handler).linearLive) :
+    Violation.linearDropped handler.name id ∈ checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_linear_dropped contract handler id hlive)
+
+theorem checkContract_rejects_handler_send_missing_effect (contract : CoreContract)
+    (handler : Handler) (send : SendMessage) (hmem : handler ∈ contract.handlers)
+    (hsend : send ∈ handler.sends) (huse : usesSend handler send.route = false) :
+    Violation.missingEffect handler.name s!"send({send.route})" ∈
+      checkContract contract :=
+  checkContract_rejects_handler_violation contract handler _ hmem
+    (checkHandler_send_missing_effect contract handler send hsend huse)
+
 end CanvasCore
