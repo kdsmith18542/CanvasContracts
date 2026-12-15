@@ -84,6 +84,9 @@ reviewer.
 | `HashSha256` | `bind vN = HashSha256 { input }` with `CoreType::Bytes`; `input` is a string property (hashed as UTF-8) or a connected bytes/text/address value. A note records that CoreIR returns the 32-byte digest in `Bytes` while `GraphExecutor` returns the same digest as a lowercase hex string. Missing inputs, non-string properties and connected non-bytes/text values (for example `u128`) are refused |
 | `VerifySignature` | `bind vN = VerifySignature { message, signature, public_key }` with `CoreType::Bool`; `message` is a UTF-8 string property (or empty bytes when absent) or a connected bytes/text/address value (such as `DecodeProof.address`), and `signature`/`public_key` are hex-decoded string properties (or empty bytes when absent) or connected `bytes` values. Invalid hex, wrong property types and connected non-`bytes` signature/public-key values are refused. A note records the Ed25519 lowering and that malformed signature/key bytes verify as false. The result port is value-producing and feeds `If` conditions/`GraphResult` |
 | `DecodeProof` | constant string `proof_json` property parsed by the shared `proof::parse_dormancy_proof_node` parser and folded into three `ExprKind::Const` binds: `chain_id` and `address` as `CoreType::Text`, `dormant_since_block` as `CoreType::UInt { bits: 128 }`; the node flows through `flow_out` and records a note that runtime proof JSON decoding needs a BaaLS host function. Connected `proof_json` inputs, missing/non-string properties and invalid DormancyProof JSON are refused |
+| `CalculateDormancyScore` | six checked `u128` `CheckedBinOp` binds for `(age_score * 4 + liquidity_score * 3 + governance_score * 3) / 10` with fixed 4/3/3 weights and defaults `80`/`70`/`60` for missing inputs; inputs resolve from non-negative integer properties or connected `u128` values and the `dormancy_score` port is `CoreType::UInt { bits: 128 }`. Notes record the legacy `u64` overflow difference and fixed weights |
+| `NormalizeDeadCoinRisk` | constant integer `raw_score` property (or default `50`) folded at compile time into two `ExprKind::Const` binds: `normalized_score` (`raw.min(100)`) as `CoreType::UInt { bits: 128 }` and `risk_label` (`>80` `"Abandoned"`, `>50` `"Dormant"`, else `"Active"`) as `CoreType::Text`. Connected/dynamic `raw_score` inputs and invalid properties are refused (CoreIR v1 cannot yield clamped score/label values from a branch) |
+| `EmitDormancyOracleResult` | `Stmt::Emit { event: "DormancyOracleResult", data: [] }` plus `Effect::Emit("DormancyOracleResult")`; the `token` value port mirrors the `token_address` text/address input or default `"0x0"` and is typed `CoreType::Text`. The legacy score/label/proof_hash inputs are not included in the empty event payload; non-text token inputs are refused |
 | `EmitEvent` | `Stmt::Emit { event: <constant identifier>, data: [] }` plus `Effect::Emit(event)` (and the constant event name as the `event_name` value port); a note records that `GraphExecutor` emits an empty payload. Connected/dynamic or non-identifier `event_name` inputs, connected `event_data` and non-empty/non-object `event_data` properties are refused |
 | `Revert` | `Stmt::Revert { reason: <constant string> }`; subsequent flow is unreachable and not lowered, with a note. Connected/dynamic `reason` inputs and missing/non-string `reason` properties are refused |
 | `CallContract` | value-less `SendMessage { route: <constant method identifier>, recipient: <contract_address>, value: None }` plus `Effect::Send(route)`; `contract_address` comes from a string property or a connected text/address value. Connected/non-identifier/dynamic methods, connected `arguments`, non-empty `arguments` properties (CoreIR `SendMessage` has no payload field) and nodes inside dynamic branches are refused. The `success`/`output` ports are not produced, and legacy `GraphExecutor` refuses local call execution |
@@ -117,6 +120,14 @@ reviewer.
   time into `chain_id`/`address` text constants and a `dormant_since_block`
   `u128` constant; connected proof JSON and malformed/missing proof fields are
   refused rather than deferred to a missing host function.
+- Local Resurgence nodes lower without new BaaLS host functions:
+  `CalculateDormancyScore` becomes checked weighted arithmetic (defaults
+  80/70/60, fixed 4/3/3 weights), `NormalizeDeadCoinRisk` folds a constant or
+  default `raw_score` into `normalized_score`/`risk_label` constants, and
+  `EmitDormancyOracleResult` emits the empty `DormancyOracleResult` event and
+  exposes its `token` text output (default `"0x0"`). Connected/dynamic
+  `raw_score` is refused; network/external Resurgence nodes still need host
+  functions.
 - Event nodes lower to `Stmt::Emit` with an empty payload and an `Emit`
   effect; revert nodes lower to `Stmt::Revert` and stop flow (later flow nodes
   are skipped). Notes record both decisions. Event payloads are not modeled by
@@ -133,12 +144,23 @@ reviewer.
 
 `lower_graph` returns `GraphLoweringError` naming the node and limitation for:
 
-- **Unsupported node types**: ChronoNode, Resurgence, etc. They need CoreIR
-  operations and BaaLS host functions that do not exist yet (external data
-  nodes). `DecodeProof` with a constant `proof_json` property and
-  `VerifySignature` are supported; connected/dynamic or invalid proof JSON is
-  refused. `DormancyOracle` now lowers completely (constant `DecodeProof`,
+- **Unsupported node types**: ChronoNode nodes and network/external Resurgence
+  nodes (`CheckTokenAge`, `CheckTokenActivityWindow`,
+  `CheckLiquidityDormancy`, `CheckGovernanceDormancy`,
+  `GenerateDormancyProof`) still need CoreIR operations and BaaLS host
+  functions that do not exist yet. `DecodeProof` with a constant `proof_json`
+  property, `VerifySignature`, the local Resurgence nodes
+  (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`,
+  `EmitDormancyOracleResult`) are supported; connected/dynamic proof JSON is
+  refused. `DormancyOracle` lowers completely (constant `DecodeProof`,
   `VerifySignature`, dynamic `If`) and migrates to CCL.
+- **Dynamic Resurgence inputs**: `CalculateDormancyScore` input ports must be
+  non-negative integer properties or connected `u128` values (non-integer
+  properties and connected values of other types are refused);
+  `NormalizeDeadCoinRisk` refuses connected/dynamic `raw_score` values because
+  the clamped score and label branch cannot yield a value in CoreIR v1; and
+  `EmitDormancyOracleResult` only accepts a text/address or string-property
+  `token_address` (default `"0x0"`).
 - **Non-boolean run-time `If` conditions** (a connected `condition` whose
   CoreIR type is not `bool`, e.g. an `Add` result), **branch-specific nodes
   after a shared merge**, and **branch value outputs used by a node outside
@@ -237,11 +259,18 @@ digest comparison), `DecodeProof` graphs with constant proof JSON (text outputs
 written to storage and `dormant_since_block` feeding arithmetic, with exact
 `Const` bind shape checks), `DormancyOracle` end to end (GraphExecutor vs
 interpreter fidelity, exact `VerifySignature` bind shape, valid signature takes
-the write branch and tampered signatures skip it), and refusal cases for every
-limitation above including non-boolean logic inputs, logic nodes inside dynamic
-branches, legacy system-access property overrides, dynamic/event-payload/revert
-inputs, missing/non-hashable hash inputs, invalid/connected `DecodeProof` proof
-JSON and invalid hex/wrong-typed `VerifySignature` inputs.
+the write branch and tampered signatures skip it), local Resurgence graphs
+(`CalculateDormancyScore` defaults and connected inputs with exact
+`CheckedBinOp` shape, `NormalizeDeadCoinRisk` clamp thresholds/labels/default
+and exact `Const` shape, `EmitDormancyOracleResult` empty event and default or
+`DecodeProof`-derived token output with event/storage fidelity and WASM
+compilation), and refusal cases for every limitation above including
+non-boolean logic inputs, logic nodes inside dynamic branches, legacy
+system-access property overrides, dynamic/event-payload/revert inputs,
+missing/non-hashable hash inputs, invalid/connected `DecodeProof` proof JSON,
+invalid hex/wrong-typed `VerifySignature` inputs, non-`u128`
+`CalculateDormancyScore` inputs, connected/invalid `raw_score` and non-text
+`EmitDormancyOracleResult` tokens.
 
 Message nodes cannot be compared against `GraphExecutor` because legacy
 `CallContract`/`TransferValue` refuse local execution and `GetSender` falls
@@ -288,10 +317,13 @@ migrated contract's canonical CBOR. It also checks the refusal reason for
   `TransferValue`, since `baals-wasm-v1` has no send host function) fail the
   build with a back-end reason instead of falling back. Retiring the legacy
   path waits for the remaining nodes and back-end features.
-- Converting the remaining nodes (external Chrono/Resurgence nodes and dynamic
-  `DecodeProof`) comes with the back-end and library work; those graphs are
-  refused by both `lower_graph` and `graph_to_ccl` with
-  reasons. Dynamic branches with shared non-`End` tails, branch-local value
+- Converting the remaining nodes (ChronoNode nodes, network/external Resurgence
+  nodes and dynamic `DecodeProof`) comes with the back-end and library work;
+  those graphs are refused by both `lower_graph` and `graph_to_ccl` with
+  reasons. Local Resurgence nodes (`CalculateDormancyScore`, constant/default
+  `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) now lower to CoreIR
+  arithmetic, constants and the empty `DormancyOracleResult` event. Dynamic
+  branches with shared non-`End` tails, branch-local value
   nodes (under a shared-tail result or with conditional branch-local
   `GraphResult` events) now lower, and connected dynamic text write keys work
   for scalar storage maps. Constant `DecodeProof` graphs lower to CoreIR

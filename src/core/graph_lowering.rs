@@ -11,6 +11,8 @@
 //! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
 //! `GetBlockHeight`, `GetBlockTimestamp`, `HashSha256`, `VerifySignature`,
 //! `DecodeProof` (constant `proof_json` property folded at compile time),
+//! `CalculateDormancyScore`, `NormalizeDeadCoinRisk` (constant/default
+//! `raw_score` folded at compile time), `EmitDormancyOracleResult`,
 //! `EmitEvent`, `Revert`, `CallContract` and `TransferValue`. The whole graph
 //! becomes one handler
 //! `main` with `by anyone`, no parameters and no typestate:
@@ -37,10 +39,11 @@
 //! Branch-local value-producing nodes lower when their values do not escape
 //! the branch (with a shared-tail result or conditional branch-local
 //! `GraphResult` events). Anything else (mixed storage value types,
-//! non-boolean conditions, negative integers, ChronoNode/Resurgence nodes,
-//! invalid `DecodeProof`/`VerifySignature` inputs, repeated amount writes to
-//! one key, reads of unwritten keys) is refused with a message naming the node
-//! and the reason.
+//! non-boolean conditions, negative integers, ChronoNode nodes, network
+//! Resurgence nodes, dynamic `raw_score` for `NormalizeDeadCoinRisk`, invalid
+//! `DecodeProof`/`VerifySignature` inputs, repeated amount writes to one key,
+//! reads of unwritten keys) is refused with a message naming the node and the
+//! reason.
 
 use super::{
     AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, Effect,
@@ -79,6 +82,9 @@ const SUPPORTED_NODES: &[&str] = &[
     "HashSha256",
     "VerifySignature",
     "DecodeProof",
+    "CalculateDormancyScore",
+    "NormalizeDeadCoinRisk",
+    "EmitDormancyOracleResult",
     "EmitEvent",
     "Revert",
     "CallContract",
@@ -910,6 +916,137 @@ impl Lowerer<'_> {
                     node.id
                 ));
             }
+            "CalculateDormancyScore" => {
+                let age = self.resolve_int_input_or_default(node, "age_score", 80)?;
+                let liquidity = self.resolve_int_input_or_default(node, "liquidity_score", 70)?;
+                let governance = self.resolve_int_input_or_default(node, "governance_score", 60)?;
+                let age_weighted = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Mul,
+                        left: age,
+                        right: Operand::Lit(Literal::UInt(4)),
+                    },
+                );
+                let liquidity_weighted = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Mul,
+                        left: liquidity,
+                        right: Operand::Lit(Literal::UInt(3)),
+                    },
+                );
+                let governance_weighted = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Mul,
+                        left: governance,
+                        right: Operand::Lit(Literal::UInt(3)),
+                    },
+                );
+                let age_liquidity = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: age_weighted,
+                        right: liquidity_weighted,
+                    },
+                );
+                let weighted_total = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: age_liquidity,
+                        right: governance_weighted,
+                    },
+                );
+                let score = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Div,
+                        left: weighted_total,
+                        right: Operand::Lit(Literal::UInt(10)),
+                    },
+                );
+                self.values
+                    .insert((node.id, "dormancy_score".to_string()), score);
+                self.value_types.insert(
+                    (node.id, "dormancy_score".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "CalculateDormancyScore node `{}` lowered to checked u128 weighted arithmetic `(age_score * 4 + liquidity_score * 3 + governance_score * 3) / 10` with defaults 80/70/60 for missing inputs and fixed 4/3/3 weights (legacy u64 overflow semantics are not preserved)",
+                    node.id
+                ));
+            }
+            "NormalizeDeadCoinRisk" => {
+                if let Some(conn) = self.incoming(node.id, "raw_score") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `raw_score` is connected to node `{}` output `{}`; only a constant integer `raw_score` property (or the default 50) is supported at compile time because CoreIR v1 cannot yield dynamic clamped score/label values from a branch",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                let raw = match node.properties.get("raw_score") {
+                    Some(property) => {
+                        parse_uint_property_value(property, &format!("{label}: input `raw_score`"))?
+                    }
+                    None => 50,
+                };
+                let normalized = raw.min(100);
+                let risk_label = if normalized > 80 {
+                    "Abandoned"
+                } else if normalized > 50 {
+                    "Dormant"
+                } else {
+                    "Active"
+                };
+                let normalized_operand = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::UInt(normalized),
+                    },
+                );
+                let label_operand = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::Text(risk_label.to_string()),
+                    },
+                );
+                self.values.insert(
+                    (node.id, "normalized_score".to_string()),
+                    normalized_operand,
+                );
+                self.value_types.insert(
+                    (node.id, "normalized_score".to_string()),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.values
+                    .insert((node.id, "risk_label".to_string()), label_operand);
+                self.value_types
+                    .insert((node.id, "risk_label".to_string()), CoreType::Text);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "NormalizeDeadCoinRisk node `{}` folded constant `raw_score` {raw} at compile time to normalized_score {normalized} and risk_label `{risk_label}`; connected/dynamic `raw_score` inputs are refused",
+                    node.id
+                ));
+            }
+            "EmitDormancyOracleResult" => {
+                let token = self.resolve_text_input_or_default(node, "token_address", "0x0")?;
+                self.statements.push(Stmt::Emit {
+                    event: "DormancyOracleResult".to_string(),
+                    data: Vec::new(),
+                });
+                self.add_effect(Effect::Emit("DormancyOracleResult".to_string()));
+                self.values.insert((node.id, "token".to_string()), token);
+                self.value_types
+                    .insert((node.id, "token".to_string()), CoreType::Text);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "EmitDormancyOracleResult node `{}` lowered to Stmt::Emit `DormancyOracleResult` with an empty payload matching GraphExecutor; its `token` output mirrors `token_address` (default `0x0`) and score/label/proof_hash inputs are not in the event payload",
+                    node.id
+                ));
+            }
             "EmitEvent" => {
                 if let Some(conn) = self.incoming(node.id, "event_name") {
                     return Err(GraphLoweringError::new(format!(
@@ -1132,6 +1269,18 @@ impl Lowerer<'_> {
             ))
         })?;
         parse_uint_property(property, &format!("{label}: input `{port}`"))
+    }
+
+    fn resolve_int_input_or_default(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+        default: u128,
+    ) -> Result<Operand, GraphLoweringError> {
+        if self.incoming(node.id, port).is_some() || node.properties.contains_key(port) {
+            return self.resolve_int_input(node, port);
+        }
+        Ok(Operand::Lit(Literal::UInt(default)))
     }
 
     fn resolve_bool_input(
@@ -1368,6 +1517,18 @@ impl Lowerer<'_> {
         }
     }
 
+    fn resolve_text_input_or_default(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+        default: &str,
+    ) -> Result<Operand, GraphLoweringError> {
+        if self.incoming(node.id, port).is_some() || node.properties.contains_key(port) {
+            return self.resolve_text_input(node, port);
+        }
+        Ok(Operand::Lit(Literal::Text(default.to_string())))
+    }
+
     fn constant_key(&self, node: &GraphIRNode, label: &str) -> Result<String, GraphLoweringError> {
         if let Some(conn) = self.incoming(node.id, "key") {
             return Err(GraphLoweringError::new(format!(
@@ -1551,10 +1712,19 @@ fn parse_uint_property(
     value: &serde_json::Value,
     context: &str,
 ) -> Result<Operand, GraphLoweringError> {
+    Ok(Operand::Lit(Literal::UInt(parse_uint_property_value(
+        value, context,
+    )?)))
+}
+
+fn parse_uint_property_value(
+    value: &serde_json::Value,
+    context: &str,
+) -> Result<u128, GraphLoweringError> {
     match value {
         serde_json::Value::Number(number) => {
             if let Some(value) = number.as_u64() {
-                return Ok(Operand::Lit(Literal::UInt(value as u128)));
+                return Ok(value as u128);
             }
             if let Some(value) = number.as_i64() {
                 if value < 0 {
@@ -1562,7 +1732,7 @@ fn parse_uint_property(
                         "{context}: negative integer {value} is not supported (CoreIR v1 graph lowering uses u128 values)"
                     )));
                 }
-                return Ok(Operand::Lit(Literal::UInt(value as u128)));
+                return Ok(value as u128);
             }
             Err(GraphLoweringError::new(format!(
                 "{context}: number {number} must be a non-negative integer"

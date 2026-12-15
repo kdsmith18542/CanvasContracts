@@ -25,8 +25,9 @@ src/
                         (arithmetic, logic, storage, If,
                         GetSender/GetContractId/GetBlockHeight/
                         GetBlockTimestamp/HashSha256/VerifySignature/
-                        DecodeProof/EmitEvent/Revert/
-                        CallContract/TransferValue;
+                        DecodeProof/CalculateDormancyScore/
+                        NormalizeDeadCoinRisk/EmitDormancyOracleResult/
+                        EmitEvent/Revert/CallContract/TransferValue;
                         docs/reference/graph-migration.md), and the CoreIR→WASM
                         back end (wasm_backend.rs: WAT via `wat`, baals-wasm-v1,
                         multi-handler + typed params + typestate + storage subset)
@@ -148,8 +149,11 @@ signatures never satisfy `--trusted-signers`.
   descriptors `(ptr << 32) | len`; static bytes live in data segments after the
   scratch page. `DecodeProof` folds its constant `proof_json` property at
   compile time (dynamic proof JSON is refused). Nodes without a host function
-  (ChronoNode, Resurgence, CallContract, TransferValue, dynamic proof decoding)
-  validate/simulate but are refused by compiler/artifact build.
+  (ChronoNode/network Resurgence nodes, CallContract, TransferValue, dynamic
+  proof decoding) validate/simulate but are refused by compiler/artifact build;
+  local Resurgence nodes (`CalculateDormancyScore`, constant/default
+  `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower to CoreIR without
+  new host functions.
 - **Byte descriptors**: an AST expression is either an integer or, for
   byte-typed ports, a packed `(ptr << 32) | len` span. Empty bytes are `0`.
 - **Hashing**: canonical JSON sorts object keys recursively (`artifact::hash`);
@@ -353,6 +357,20 @@ signatures never satisfy `--trusted-signers`.
   through `flow_out`; connected `proof_json`, missing/non-string properties and
   malformed/missing proof fields are refused. Runtime proof JSON decoding still
   needs a BaaLS host function.
+- **Local Resurgence nodes**: graph lowering handles `CalculateDormancyScore`
+  as checked `u128` `CheckedBinOp` arithmetic for
+  `(age_score * 4 + liquidity_score * 3 + governance_score * 3) / 10` (fixed
+  4/3/3 weights, missing inputs default to 80/70/60, inputs are non-negative
+  integer properties or connected `u128` values, no `last_value`/`GraphResult`
+  because the legacy output port is `dormancy_score`); `NormalizeDeadCoinRisk`
+  as two `ExprKind::Const` binds for `normalized_score = raw.min(100)` and
+  `risk_label` (`>80` `"Abandoned"`, `>50` `"Dormant"`, else `"Active"`) using a
+  constant `raw_score` property or default `50` (connected/dynamic `raw_score`
+  is refused because CoreIR v1 has no value-producing branch); and
+  `EmitDormancyOracleResult` as an empty `DormancyOracleResult` event with
+  `Effect::Emit` and a `token` text output mirroring `token_address`
+  (default `"0x0"`). Remaining ChronoNode/network Resurgence nodes and dynamic
+  `DecodeProof` stay refused.
 - **Events and revert**: `Stmt::Revert { reason }` aborts the call atomically
   (`AbortReason::Reverted(reason)` / JSON `reverted`), discarding storage,
   state, events and sends; Rust/Lean interpreters, Lean checker, CCL
@@ -595,9 +613,12 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 
 ## Known Gaps (see plan.md)
 
-- ChronoNode, Resurgence and dynamic `DecodeProof` inputs still lack BaaLS
-  host functions, so graphs using them beyond the DormancyOracle template are
-  simulation-only.
+- ChronoNode nodes, network/external Resurgence nodes and dynamic `DecodeProof`
+  inputs still lack BaaLS host functions, so graphs using them are
+  simulation-only. Local Resurgence nodes (`CalculateDormancyScore`,
+  constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower
+  and build through the CoreIR back end; connected/dynamic `raw_score` is
+  refused.
 - The desktop AI panel runs the local rule-based `analyze_patterns` pre-audit
   (advisory, not part of the signed safety report); there is no external LLM
   integration.
@@ -612,7 +633,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   `Map<text, u128 | asset | text | address | bool | bytes>` storage, linear
   `StorageTake`/`AssetMerge` amount operations, `GetSender`/`GetContractId`/
   `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, `VerifySignature`,
-  constant `DecodeProof` folding, `EmitEvent`/`Revert`) and
+  constant `DecodeProof` folding, local Resurgence nodes
+  (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`,
+  `EmitDormancyOracleResult`), `EmitEvent`/`Revert`) and
   keeps the legacy graph → AST → WASM path for non-lowerable graphs
   (`mixed_storage`; `DormancyOracle` now lowers through CoreIR). Graphs that
   lower only to CoreIR forms the WASM back end
@@ -628,13 +651,14 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.
-- Remaining graph node families (ChronoNode/Resurgence nodes and dynamic
-  `DecodeProof`) are still refused by graph lowering (and lack BaaLS host
-  functions); non-`End` merges and branch-local value nodes (under a shared-tail
-  result or with conditional branch-local `GraphResult` events) lower, and
-  scalar `WriteStorage` accepts connected dynamic text keys. Constant
-  `DecodeProof` and `VerifySignature` graphs lower now (`DormancyOracle`
-  included); dynamic `proof_json` remains refused.
+- Remaining graph node families (ChronoNode nodes, network/external Resurgence
+  nodes and dynamic `DecodeProof`) are still refused by graph lowering (and
+  lack BaaLS host functions); non-`End` merges and branch-local value nodes
+  (under a shared-tail result or with conditional branch-local `GraphResult`
+  events) lower, and scalar `WriteStorage` accepts connected dynamic text keys.
+  Constant `DecodeProof`, `VerifySignature` and local Resurgence graphs lower
+  now (`DormancyOracle` included); dynamic `proof_json` and dynamic
+  `NormalizeDeadCoinRisk.raw_score` remain refused.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Deployment/monitoring are wired into CLI (`deployment plan` emits a local

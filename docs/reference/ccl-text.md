@@ -296,7 +296,7 @@ produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `state <- <State>` transitions, `()` unit literals and `int(N)` signed
 literals, pure handlers with empty `uses`, and the migrated arithmetic/
 storage/branching/message/logic/system/event/revert/hash/`DormancyOracle`
-fixtures).
+fixtures and local Resurgence node graphs).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: asset kind `vault`, send recipients that are

@@ -83,10 +83,10 @@ decoding needs a BaaLS host function and is refused at build time.
 | `CheckTokenAge` | Resurgence | 50 | ❌ (simulate only) | Time since last token activity |
 | `CheckTokenActivityWindow` | Resurgence | 100 | ❌ (simulate only) | Activity inside a time window |
 | `CheckLiquidityDormancy` | Resurgence | 100 | ❌ (simulate only) | Pool liquidity dormancy |
-| `CalculateDormancyScore` | Resurgence | 50 | ❌ (simulate only) | Weighted dormancy score |
-| `NormalizeDeadCoinRisk` | Resurgence | 30 | ❌ (simulate only) | Normalize risk score |
+| `CalculateDormancyScore` | Resurgence | 50 | ✅ | Weighted dormancy score `(age*4 + liquidity*3 + governance*3)/10` with defaults 80/70/60 (checked `u128` lowering) |
+| `NormalizeDeadCoinRisk` | Resurgence | 30 | ✅ (constant `raw_score`) | Normalize risk score; `raw_score` must be a constant property or default 50 (folded at compile time), connected/dynamic input is refused |
 | `GenerateDormancyProof` | Resurgence | 200 | ❌ (simulate only) | Assemble evidence manifest and hash |
-| `EmitDormancyOracleResult` | Resurgence | 30 | ❌ (simulate only) | Emit standardized oracle result |
+| `EmitDormancyOracleResult` | Resurgence | 30 | ✅ | Emit standardized `DormancyOracleResult` event (empty payload); `token` output mirrors `token_address` (default `0x0`) |
 
 ## `@canvas/governance` (1)
 

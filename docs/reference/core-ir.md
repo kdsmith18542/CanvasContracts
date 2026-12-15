@@ -18,14 +18,16 @@ it, and every back end translates it. The Rust implementation lives in
 > slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
 > `Map<text, u128 | text | bool>` storage, environment reads `GetSender`/
 > `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`,
-> `VerifySignature`, constant `DecodeProof`, `EmitEvent`, `Revert`,
-> `CallContract` and `TransferValue` messages; see
-> [`graph-migration.md`](graph-migration.md)) are implemented and tested.
-> `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
-> deterministic `core_ir` safety-report section, requires the Lean `core_cli`
-> checker (see below), and emits `contract.wasm` through the CoreIR WASM back
-> end (`src/core/wasm_backend.rs`, `baals-wasm-v1`). Still to come: converting
-> the remaining graph node types (ChronoNode/Resurgence nodes and dynamic
+> `VerifySignature`, constant `DecodeProof`, local Resurgence nodes
+> (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`,
+> `EmitDormancyOracleResult`), `EmitEvent`, `Revert`, `CallContract` and
+> `TransferValue` messages; see [`graph-migration.md`](graph-migration.md)) are
+> implemented and tested. `artifact build` emits canonical `core.cbor` for
+> lowerable graphs, records a deterministic `core_ir` safety-report section,
+> requires the Lean `core_cli` checker (see below), and emits `contract.wasm`
+> through the CoreIR WASM back end (`src/core/wasm_backend.rs`,
+> `baals-wasm-v1`). Still to come: converting the remaining graph node types
+> (ChronoNode nodes, network/external Resurgence nodes and dynamic
 > `DecodeProof`), extending the WASM back end to the rest of CoreIR (sends,
 > bounded-map `max_entries`, `AssetMint`, `AssetBurn`, `Payment`), and
 > retiring the legacy graph → AST → WASM fallback for non-lowerable graphs.

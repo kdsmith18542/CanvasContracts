@@ -3920,14 +3920,724 @@ fn hash_sha256_refuses_missing_and_non_hashable_inputs() {
     );
 }
 
+fn resurgence_storage_write_node(id: Uuid, key: &str) -> VisualNode {
+    flow_node(id, "WriteStorage")
+        .with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("key", "Key", ValueType::String).required(),
+            Port::new("value", "Value", ValueType::Any).required(),
+        ])
+        .with_property("key", serde_json::json!(key))
+}
+
+fn emit_dormancy_result_node(id: Uuid) -> VisualNode {
+    flow_node(id, "EmitDormancyOracleResult")
+        .with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("token_address", "Token Address", ValueType::String),
+            Port::new("dormancy_score", "Dormancy Score", ValueType::Integer),
+            Port::new("risk_label", "Risk Label", ValueType::String),
+            Port::new("proof_hash", "Proof Hash", ValueType::Bytes),
+        ])
+        .with_outputs(vec![
+            Port::new("flow_out", "Flow Out", ValueType::Flow),
+            Port::new("token", "Token", ValueType::String),
+        ])
+}
+
+fn end_node(id: Uuid) -> VisualNode {
+    VisualNode::new(id, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+        "flow_in",
+        "Flow In",
+        ValueType::Flow,
+    )
+    .required()])
+}
+
 #[test]
-fn unsupported_node_types_are_listed() {
-    let graph = single_node_graph("FetchChronoBlock", |node| node);
+fn calculate_dormancy_score_defaults_and_emit_dormancy_result_lower_faithfully() {
+    // Start -> CalculateDormancyScore(defaults) -> WriteStorage(score)
+    //       -> EmitDormancyOracleResult(Token=0xabc) -> End
+    let mut graph = VisualGraph::new("Dormancy Score");
+    let start = Uuid::new_v4();
+    let calculate = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let emit = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(calculate, "CalculateDormancyScore")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("age_score", "Age Score", ValueType::Integer),
+                Port::new("liquidity_score", "Liquidity Score", ValueType::Integer),
+                Port::new("governance_score", "Governance Score", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("dormancy_score", "Dormancy Score", ValueType::Integer),
+            ]),
+    );
+    graph.add_node(resurgence_storage_write_node(write, "score"));
+    graph.add_node(
+        emit_dormancy_result_node(emit).with_property("token_address", serde_json::json!("0xabc")),
+    );
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", calculate, "flow_in");
+    connect(&mut graph, calculate, "flow_out", write, "flow_in");
+    connect(&mut graph, calculate, "dormancy_score", write, "value");
+    connect(&mut graph, write, "flow_out", emit, "flow_in");
+    connect(&mut graph, emit, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("calculate_dormancy_score_defaults", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Mul,
+                    left: lit(Literal::UInt(80)),
+                    right: lit(Literal::UInt(4)),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Mul,
+                    left: lit(Literal::UInt(70)),
+                    right: lit(Literal::UInt(3)),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(2),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Mul,
+                    left: lit(Literal::UInt(60)),
+                    right: lit(Literal::UInt(3)),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(3),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: var(0),
+                    right: var(1),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(4),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: var(3),
+                    right: var(2),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(5),
+                linear: false,
+                expr: ExprKind::CheckedBinOp {
+                    op: BinaryOp::Div,
+                    left: var(4),
+                    right: lit(Literal::UInt(10)),
+                },
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: lit(Literal::Text("score".to_string())),
+                value: var(5),
+            },
+            Stmt::Emit {
+                event: "DormancyOracleResult".to_string(),
+                data: Vec::new(),
+            },
+        ]
+    );
+    assert_eq!(
+        handler.uses,
+        vec![
+            Effect::Write(STORAGE_MAP.to_string()),
+            Effect::Emit("DormancyOracleResult".to_string()),
+        ]
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("CalculateDormancyScore")
+            && note.contains("defaults 80/70/60")
+            && note.contains("4/3/3")));
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("EmitDormancyOracleResult") && note.contains("empty payload")));
+
+    // GraphExecutor score is (80*4 + 70*3 + 60*3) / 10 = 71 and it emits the
+    // empty DormancyOracleResult event; the lowered interpreter does the same.
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success, "{:?}", trace.error);
+    assert_eq!(context.storage.get("score"), Some(&serde_json::json!(71)));
+    assert_eq!(context.events.len(), 1);
+    assert_eq!(context.events[0].name, "DormancyOracleResult");
+    assert!(context.events[0].data.is_empty());
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("score".to_string()))
+            .unwrap(),
+        Value::UInt(71)
+    );
+    assert_eq!(
+        outcome.events,
+        vec![EmittedEvent {
+            event: "DormancyOracleResult".to_string(),
+            data: Vec::new(),
+        }]
+    );
+
+    // The lowered CoreIR forms compile through the BaaLS WASM back end.
+    let _module = canvas_contracts::core::wasm_backend::compile_core_contract(&lowered.contract)
+        .expect("resurgence arithmetic/event lowering should compile to WASM");
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "let v0 = 80 * 4",
+        "let v5 = v4 / 10",
+        "storage.put(\"score\", v5)",
+        "emit DormancyOracleResult()",
+        "uses write(storage), emit(DormancyOracleResult)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn calculate_dormancy_score_accepts_connected_inputs_and_refuses_non_integer_inputs() {
+    // Start -> Add(10, 20) -> CalculateDormancyScore(age=result, liq=70, gov=60)
+    //       -> WriteStorage(score) -> End
+    let mut graph = VisualGraph::new("Connected Dormancy Score");
+    let start = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let calculate = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(10))
+            .with_property("b", serde_json::json!(20)),
+    );
+    graph.add_node(
+        flow_node(calculate, "CalculateDormancyScore")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("age_score", "Age Score", ValueType::Integer),
+                Port::new("liquidity_score", "Liquidity Score", ValueType::Integer),
+                Port::new("governance_score", "Governance Score", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("dormancy_score", "Dormancy Score", ValueType::Integer),
+            ])
+            .with_property("liquidity_score", serde_json::json!(70))
+            .with_property("governance_score", serde_json::json!(60)),
+    );
+    graph.add_node(resurgence_storage_write_node(write, "score"));
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", add, "flow_in");
+    connect(&mut graph, add, "flow_out", calculate, "flow_in");
+    connect(&mut graph, add, "result", calculate, "age_score");
+    connect(&mut graph, calculate, "flow_out", write, "flow_in");
+    connect(&mut graph, calculate, "dormancy_score", write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("calculate_dormancy_score_connected", &graph);
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success, "{:?}", trace.error);
+    assert_eq!(context.storage.get("score"), Some(&serde_json::json!(51)));
+    let lowered = lower_graph(&graph).unwrap();
+    assert!(matches!(
+        &lowered.contract.handlers[0].body[1],
+        Stmt::Bind {
+            result: ValueId(1),
+            expr: ExprKind::CheckedBinOp {
+                op: BinaryOp::Mul,
+                left: Operand::Var(ValueId(0)),
+                right: Operand::Lit(Literal::UInt(4)),
+            },
+            ..
+        }
+    ));
+
+    // A connected non-u128 input is refused instead of silently falling back
+    // to the legacy default.
+    let graph = connected_environment_input_graph("CalculateDormancyScore", "age_score", |node| {
+        node.with_outputs(vec![
+            Port::new("flow_out", "Flow Out", ValueType::Flow),
+            Port::new("dormancy_score", "Dormancy Score", ValueType::Integer),
+        ])
+    });
     let error = lowering_error(&graph);
     assert!(
-        error.contains("cannot represent yet") && error.contains("FetchChronoBlock"),
+        error.contains("input `age_score` is connected")
+            && error.contains("of type address")
+            && error.contains("arithmetic expects u128 values"),
         "{error}"
     );
+
+    let graph = single_node_graph("CalculateDormancyScore", |node| {
+        node.with_property("age_score", serde_json::json!("high"))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("input `age_score`")
+            && error.contains("expected a non-negative integer")
+            && error.contains("a string"),
+        "{error}"
+    );
+}
+
+fn normalize_dead_coin_graph(raw_score: Option<u64>, output_port: &str) -> VisualGraph {
+    let mut graph = VisualGraph::new("Normalize Dead Coin Risk");
+    let start = Uuid::new_v4();
+    let normalize = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    let normalize_node = flow_node(normalize, "NormalizeDeadCoinRisk")
+        .with_inputs(vec![
+            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+            Port::new("raw_score", "Raw Score", ValueType::Integer),
+        ])
+        .with_outputs(vec![
+            Port::new("flow_out", "Flow Out", ValueType::Flow),
+            Port::new("normalized_score", "Normalized Score", ValueType::Integer),
+            Port::new("risk_label", "Risk Label", ValueType::String),
+        ]);
+    graph.add_node(match raw_score {
+        Some(raw) => normalize_node.with_property("raw_score", serde_json::json!(raw)),
+        None => normalize_node,
+    });
+    graph.add_node(resurgence_storage_write_node(write, "out"));
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", normalize, "flow_in");
+    connect(&mut graph, normalize, "flow_out", write, "flow_in");
+    connect(&mut graph, normalize, output_port, write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn normalize_dead_coin_risk_folds_constant_default_and_threshold_labels() {
+    for (raw_score, output_port, expected) in [
+        (Some(85), "normalized_score", Value::UInt(85)),
+        (Some(85), "risk_label", Value::Text("Abandoned".to_string())),
+        (Some(75), "risk_label", Value::Text("Dormant".to_string())),
+        (Some(50), "risk_label", Value::Text("Active".to_string())),
+        (Some(150), "normalized_score", Value::UInt(100)),
+        (None, "risk_label", Value::Text("Active".to_string())),
+    ] {
+        let graph = normalize_dead_coin_graph(raw_score, output_port);
+        let name = format!(
+            "normalize_{}_{}",
+            raw_score
+                .map(|raw| raw.to_string())
+                .unwrap_or_else(|| "default".to_string()),
+            output_port
+        );
+        assert_lowering_fidelity(&name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let mut interpreter = Interpreter::new(lowered.contract.clone());
+        interpreter
+            .call(&lowered.handler_name, &[], &Caller::anyone())
+            .unwrap();
+        assert_eq!(
+            interpreter
+                .storage_value(STORAGE_MAP, &Value::Text("out".to_string()))
+                .unwrap(),
+            expected,
+            "normalize score {raw_score:?} output {output_port}"
+        );
+    }
+
+    let graph = normalize_dead_coin_graph(Some(85), "normalized_score");
+    let lowered = lower_graph(&graph).unwrap();
+    assert_eq!(
+        lowered.contract.handlers[0].body,
+        vec![
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::UInt(85),
+                },
+            },
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: false,
+                expr: ExprKind::Const {
+                    value: Literal::Text("Abandoned".to_string()),
+                },
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: lit(Literal::Text("out".to_string())),
+                value: var(0),
+            },
+        ]
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("NormalizeDeadCoinRisk")
+            && note.contains("raw_score` 85")
+            && note.contains("normalized_score 85")
+            && note.contains("`Abandoned`")));
+
+    let graph = normalize_dead_coin_graph(Some(85), "risk_label");
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "let v0 = 85",
+        "let v1 = \"Abandoned\"",
+        "storage.put(\"out\", v1)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn normalize_dead_coin_risk_refuses_connected_or_invalid_raw_score() {
+    // Start -> Add(10, 20) -> NormalizeDeadCoinRisk(raw_score=result) -> End
+    let mut graph = VisualGraph::new("Dynamic Normalize");
+    let start = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let normalize = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(10))
+            .with_property("b", serde_json::json!(20)),
+    );
+    graph.add_node(
+        flow_node(normalize, "NormalizeDeadCoinRisk")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("raw_score", "Raw Score", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("normalized_score", "Normalized Score", ValueType::Integer),
+                Port::new("risk_label", "Risk Label", ValueType::String),
+            ]),
+    );
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", add, "flow_in");
+    connect(&mut graph, add, "flow_out", normalize, "flow_in");
+    connect(&mut graph, add, "result", normalize, "raw_score");
+    connect(&mut graph, normalize, "flow_out", end, "flow_in");
+
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("NormalizeDeadCoinRisk node")
+            && error.contains("`raw_score` is connected")
+            && error.contains("only a constant integer `raw_score` property")
+            && error.contains("default 50")
+            && error.contains("dynamic clamped score/label values"),
+        "{error}"
+    );
+
+    let graph = single_node_graph("NormalizeDeadCoinRisk", |node| {
+        node.with_property("raw_score", serde_json::json!(-1))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("input `raw_score`") && error.contains("negative integer -1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn emit_dormancy_oracle_result_default_token_and_event_lower_faithfully() {
+    // Start -> EmitDormancyOracleResult(default token) -> WriteStorage(token) -> End
+    let mut graph = VisualGraph::new("Emit Dormancy Oracle Result");
+    let start = Uuid::new_v4();
+    let emit = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(emit_dormancy_result_node(emit));
+    graph.add_node(resurgence_storage_write_node(write, "token"));
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", emit, "flow_in");
+    connect(&mut graph, emit, "flow_out", write, "flow_in");
+    connect(&mut graph, emit, "token", write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("emit_dormancy_result_default_token", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![
+            Stmt::Emit {
+                event: "DormancyOracleResult".to_string(),
+                data: Vec::new(),
+            },
+            Stmt::PutStorage {
+                map: STORAGE_MAP.to_string(),
+                key: lit(Literal::Text("token".to_string())),
+                value: lit(Literal::Text("0x0".to_string())),
+            },
+        ]
+    );
+    assert_eq!(
+        handler.uses,
+        vec![
+            Effect::Emit("DormancyOracleResult".to_string()),
+            Effect::Write(STORAGE_MAP.to_string()),
+        ]
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("EmitDormancyOracleResult")
+            && note.contains("empty payload")
+            && note.contains("default `0x0`")));
+
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success, "{:?}", trace.error);
+    assert_eq!(
+        context.storage.get("token"),
+        Some(&serde_json::json!("0x0"))
+    );
+    assert_eq!(context.events.len(), 1);
+    assert_eq!(context.events[0].name, "DormancyOracleResult");
+    assert!(context.events[0].data.is_empty());
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value(STORAGE_MAP, &Value::Text("token".to_string()))
+            .unwrap(),
+        Value::Text("0x0".to_string())
+    );
+    assert_eq!(
+        outcome.events,
+        vec![EmittedEvent {
+            event: "DormancyOracleResult".to_string(),
+            data: Vec::new(),
+        }]
+    );
+
+    let _module = canvas_contracts::core::wasm_backend::compile_core_contract(&lowered.contract)
+        .expect("dormancy result event/storage lowering should compile to WASM");
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in [
+        "emit DormancyOracleResult()",
+        "storage.put(\"token\", \"0x0\")",
+        "uses emit(DormancyOracleResult), write(storage)",
+    ] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+#[test]
+fn emit_dormancy_oracle_result_lowers_dynamic_text_token_and_refuses_non_text_token() {
+    // Start -> DecodeProof(address) -> EmitDormancyOracleResult(token=address)
+    //       -> WriteStorage(token) -> End
+    let mut graph = VisualGraph::new("Dormancy Token From Proof");
+    let start = Uuid::new_v4();
+    let decode = Uuid::new_v4();
+    let emit = Uuid::new_v4();
+    let write = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(decode_proof_node(decode));
+    graph.add_node(emit_dormancy_result_node(emit));
+    graph.add_node(resurgence_storage_write_node(write, "token"));
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", decode, "flow_in");
+    connect(&mut graph, decode, "flow_out", emit, "flow_in");
+    connect(&mut graph, decode, "address", emit, "token_address");
+    connect(&mut graph, emit, "flow_out", write, "flow_in");
+    connect(&mut graph, emit, "token", write, "value");
+    connect(&mut graph, write, "flow_out", end, "flow_in");
+
+    assert_lowering_fidelity("emit_dormancy_result_from_proof", &graph);
+    let lowered = lower_graph(&graph).unwrap();
+    let body = &lowered.contract.handlers[0].body;
+    assert!(matches!(
+        &body[3],
+        Stmt::Emit { event, data } if event == "DormancyOracleResult" && data.is_empty()
+    ));
+    assert!(matches!(
+        &body[4],
+        Stmt::PutStorage {
+            map,
+            key: Operand::Lit(Literal::Text(key)),
+            value: Operand::Var(ValueId(1)),
+        } if map == STORAGE_MAP && key == "token"
+    ));
+
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success, "{:?}", trace.error);
+    assert_eq!(
+        context.storage.get("token"),
+        Some(&serde_json::json!("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"))
+    );
+    assert_eq!(context.events.len(), 1);
+    assert_eq!(context.events[0].name, "DormancyOracleResult");
+
+    let graph = single_node_graph("EmitDormancyOracleResult", |node| {
+        node.with_property("token_address", serde_json::json!(7))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("input `token_address` must be a string property")
+            && error.contains("a number"),
+        "{error}"
+    );
+
+    // Start -> Add -> EmitDormancyOracleResult(token_address=Add.result) -> End
+    let mut graph = VisualGraph::new("Bad Emit Dormancy Token");
+    let start = Uuid::new_v4();
+    let add = Uuid::new_v4();
+    let emit = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(add, "Add")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("a", "A", ValueType::Integer),
+                Port::new("b", "B", ValueType::Integer),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("result", "Result", ValueType::Integer),
+            ])
+            .with_property("a", serde_json::json!(1))
+            .with_property("b", serde_json::json!(2)),
+    );
+    graph.add_node(emit_dormancy_result_node(emit));
+    graph.add_node(end_node(end));
+    connect(&mut graph, start, "flow_out", add, "flow_in");
+    connect(&mut graph, add, "flow_out", emit, "flow_in");
+    connect(&mut graph, add, "result", emit, "token_address");
+    connect(&mut graph, emit, "flow_out", end, "flow_in");
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("input `token_address` is connected")
+            && error.contains("of type u128")
+            && error.contains("expected text or address"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unsupported_node_types_are_listed() {
+    for node_type in ["FetchChronoBlock", "CheckTokenAge", "GenerateDormancyProof"] {
+        let graph = single_node_graph(node_type, |node| node);
+        let error = lowering_error(&graph);
+        assert!(
+            error.contains("cannot represent yet") && error.contains(node_type),
+            "{error}"
+        );
+    }
 }
 
 #[test]

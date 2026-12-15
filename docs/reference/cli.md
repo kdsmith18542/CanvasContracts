@@ -168,11 +168,16 @@ hex-decoded bytes) and connected byte values (such as `DecodeProof.address`
 as text) pass through; malformed signature/key bytes verify as `false`.
 `DecodeProof` folds its constant `proof_json` property at compile time into
 `chain_id`, `address` and `dormant_since_block` (typed `Const` binds when
-lowering to CoreIR); a connected/dynamic `proof_json` is refused. ChronoNode,
-Resurgence and dynamic proof JSON still need BaaLS host functions and are
-refused at build time; `simulate --graph` still runs them. `DormancyOracle`
-now lowers end to end and builds through the CoreIR back end; its golden
-hashes are covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
+lowering to CoreIR); a connected/dynamic `proof_json` is refused. Local
+Resurgence nodes now lower without new host functions:
+`CalculateDormancyScore` (checked arithmetic), constant/default
+`NormalizeDeadCoinRisk` (compile-time score/label constants), and
+`EmitDormancyOracleResult` (empty event plus `token` output). ChronoNode nodes,
+network/external Resurgence nodes, connected/dynamic `raw_score` and dynamic
+proof JSON still need BaaLS host functions or CoreIR value-producing branches
+and are refused at build time; `simulate --graph` still runs them.
+`DormancyOracle` now lowers end to end and builds through the CoreIR back end;
+its golden hashes are covered by `tests/golden/dormancy_oracle/expected_hashes.json`.
 
 Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
