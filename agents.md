@@ -26,7 +26,9 @@ src/
                         GetSender/GetContractId/GetBlockHeight/
                         GetBlockTimestamp/HashSha256/EmitEvent/Revert/
                         CallContract/TransferValue;
-                        docs/reference/graph-migration.md)
+                        docs/reference/graph-migration.md), and the CoreIR→WASM
+                        back end (wasm_backend.rs: WAT via `wat`, baals-wasm-v1,
+                        lowerable single-handler subset)
   ccl/                  CCL text syntax: lexer/parser, canonical formatter +
                         text_hash, lowering to CoreIR, CoreIR->text printer
                         (from_core.rs), graph->CCL migration (migrate.rs)
@@ -250,16 +252,37 @@ signatures never satisfy `--trusted-signers`.
   `send route to recipient asset Asset(amount)` and the linear `<-` form, with
   `sender`/identifier/text-literal recipients and empty `uses` for pure
   handlers; `core_to_text` round-trips all variants.
-- **Artifact CoreIR/checker**: `artifact build` writes `core.cbor` and a
-  deterministic `safety-report.core_ir` section for CoreIR-lowerable graphs;
-  unsupported graphs record `not_lowerable` + reason. The Lean `core_cli`
-  checker runs when found (`CANVAS_LEAN_CORE_CLI` or
-  `lean/.lake/build/bin/core_cli`), writes `core-check.json`, and its canonical
-  hash is bound in `manifest.validation.core_check_hash`; it stays outside the
-  reproducible safety report. Missing checker skips with a warning unless
-  `CANVAS_REQUIRE_LEAN=1`. Never make the safety report depend on checker
-  availability; `artifact verify` re-derives `core.cbor` and validates the
-  sidecar when bound.
+- **CoreIR WASM back end**: `src/core/wasm_backend.rs` compiles the lowerable
+  single-handler CoreIR subset to deterministic `baals-wasm-v1` WASM (WAT via
+  `wat::parse_str`): no params, `by anyone`, no typestate, no sends;
+  `Map<text, u128 | asset | text | address | bool | bytes>` storage (no
+  `max_entries`); constants, checked u128 binops, `And`/`Or`/`Not`,
+  `CallerAddress`/`ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`,
+  `PutStorage`, `Emit`, `Revert`, run-time `If`. Values are 24-byte slots
+  (16-byte payload + tag) in linear memory with a bump allocator and 16-page
+  cap. Storage keys are `<map name> 0x00 <UTF-8 key>`; amount maps
+  read-modify-write with checked add, scalars overwrite/default; values encode
+  as 16-byte LE u128, 1-byte bool, or raw text/bytes. Events use the UTF-8 name
+  as topic and tag-prefixed operands as data (`tag`, 16-byte uint, 1-byte bool,
+  or 4-byte LE length + raw bytes). `Revert` calls `env.baals_revert` then
+  returns (do not trap, or the runtime loses the reason). `main` writes the last
+  top-level `GraphResult` uint/bool low limb (else 0) as 8-byte LE i64 at offset
+  0 and returns 8; address reads hex-encode the 32 host bytes to 64 chars.
+  Unsupported forms are refused with reasons; artifact build does not fall back
+  to legacy WASM once CoreIR lowering succeeds.
+- **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
+  deterministic `safety-report.core_ir` section, and (when lowering succeeds)
+  `contract.wasm` via the CoreIR WASM back end with a back-end note; unsupported
+  graphs record `not_lowerable` + reason and keep the legacy graph→AST→WASM
+  path. The Lean `core_cli` checker is mandatory for lowerable builds: located
+  via `CANVAS_LEAN_CORE_CLI`, next to the `canvas-contracts` executable (release
+  archives ship `core_cli(.exe)` there), or `lean/.lake/build/bin/core_cli`;
+  missing/refused/error fails the build. It writes `core-check.json` including
+  `checker_sha256` (binary SHA-256), and its canonical hash is bound in
+  `manifest.validation.core_check_hash`; it stays outside the reproducible
+  safety report. Never put checker availability in the safety report;
+  `artifact verify` re-derives `core.cbor` and validates the bound sidecar
+  (including a well-formed `checker_sha256`).
 - **Frontend hooks**: keep route-level components separate when they use
   different hook sets (React hook-order rule). `EditorApp` and `RegistryLayout`
   in `App.tsx` are separate for this reason.
@@ -293,15 +316,19 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   + mutation fuzz) and `tests/malicious_wasm_tests.rs` (hostile WASM corpus
   against `baals-wasm-v1`). Signed release manifests are implemented
   (`docs/reference/releases.md`).
-- `artifact build` still uses the legacy graph → AST → WASM path for the WASM
-  artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
-  (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
-  `Map<text, u128 | text | bool>` storage, `GetSender`/`GetContractId`/
-  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, `EmitEvent`/`Revert`,
-  `CallContract`/`TransferValue`), records `not_lowerable` otherwise, and a
-  release binary does not yet bundle `core_cli` (set `CANVAS_LEAN_CORE_CLI` or
-  `CANVAS_REQUIRE_LEAN=1` to enforce). Legacy `GraphExecutor` still refuses
-  `CallContract`/`TransferValue` locally and falls back for environment nodes.
+- `artifact build` emits WASM via the CoreIR back end for CoreIR-lowerable
+  graphs (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
+  `Map<text, u128 | text | bool | bytes>` storage, `GetSender`/`GetContractId`/
+  `GetBlockHeight`/`GetBlockTimestamp`, `HashSha256`, `EmitEvent`/`Revert`) and
+  keeps the legacy graph → AST → WASM path for non-lowerable graphs
+  (`DormancyOracle`). Graphs that lower only to CoreIR forms the WASM back end
+  refuses (e.g. `CallContract`/`TransferValue` queued sends, since
+  `baals-wasm-v1` has no send/transfer host function) fail artifact build with
+  a back-end reason. `core_cli` is not embedded in the artifact bundle or the
+  `canvas-contracts` binary; release archives must ship `core_cli(.exe)`
+  alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
+  `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
+  falls back for environment nodes.
 - Remaining graph node families (`VerifySignature`/`DecodeProof`
   verification, ChronoNode/Resurgence) and dynamic branches that merge at a
   non-`End` node or produce result values are still refused by graph lowering.

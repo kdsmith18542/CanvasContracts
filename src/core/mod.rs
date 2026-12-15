@@ -21,6 +21,7 @@ pub mod interp;
 pub mod lean_checker;
 #[doc(hidden)]
 pub mod serde_decimal;
+pub mod wasm_backend;
 
 pub use cbor::{Cbor, CborError};
 pub use interp::{

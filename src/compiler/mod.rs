@@ -52,10 +52,10 @@ impl Compiler {
             .map_err(|e| CanvasError::Compilation(format!("WASM validation failed: {}", e)))?;
 
         // Step 4: Generate ABI
-        let abi = self.generate_abi(graph, &wasm_result);
+        let abi = self.generate_abi(graph, wasm_result.wasm_bytes.len());
 
         // Calculate gas estimate
-        let gas_estimate = self.estimate_gas(graph, &wasm_result.wasm_bytes);
+        let gas_estimate = self.estimate_gas(graph, wasm_result.wasm_bytes.len());
 
         // Collect warnings
         let mut warnings = Vec::new();
@@ -76,12 +76,18 @@ impl Compiler {
         })
     }
 
+    /// Generate ABI and gas estimate for WASM bytes produced by a non-legacy
+    /// back end (for example the CoreIR WASM back end).
+    pub fn abi_for_wasm(&self, graph: &VisualGraph, wasm_bytes: &[u8]) -> ContractABI {
+        self.generate_abi(graph, wasm_bytes.len())
+    }
+
+    pub fn gas_estimate_for_wasm(&self, graph: &VisualGraph, wasm_bytes: &[u8]) -> u64 {
+        self.estimate_gas(graph, wasm_bytes.len())
+    }
+
     /// Generate ABI from visual graph
-    fn generate_abi(
-        &self,
-        graph: &VisualGraph,
-        wasm_result: &wasm_gen::WasmGenResult,
-    ) -> ContractABI {
+    fn generate_abi(&self, graph: &VisualGraph, wasm_size: usize) -> ContractABI {
         let mut functions = Vec::new();
 
         // Generate function ABI from graph nodes
@@ -127,7 +133,7 @@ impl Compiler {
                 indexed: false,
             }],
             state_mutability: StateMutability::NonPayable,
-            gas_estimate: Some(self.estimate_gas(graph, &wasm_result.wasm_bytes)),
+            gas_estimate: Some(self.estimate_gas(graph, wasm_size)),
         });
 
         ContractABI {
@@ -139,11 +145,11 @@ impl Compiler {
     }
 
     /// Estimate gas usage
-    fn estimate_gas(&self, graph: &VisualGraph, wasm_bytes: &[u8]) -> u64 {
+    fn estimate_gas(&self, graph: &VisualGraph, wasm_size: usize) -> u64 {
         let base_gas = 10_000;
         let node_gas = graph.nodes.len() as u64 * 100;
         let edge_gas = graph.connections.len() as u64 * 50;
-        let wasm_size_gas = (wasm_bytes.len() as u64 / 100) * 10;
+        let wasm_size_gas = (wasm_size as u64 / 100) * 10;
 
         base_gas + node_gas + edge_gas + wasm_size_gas
     }

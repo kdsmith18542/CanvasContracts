@@ -1,0 +1,2533 @@
+//! CoreIR v1 -> `baals-wasm-v1` WASM back end.
+//!
+//! Compiles the single-handler CoreIR contracts produced by graph lowering
+//! (and equivalent hand-written contracts) into deterministic WASM for the
+//! BaaLS node. The supported subset is:
+//!
+//! - one handler with no parameters, a `by anyone` guard, no typestate and no
+//!   queued sends (graph lowering produces this shape);
+//! - storage maps with `text` keys and value types `u128`/asset, `text`/
+//!   address, `bool` or `bytes`;
+//! - `Bind` of `UInt`/`Bool`/`Text`/`Bytes` expressions (`CheckedBinOp`,
+//!   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
+//!   `HashSha256`, `StorageGet`, constants);
+//! - `PutStorage`, `Emit`, `Revert` and run-time `If`.
+//!
+//! Values live in 24-byte slots in linear memory: the first 16 bytes hold the
+//! payload (two little-endian i64 limbs for `u128`; pointer/length for text and
+//! bytes) and offset 16 holds the tag (`1` bool, `2` uint, `4` text, `5`
+//! bytes). u128 arithmetic is checked with generated helpers that trap on
+//! overflow, underflow, division by zero or type mismatches.
+//!
+//! Storage uses the BaaLS `env.baals_storage_*` host functions with
+//! deterministic keys (`<map name> 0x00 <UTF-8 key>`) and value encodings
+//! (16-byte little-endian u128 limbs, one byte for bool, raw bytes for
+//! text/bytes). Amount maps read-modify-write with checked addition; scalar
+//! maps overwrite and return typed defaults when missing.
+//!
+//! Events are emitted through `env.baals_emit_event` with the UTF-8 event name
+//! as topic and a compact tagged encoding of the event operands as data:
+//! `tag`, then 16 bytes for uint, 1 byte for bool, or a 4-byte little-endian
+//! length followed by raw bytes for text/bytes.
+//!
+//! The entry point follows the BaaLS ABI: `main(args_ptr, args_len) -> i32`
+//! writes an 8-byte little-endian i64 result at offset 0 and returns `8`. The
+//! result is the last top-level `GraphResult` operand when it is a `u128` or
+//! `bool` (otherwise 0), matching the legacy graph result convention.
+
+use super::{
+    CallerSpec, CoreContract, CoreType, ExprKind, Handler, Literal, Operand, Stmt, ValueId,
+};
+use crate::core::graph_lowering::RESULT_EVENT;
+use std::collections::{BTreeMap, BTreeSet};
+
+const HOST_OUT: u32 = 0x100;
+const TEMP_SLOT: u32 = 0x200;
+const READ_BUF: u32 = 0x10000;
+const READ_BUF_CAP: u32 = 0x8000;
+const KEY_BUF: u32 = 0x18000;
+const KEY_BUF_CAP: u32 = 0x800;
+const EVENT_BUF: u32 = 0x18800;
+const EVENT_BUF_CAP: u32 = 0x2000;
+const SLOT_BASE: u32 = 0x1A800;
+const SLOT_SIZE: u32 = 24;
+const MAX_MEMORY_BYTES: u32 = 16 * 65_536;
+
+const TAG_BOOL: i32 = 1;
+const TAG_UINT: i32 = 2;
+const TAG_TEXT: i32 = 4;
+const TAG_BYTES: i32 = 5;
+
+/// Compiled CoreIR WASM module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreWasmModule {
+    pub wasm_bytes: Vec<u8>,
+    pub imports: Vec<String>,
+    pub exports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HostFn {
+    StorageRead,
+    StorageWrite,
+    GetSender,
+    GetContractId,
+    GetBlockTimestamp,
+    GetBlockIndex,
+    EmitEvent,
+    Revert,
+    HashSha256,
+}
+
+impl HostFn {
+    fn name(self) -> &'static str {
+        match self {
+            HostFn::StorageRead => "baals_storage_read",
+            HostFn::StorageWrite => "baals_storage_write",
+            HostFn::GetSender => "baals_get_sender",
+            HostFn::GetContractId => "baals_get_contract_id",
+            HostFn::GetBlockTimestamp => "baals_get_block_timestamp",
+            HostFn::GetBlockIndex => "baals_get_block_index",
+            HostFn::EmitEvent => "baals_emit_event",
+            HostFn::Revert => "baals_revert",
+            HostFn::HashSha256 => "baals_hash_sha256",
+        }
+    }
+
+    fn wat_name(self) -> &'static str {
+        match self {
+            HostFn::StorageRead => "$storage_read",
+            HostFn::StorageWrite => "$storage_write",
+            HostFn::GetSender => "$get_sender",
+            HostFn::GetContractId => "$get_contract_id",
+            HostFn::GetBlockTimestamp => "$get_block_timestamp",
+            HostFn::GetBlockIndex => "$get_block_index",
+            HostFn::EmitEvent => "$emit_event",
+            HostFn::Revert => "$revert",
+            HostFn::HashSha256 => "$hash_sha256",
+        }
+    }
+
+    fn wat_signature(self) -> &'static str {
+        match self {
+            HostFn::StorageRead => "(param i32 i32 i32 i32) (result i32)",
+            HostFn::StorageWrite => "(param i32 i32 i32 i32) (result i32)",
+            HostFn::GetSender => "(param i32)",
+            HostFn::GetContractId => "(param i32)",
+            HostFn::GetBlockTimestamp => "(result i64)",
+            HostFn::GetBlockIndex => "(result i64)",
+            HostFn::EmitEvent => "(param i32 i32 i32 i32)",
+            HostFn::Revert => "(param i32 i32)",
+            HostFn::HashSha256 => "(param i32 i32 i32)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StorageInfo {
+    ty_code: i32,
+    name_ptr: u32,
+    name_len: u32,
+}
+
+/// Compiles a CoreIR contract into a `baals-wasm-v1` WASM module.
+pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, String> {
+    if contract.handlers.len() != 1 {
+        return Err(format!(
+            "CoreIR WASM back end supports exactly one handler, contract has {}",
+            contract.handlers.len()
+        ));
+    }
+    let handler = &contract.handlers[0];
+    if !handler.params.is_empty() {
+        return Err(
+            "CoreIR WASM back end does not support handler parameters yet (graph-lowered contracts have none)"
+                .to_string(),
+        );
+    }
+    if !matches!(handler.by, CallerSpec::Anyone) {
+        return Err(
+            "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
+        );
+    }
+    if handler.in_state.is_some() || handler.next_state.is_some() {
+        return Err("CoreIR WASM back end does not support typestate handlers yet".to_string());
+    }
+    if !handler.sends.is_empty() {
+        return Err(
+            "CoreIR WASM back end does not support queued outgoing sends yet (baals-wasm-v1 has no send host function)"
+                .to_string(),
+        );
+    }
+
+    let mut compiler = Backend::new(contract, handler);
+    compiler.scan_contract()?;
+    compiler.generate()
+}
+
+struct Backend<'a> {
+    contract: &'a CoreContract,
+    handler: &'a Handler,
+    cursor: u32,
+    slots: BTreeMap<ValueId, u32>,
+    hash_buffers: BTreeMap<ValueId, u32>,
+    literals: Vec<(Literal, u32)>,
+    blobs: Vec<(Vec<u8>, u32)>,
+    writes: Vec<(u32, Vec<u8>)>,
+    storage: BTreeMap<String, StorageInfo>,
+    hosts: BTreeSet<HostFn>,
+    storage_used: bool,
+}
+
+impl<'a> Backend<'a> {
+    fn new(contract: &'a CoreContract, handler: &'a Handler) -> Self {
+        Self {
+            contract,
+            handler,
+            cursor: SLOT_BASE,
+            slots: BTreeMap::new(),
+            hash_buffers: BTreeMap::new(),
+            literals: Vec::new(),
+            blobs: Vec::new(),
+            writes: Vec::new(),
+            storage: BTreeMap::new(),
+            hosts: BTreeSet::new(),
+            storage_used: false,
+        }
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> Result<T, String> {
+        Err(message.into())
+    }
+
+    fn alloc_static(&mut self, size: u32, align: u32) -> Result<u32, String> {
+        let addr = align_up(self.cursor, align);
+        let end = addr
+            .checked_add(size)
+            .ok_or_else(|| "CoreIR WASM static layout overflowed".to_string())?;
+        if end > MAX_MEMORY_BYTES {
+            return self.error(format!(
+                "CoreIR WASM static data needs {} bytes, exceeding the baals-wasm-v1 limit of {} bytes",
+                end, MAX_MEMORY_BYTES
+            ));
+        }
+        self.cursor = end;
+        Ok(addr)
+    }
+
+    fn intern_blob(&mut self, bytes: &[u8]) -> Result<u32, String> {
+        if let Some((_, ptr)) = self.blobs.iter().find(|(blob, _)| blob == bytes) {
+            return Ok(*ptr);
+        }
+        let ptr = self.alloc_static(bytes.len() as u32, 1)?;
+        if !bytes.is_empty() {
+            self.writes.push((ptr, bytes.to_vec()));
+        }
+        self.blobs.push((bytes.to_vec(), ptr));
+        Ok(ptr)
+    }
+
+    fn blob_ptr(&self, bytes: &[u8]) -> u32 {
+        self.blobs
+            .iter()
+            .find(|(blob, _)| blob == bytes)
+            .map(|(_, ptr)| *ptr)
+            .expect("blob was interned during the scan pass")
+    }
+
+    fn intern_literal(&mut self, literal: &Literal) -> Result<u32, String> {
+        if let Some((_, addr)) = self.literals.iter().find(|(lit, _)| lit == literal) {
+            return Ok(*addr);
+        }
+        let mut bytes = vec![0u8; SLOT_SIZE as usize];
+        match literal {
+            Literal::Bool(value) => {
+                bytes[0..8].copy_from_slice(&(i64::from(*value)).to_le_bytes());
+                bytes[16..20].copy_from_slice(&TAG_BOOL.to_le_bytes());
+            }
+            Literal::UInt(value) => {
+                let lo = *value as u64;
+                let hi = (*value >> 64) as u64;
+                bytes[0..8].copy_from_slice(&lo.to_le_bytes());
+                bytes[8..16].copy_from_slice(&hi.to_le_bytes());
+                bytes[16..20].copy_from_slice(&TAG_UINT.to_le_bytes());
+            }
+            Literal::Text(text) => {
+                let ptr = self.intern_blob(text.as_bytes())?;
+                bytes[0..4].copy_from_slice(&ptr.to_le_bytes());
+                bytes[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
+                bytes[16..20].copy_from_slice(&TAG_TEXT.to_le_bytes());
+            }
+            Literal::Bytes(raw) => {
+                let ptr = self.intern_blob(raw)?;
+                bytes[0..4].copy_from_slice(&ptr.to_le_bytes());
+                bytes[4..8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+                bytes[16..20].copy_from_slice(&TAG_BYTES.to_le_bytes());
+            }
+            Literal::Unit => {
+                return self.error("CoreIR WASM back end does not support unit literals yet")
+            }
+            Literal::Int(_) => {
+                return self
+                    .error("CoreIR WASM back end does not support signed integer literals yet")
+            }
+        }
+        let addr = self.alloc_static(SLOT_SIZE, 8)?;
+        self.writes.push((addr, bytes));
+        self.literals.push((literal.clone(), addr));
+        Ok(addr)
+    }
+
+    fn literal_addr(&self, literal: &Literal) -> Result<u32, String> {
+        self.literals
+            .iter()
+            .find(|(lit, _)| lit == literal)
+            .map(|(_, addr)| *addr)
+            .ok_or_else(|| format!("literal {literal:?} was not allocated"))
+    }
+
+    fn scan_operand(&mut self, operand: &Operand) -> Result<(), String> {
+        match operand {
+            Operand::Var(_) => Ok(()),
+            Operand::Param(index) => self.error(format!(
+                "CoreIR WASM back end does not support parameters (found param {index})"
+            )),
+            Operand::Lit(literal) => {
+                self.intern_literal(literal)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn scan_contract(&mut self) -> Result<(), String> {
+        let fields = self.contract.storage.clone();
+        for field in fields {
+            let (key, value, max_entries) = match field.ty {
+                CoreType::Map {
+                    key,
+                    value,
+                    max_entries,
+                } => (key, value, max_entries),
+                _ => {
+                    return self.error(format!(
+                        "CoreIR WASM back end only supports Map storage fields (field `{}`)",
+                        field.name
+                    ))
+                }
+            };
+            if max_entries.is_some() {
+                return self.error(format!(
+                    "CoreIR WASM back end does not enforce Map max_entries (field `{}`)",
+                    field.name
+                ));
+            }
+            if !matches!(key.as_ref(), CoreType::Text) {
+                return self.error(format!(
+                    "CoreIR WASM back end only supports text-keyed storage maps (field `{}`)",
+                    field.name
+                ));
+            }
+            let ty_code = match value.as_ref() {
+                CoreType::UInt { .. } | CoreType::Asset(_) => TAG_UINT,
+                CoreType::Text | CoreType::Address { .. } => TAG_TEXT,
+                CoreType::Bool => TAG_BOOL,
+                CoreType::Bytes => TAG_BYTES,
+                other => {
+                    return self.error(format!(
+                        "CoreIR WASM back end does not support storage value type {other:?} (field `{}`)",
+                        field.name
+                    ))
+                }
+            };
+            let name_ptr = self.intern_blob(field.name.as_bytes())?;
+            let name_len = field.name.len() as u32;
+            self.storage.insert(
+                field.name,
+                StorageInfo {
+                    ty_code,
+                    name_ptr,
+                    name_len,
+                },
+            );
+        }
+        let body = self.handler.body.clone();
+        for stmt in &body {
+            self.scan_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn scan_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Bind {
+                result,
+                linear,
+                expr,
+            } => {
+                if *linear {
+                    return self
+                        .error("CoreIR WASM back end does not support linear asset binds yet");
+                }
+                if self.slots.contains_key(result) {
+                    return self.error(format!("duplicate bind result v{}", result.0));
+                }
+                let addr = self.alloc_static(SLOT_SIZE, 8)?;
+                self.slots.insert(*result, addr);
+                if matches!(expr, ExprKind::HashSha256 { .. }) {
+                    let buf = self.alloc_static(32, 8)?;
+                    self.hash_buffers.insert(*result, buf);
+                }
+                self.scan_expr(expr)
+            }
+            Stmt::PutStorage { map, key, value } => {
+                if !self.storage.contains_key(map) {
+                    return self
+                        .error(format!("PutStorage targets undeclared storage map `{map}`"));
+                }
+                self.storage_used = true;
+                self.hosts.insert(HostFn::StorageRead);
+                self.hosts.insert(HostFn::StorageWrite);
+                self.scan_operand(key)?;
+                self.scan_operand(value)
+            }
+            Stmt::Emit { event, data } => {
+                self.hosts.insert(HostFn::EmitEvent);
+                let _ = self.intern_blob(event.as_bytes())?;
+                for operand in data {
+                    self.scan_operand(operand)?;
+                }
+                Ok(())
+            }
+            Stmt::Revert { reason } => {
+                self.hosts.insert(HostFn::Revert);
+                let _ = self.intern_blob(reason.as_bytes())?;
+                Ok(())
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.scan_operand(condition)?;
+                for stmt in then_body {
+                    self.scan_stmt(stmt)?;
+                }
+                for stmt in else_body {
+                    self.scan_stmt(stmt)?;
+                }
+                Ok(())
+            }
+            Stmt::SetState { .. } => {
+                self.error("CoreIR WASM back end does not support SetState statements yet")
+            }
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &ExprKind) -> Result<(), String> {
+        match expr {
+            ExprKind::Const { value } => {
+                self.intern_literal(value)?;
+                Ok(())
+            }
+            ExprKind::Param { index } => self.error(format!(
+                "CoreIR WASM back end does not support parameters (found param {index})"
+            )),
+            ExprKind::CallerAddress => {
+                self.hosts.insert(HostFn::GetSender);
+                Ok(())
+            }
+            ExprKind::ContractId => {
+                self.hosts.insert(HostFn::GetContractId);
+                Ok(())
+            }
+            ExprKind::BlockHeight => {
+                self.hosts.insert(HostFn::GetBlockIndex);
+                Ok(())
+            }
+            ExprKind::Now => {
+                self.hosts.insert(HostFn::GetBlockTimestamp);
+                Ok(())
+            }
+            ExprKind::CheckedBinOp { left, right, .. } => {
+                self.scan_operand(left)?;
+                self.scan_operand(right)
+            }
+            ExprKind::And { left, right } | ExprKind::Or { left, right } => {
+                self.scan_operand(left)?;
+                self.scan_operand(right)
+            }
+            ExprKind::Not { operand } => self.scan_operand(operand),
+            ExprKind::HashSha256 { input } => {
+                self.hosts.insert(HostFn::HashSha256);
+                self.scan_operand(input)
+            }
+            ExprKind::StorageGet { map, key } => {
+                if !self.storage.contains_key(map) {
+                    return self
+                        .error(format!("StorageGet targets undeclared storage map `{map}`"));
+                }
+                self.storage_used = true;
+                self.hosts.insert(HostFn::StorageRead);
+                self.scan_operand(key)
+            }
+            ExprKind::Compare { .. } => {
+                self.error("CoreIR WASM back end does not support Compare expressions yet")
+            }
+            ExprKind::StorageTake { .. } => {
+                self.error("CoreIR WASM back end does not support linear StorageTake yet")
+            }
+            ExprKind::AssetMint { .. } | ExprKind::AssetMerge { .. } => {
+                self.error("CoreIR WASM back end does not support linear asset expressions yet")
+            }
+        }
+    }
+
+    fn operand_addr(&self, operand: &Operand) -> Result<u32, String> {
+        match operand {
+            Operand::Var(id) => self
+                .slots
+                .get(id)
+                .copied()
+                .ok_or_else(|| format!("value v{} is used before it is bound", id.0)),
+            Operand::Param(index) => Err(format!(
+                "CoreIR WASM back end does not support parameters (found param {index})"
+            )),
+            Operand::Lit(literal) => self.literal_addr(literal),
+        }
+    }
+
+    fn generate(&mut self) -> Result<CoreWasmModule, String> {
+        let mut imports = String::new();
+        let mut import_names = Vec::new();
+        for host in &self.hosts {
+            imports.push_str(&format!(
+                "  (import \"env\" \"{}\" (func {} {}))\n",
+                host.name(),
+                host.wat_name(),
+                host.wat_signature()
+            ));
+            import_names.push(format!("env.{}", host.name()));
+        }
+
+        let heap_base = align_up(self.cursor, 8);
+        let memory_pages = heap_base.div_ceil(65_536).max(2);
+        if memory_pages > 16 {
+            return self.error(format!(
+                "CoreIR WASM static data needs {} pages, exceeding the baals-wasm-v1 limit of 16",
+                memory_pages
+            ));
+        }
+
+        let image_len = (self.cursor - SLOT_BASE) as usize;
+        let mut image = vec![0u8; image_len];
+        for (addr, bytes) in &self.writes {
+            if *addr < SLOT_BASE {
+                return self.error("internal error: static write before slot base");
+            }
+            let start = (*addr - SLOT_BASE) as usize;
+            let end = start
+                .checked_add(bytes.len())
+                .ok_or_else(|| "static image overflow".to_string())?;
+            if end > image.len() {
+                return self.error("internal error: static write past image end");
+            }
+            image[start..end].copy_from_slice(bytes);
+        }
+
+        let mut wat = String::new();
+        wat.push_str("(module\n");
+        wat.push_str(&imports);
+        wat.push_str(&format!(
+            "  (memory (export \"memory\") {} 16)\n",
+            memory_pages
+        ));
+        wat.push_str(&format!(
+            "  (global $heap (mut i32) (i32.const {}))\n",
+            heap_base
+        ));
+        if !image.is_empty() {
+            wat.push_str(&format!("  (data (i32.const {}) \"", SLOT_BASE));
+            for byte in &image {
+                wat.push_str(&format!("\\{:02x}", byte));
+            }
+            wat.push_str("\")\n");
+        }
+        wat.push_str(&wat_helpers(self.storage_used));
+        wat.push_str(&self.wat_main()?);
+        wat.push_str(")\n");
+
+        let wasm_bytes = wat::parse_str(&wat)
+            .map_err(|error| format!("CoreIR WASM back end produced invalid WAT: {error}"))?;
+        Ok(CoreWasmModule {
+            wasm_bytes,
+            imports: import_names,
+            exports: vec!["main".to_string(), "memory".to_string()],
+        })
+    }
+
+    fn wat_main(&self) -> Result<String, String> {
+        let mut out = String::new();
+        out.push_str("  (func $main_impl (result i64)\n");
+        out.push_str("    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32)\n");
+        for stmt in &self.handler.body {
+            self.emit_stmt(&mut out, stmt, 4)?;
+        }
+        // Return the last top-level GraphResult operand when it is a uint or bool.
+        let result_operand = self.handler.body.iter().rev().find_map(|stmt| match stmt {
+            Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
+                Some(data[0].clone())
+            }
+            _ => None,
+        });
+        if let Some(operand) = result_operand {
+            let addr = self.operand_addr(&operand)?;
+            out.push_str(&format!(
+                "    (if (result i64)\n      (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n      (then (i64.load (i32.const {})))\n      (else\n        (if (result i64)\n          (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n          (then (i64.load (i32.const {})))\n          (else (i64.const 0)))))\n",
+                addr, TAG_UINT, addr, addr, TAG_BOOL, addr
+            ));
+        } else {
+            out.push_str("    i64.const 0\n");
+        }
+        out.push_str("  )\n");
+        out.push_str(&format!(
+            "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const {}\n    call $main_impl\n    i64.store\n    i32.const 8\n  )\n",
+            0
+        ));
+        Ok(out)
+    }
+
+    fn emit_stmt(&self, out: &mut String, stmt: &Stmt, indent: usize) -> Result<(), String> {
+        let pad = " ".repeat(indent);
+        match stmt {
+            Stmt::Bind { result, expr, .. } => {
+                let dest = *self
+                    .slots
+                    .get(result)
+                    .ok_or_else(|| format!("missing slot for v{}", result.0))?;
+                self.emit_expr(out, dest, expr, indent)?;
+            }
+            Stmt::PutStorage { map, key, value } => {
+                let info = self
+                    .storage
+                    .get(map)
+                    .ok_or_else(|| format!("PutStorage targets undeclared map `{map}`"))?;
+                let key_addr = self.operand_addr(key)?;
+                let value_addr = self.operand_addr(value)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $storage_put\n",
+                    info.name_ptr,
+                    info.name_len,
+                    key_addr,
+                    KEY_BUF,
+                    value_addr,
+                    info.ty_code
+                ));
+            }
+            Stmt::Emit { event, data } => {
+                let event_ptr = self.blob_ptr(event.as_bytes());
+                let event_len = event.len() as u32;
+                if data.is_empty() {
+                    out.push_str(&format!(
+                        "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const 0\n{pad}i32.const 0\n{pad}call $emit_event\n",
+                        event_ptr, event_len
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{pad}i32.const {}\n{pad}local.set $ev_pos\n",
+                        EVENT_BUF
+                    ));
+                    for operand in data {
+                        let addr = self.operand_addr(operand)?;
+                        out.push_str(&format!(
+                            "{pad}i32.const {}\n{pad}local.get $ev_pos\n{pad}call $event_append\n{pad}local.set $ev_pos\n",
+                            addr
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}local.get $ev_pos\n{pad}i32.const {}\n{pad}i32.sub\n{pad}call $emit_event\n",
+                        event_ptr, event_len, EVENT_BUF, EVENT_BUF
+                    ));
+                }
+            }
+            Stmt::Revert { reason } => {
+                let ptr = self.blob_ptr(reason.as_bytes());
+                let len = reason.len() as u32;
+                // `env.baals_revert` records the reason and returns; stop the
+                // handler by returning from `main_impl` so the runtime (and
+                // the BaaLS node) sees the recorded revert instead of a trap.
+                out.push_str(&format!(
+                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $revert\n{pad}i64.const 0\n{pad}return\n",
+                    ptr, len
+                ));
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let cond_addr = self.operand_addr(condition)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {cond_addr}\n{pad}i32.load offset=16\n{pad}i32.const {}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n",
+                    TAG_BOOL
+                ));
+                out.push_str(&format!(
+                    "{pad}i32.const {cond_addr}\n{pad}i64.load\n{pad}i64.eqz\n{pad}i32.eqz\n{pad}if\n"
+                ));
+                for inner in then_body {
+                    self.emit_stmt(out, inner, indent + 2)?;
+                }
+                out.push_str(&format!("{pad}else\n"));
+                for inner in else_body {
+                    self.emit_stmt(out, inner, indent + 2)?;
+                }
+                out.push_str(&format!("{pad}end\n"));
+            }
+            Stmt::SetState { .. } => {
+                return Err("CoreIR WASM back end does not support SetState".to_string())
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_expr(
+        &self,
+        out: &mut String,
+        dest: u32,
+        expr: &ExprKind,
+        indent: usize,
+    ) -> Result<(), String> {
+        let pad = " ".repeat(indent);
+        match expr {
+            ExprKind::Const { value } => {
+                let lit = self.literal_addr(value)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {lit}\n{pad}i32.const {SLOT_SIZE}\n{pad}call $copy\n"
+                ));
+            }
+            ExprKind::CallerAddress | ExprKind::ContractId => {
+                let host = match expr {
+                    ExprKind::CallerAddress => HostFn::GetSender,
+                    _ => HostFn::GetContractId,
+                };
+                out.push_str(&format!(
+                    "{pad}i32.const {HOST_OUT}\n{pad}call {}\n{pad}i32.const 64\n{pad}call $alloc\n{pad}local.set $t0\n{pad}local.get $t0\n{pad}i32.const {HOST_OUT}\n{pad}i32.const 32\n{pad}call $hex_encode\n{pad}i32.const {dest}\n{pad}local.get $t0\n{pad}i32.store\n{pad}i32.const {dest}\n{pad}i32.const 64\n{pad}i32.store offset=4\n{pad}i32.const {dest}\n{pad}i32.const {TAG_TEXT}\n{pad}i32.store offset=16\n",
+                    host.wat_name()
+                ));
+            }
+            ExprKind::BlockHeight | ExprKind::Now => {
+                let host = if matches!(expr, ExprKind::Now) {
+                    HostFn::GetBlockTimestamp
+                } else {
+                    HostFn::GetBlockIndex
+                };
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}call {}\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {TAG_UINT}\n{pad}i32.store offset=16\n",
+                    host.wat_name()
+                ));
+            }
+            ExprKind::CheckedBinOp { op, left, right } => {
+                let a = self.operand_addr(left)?;
+                let b = self.operand_addr(right)?;
+                let helper = match op {
+                    super::BinaryOp::Add => "$u128_add",
+                    super::BinaryOp::Sub => "$u128_sub",
+                    super::BinaryOp::Mul => "$u128_mul",
+                    super::BinaryOp::Div => "$u128_divrem",
+                    super::BinaryOp::Rem => "$u128_divrem",
+                };
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n"
+                ));
+                if matches!(op, super::BinaryOp::Div | super::BinaryOp::Rem) {
+                    let want_rem = i32::from(matches!(op, super::BinaryOp::Rem));
+                    out.push_str(&format!("{pad}i32.const {want_rem}\n"));
+                }
+                out.push_str(&format!("{pad}call {helper}\n"));
+            }
+            ExprKind::And { left, right } | ExprKind::Or { left, right } => {
+                let a = self.operand_addr(left)?;
+                let b = self.operand_addr(right)?;
+                let combine = if matches!(expr, ExprKind::And { .. }) {
+                    "i64.and"
+                } else {
+                    "i64.or"
+                };
+                out.push_str(&format!(
+                    "{pad}i32.const {a}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_BOOL}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {b}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_BOOL}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i64.load\n{pad}i32.const {b}\n{pad}i64.load\n{pad}{combine}\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
+                ));
+            }
+            ExprKind::Not { operand } => {
+                let a = self.operand_addr(operand)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {a}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_BOOL}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i64.load\n{pad}i64.eqz\n{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
+                ));
+            }
+            ExprKind::HashSha256 { input } => {
+                let a = self.operand_addr(input)?;
+                let result_id = self
+                    .slots
+                    .iter()
+                    .find(|(_, addr)| **addr == dest)
+                    .map(|(id, _)| *id)
+                    .ok_or_else(|| "internal error: bind slot not found".to_string())?;
+                let buf = self
+                    .hash_buffers
+                    .get(&result_id)
+                    .copied()
+                    .ok_or_else(|| "internal error: hash buffer not allocated".to_string())?;
+                out.push_str(&format!(
+                    "{pad}i32.const {a}\n{pad}i32.load offset=16\n{pad}local.tee $t0\n{pad}i32.const {TAG_TEXT}\n{pad}i32.eq\n{pad}local.get $t0\n{pad}i32.const {TAG_BYTES}\n{pad}i32.eq\n{pad}i32.or\n{pad}i32.eqz\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {a}\n{pad}i32.load\n{pad}i32.const {a}\n{pad}i32.load offset=4\n{pad}i32.const {buf}\n{pad}call $hash_sha256\n{pad}i32.const {dest}\n{pad}i32.const {buf}\n{pad}i32.store\n{pad}i32.const {dest}\n{pad}i32.const 32\n{pad}i32.store offset=4\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BYTES}\n{pad}i32.store offset=16\n"
+                ));
+            }
+            ExprKind::StorageGet { map, key } => {
+                let info = self
+                    .storage
+                    .get(map)
+                    .ok_or_else(|| format!("StorageGet targets undeclared map `{map}`"))?;
+                let key_addr = self.operand_addr(key)?;
+                out.push_str(&format!(
+                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}call $storage_get\n",
+                    info.name_ptr,
+                    info.name_len,
+                    key_addr,
+                    KEY_BUF,
+                    info.ty_code
+                ));
+            }
+            ExprKind::Compare { .. } => {
+                return Err("CoreIR WASM back end does not support Compare".to_string())
+            }
+            ExprKind::Param { .. } => {
+                return Err("CoreIR WASM back end does not support Param".to_string())
+            }
+            ExprKind::StorageTake { .. } => {
+                return Err("CoreIR WASM back end does not support StorageTake".to_string())
+            }
+            ExprKind::AssetMint { .. } | ExprKind::AssetMerge { .. } => {
+                return Err("CoreIR WASM back end does not support linear assets".to_string())
+            }
+        }
+        Ok(())
+    }
+}
+
+fn align_up(value: u32, align: u32) -> u32 {
+    (value + align - 1) & !(align - 1)
+}
+
+fn wat_helpers(storage: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        r#"  (func $alloc (param $len i32) (result i32)
+    (local $ptr i32) (local $end i32) (local $pages i32) (local $need i32)
+    global.get $heap
+    i32.const 7
+    i32.add
+    i32.const -8
+    i32.and
+    local.tee $ptr
+    local.get $len
+    i32.add
+    local.tee $end
+    local.get $ptr
+    i32.lt_u
+    if
+      unreachable
+    end
+    local.get $end
+    i32.const {MAX_MEMORY_BYTES}
+    i32.gt_u
+    if
+      unreachable
+    end
+    local.get $end
+    i32.const 65535
+    i32.add
+    i32.const 16
+    i32.shr_u
+    local.tee $need
+    memory.size
+    local.tee $pages
+    i32.gt_u
+    if
+      local.get $need
+      local.get $pages
+      i32.sub
+      memory.grow
+      i32.const -1
+      i32.eq
+      if
+        unreachable
+      end
+    end
+    local.get $end
+    global.set $heap
+    local.get $ptr
+  )
+  (func $copy (param $dst i32) (param $src i32) (param $len i32)
+    (local $i i32)
+    block $done
+      loop $loop
+        local.get $i
+        local.get $len
+        i32.ge_u
+        br_if $done
+        local.get $dst
+        local.get $i
+        i32.add
+        local.get $src
+        local.get $i
+        i32.add
+        i32.load8_u
+        i32.store8
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+  )
+  (func $hex_encode (param $dst i32) (param $src i32) (param $len i32)
+    (local $i i32) (local $b i32) (local $d i32)
+    block $done
+      loop $loop
+        local.get $i
+        local.get $len
+        i32.ge_u
+        br_if $done
+        local.get $src
+        local.get $i
+        i32.add
+        i32.load8_u
+        local.set $b
+        local.get $dst
+        local.get $i
+        i32.const 1
+        i32.shl
+        i32.add
+        local.get $b
+        i32.const 4
+        i32.shr_u
+        local.tee $d
+        i32.const 10
+        i32.lt_u
+        if (result i32)
+          local.get $d
+          i32.const 48
+          i32.add
+        else
+          local.get $d
+          i32.const 87
+          i32.add
+        end
+        i32.store8
+        local.get $dst
+        local.get $i
+        i32.const 1
+        i32.shl
+        i32.add
+        i32.const 1
+        i32.add
+        local.get $b
+        i32.const 15
+        i32.and
+        local.tee $d
+        i32.const 10
+        i32.lt_u
+        if (result i32)
+          local.get $d
+          i32.const 48
+          i32.add
+        else
+          local.get $d
+          i32.const 87
+          i32.add
+        end
+        i32.store8
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+  )
+  (func $check_uint (param $p i32)
+    local.get $p
+    i32.load offset=16
+    i32.const {TAG_UINT}
+    i32.ne
+    if
+      unreachable
+    end
+  )
+"#
+    ));
+    out.push_str(
+        r#"  (func $u128_add (param $dst i32) (param $a i32) (param $b i32)
+    (local $a_lo i64) (local $a_hi i64) (local $b_lo i64) (local $b_hi i64)
+    (local $lo i64) (local $sum_hi i64) (local $hi i64) (local $carry i32) (local $ovf i32)
+    local.get $a
+    call $check_uint
+    local.get $b
+    call $check_uint
+    local.get $a
+    i64.load
+    local.set $a_lo
+    local.get $a
+    i64.load offset=8
+    local.set $a_hi
+    local.get $b
+    i64.load
+    local.set $b_lo
+    local.get $b
+    i64.load offset=8
+    local.set $b_hi
+    local.get $a_lo
+    local.get $b_lo
+    i64.add
+    local.tee $lo
+    local.get $a_lo
+    i64.lt_u
+    local.set $carry
+    local.get $a_hi
+    local.get $b_hi
+    i64.add
+    local.tee $sum_hi
+    local.get $a_hi
+    i64.lt_u
+    local.set $ovf
+    local.get $sum_hi
+    local.get $carry
+    i64.extend_i32_u
+    i64.add
+    local.tee $hi
+    local.get $sum_hi
+    i64.lt_u
+    local.get $ovf
+    i32.or
+    if
+      unreachable
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const 2
+    i32.store offset=16
+  )
+  (func $u128_sub (param $dst i32) (param $a i32) (param $b i32)
+    (local $a_lo i64) (local $a_hi i64) (local $b_lo i64) (local $b_hi i64)
+    (local $lo i64) (local $t i64) (local $hi i64) (local $borrow i32) (local $b2 i32) (local $b3 i32)
+    local.get $a
+    call $check_uint
+    local.get $b
+    call $check_uint
+    local.get $a
+    i64.load
+    local.set $a_lo
+    local.get $a
+    i64.load offset=8
+    local.set $a_hi
+    local.get $b
+    i64.load
+    local.set $b_lo
+    local.get $b
+    i64.load offset=8
+    local.set $b_hi
+    local.get $a_lo
+    local.get $b_lo
+    i64.sub
+    local.set $lo
+    local.get $a_lo
+    local.get $b_lo
+    i64.lt_u
+    local.set $borrow
+    local.get $a_hi
+    local.get $b_hi
+    i64.sub
+    local.set $t
+    local.get $a_hi
+    local.get $b_hi
+    i64.lt_u
+    local.set $b2
+    local.get $t
+    local.get $borrow
+    i64.extend_i32_u
+    i64.sub
+    local.set $hi
+    local.get $borrow
+    i64.extend_i32_u
+    local.get $t
+    i64.gt_u
+    local.set $b3
+    local.get $b2
+    local.get $b3
+    i32.or
+    if
+      unreachable
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const 2
+    i32.store offset=16
+  )
+"#,
+    );
+
+    // u128_mul: schoolbook 4x4 base-2^32 limbs.
+    out.push_str("  (func $u128_mul (param $dst i32) (param $a i32) (param $b i32)\n");
+    out.push_str("    (local $a0 i64) (local $a1 i64) (local $a2 i64) (local $a3 i64)\n");
+    out.push_str("    (local $b0 i64) (local $b1 i64) (local $b2 i64) (local $b3 i64)\n");
+    out.push_str("    (local $alo i64) (local $ahi i64) (local $blo i64) (local $bhi i64)\n");
+    out.push_str("    (local $carry i64) (local $t i64) (local $lo i64) (local $hi i64)\n");
+    for i in 0..8 {
+        out.push_str(&format!("    (local $r{i} i64)\n"));
+    }
+    out.push_str(
+        "    local.get $a\n    call $check_uint\n    local.get $b\n    call $check_uint\n",
+    );
+    out.push_str("    local.get $a\n    i64.load\n    local.tee $alo\n    i64.const 0xffffffff\n    i64.and\n    local.set $a0\n");
+    out.push_str("    local.get $alo\n    i64.const 32\n    i64.shr_u\n    local.set $a1\n");
+    out.push_str("    local.get $a\n    i64.load offset=8\n    local.tee $ahi\n    i64.const 0xffffffff\n    i64.and\n    local.set $a2\n");
+    out.push_str("    local.get $ahi\n    i64.const 32\n    i64.shr_u\n    local.set $a3\n");
+    out.push_str("    local.get $b\n    i64.load\n    local.tee $blo\n    i64.const 0xffffffff\n    i64.and\n    local.set $b0\n");
+    out.push_str("    local.get $blo\n    i64.const 32\n    i64.shr_u\n    local.set $b1\n");
+    out.push_str("    local.get $b\n    i64.load offset=8\n    local.tee $bhi\n    i64.const 0xffffffff\n    i64.and\n    local.set $b2\n");
+    out.push_str("    local.get $bhi\n    i64.const 32\n    i64.shr_u\n    local.set $b3\n");
+    for i in 0..4 {
+        out.push_str("    i64.const 0\n    local.set $carry\n");
+        for j in 0..4 {
+            out.push_str(&format!(
+                "    local.get $r{}\n    local.get $a{}\n    local.get $b{}\n    i64.mul\n    i64.add\n    local.get $carry\n    i64.add\n    local.tee $t\n    i64.const 0xffffffff\n    i64.and\n    local.set $r{}\n    local.get $t\n    i64.const 32\n    i64.shr_u\n    local.set $carry\n",
+                i + j,
+                i,
+                j,
+                i + j
+            ));
+        }
+        out.push_str(&format!(
+            "    local.get $carry\n    local.set $r{}\n",
+            i + 4
+        ));
+    }
+    out.push_str(
+        r#"    local.get $r4
+    local.get $r5
+    i64.or
+    local.get $r6
+    i64.or
+    local.get $r7
+    i64.or
+    i64.eqz
+    i32.eqz
+    if
+      unreachable
+    end
+    local.get $r0
+    local.get $r1
+    i64.const 32
+    i64.shl
+    i64.or
+    local.set $lo
+    local.get $r2
+    local.get $r3
+    i64.const 32
+    i64.shl
+    i64.or
+    local.set $hi
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const 2
+    i32.store offset=16
+  )
+"#,
+    );
+
+    // u128_divrem: restoring binary long division over 128 bits.
+    out.push_str(
+        r#"  (func $u128_divrem (param $dst i32) (param $a i32) (param $b i32) (param $want_rem i32)
+    (local $xlo i64) (local $xhi i64) (local $dlo i64) (local $dhi i64)
+    (local $qlo i64) (local $qhi i64) (local $r0 i64) (local $r1 i64) (local $r2 i64)
+    (local $bit i64) (local $top i64) (local $t0 i64) (local $t1 i64) (local $t2 i64)
+    (local $ge i32) (local $borrow0 i32) (local $borrow1 i32) (local $b1a i32) (local $b1b i32) (local $i i32)
+    local.get $a
+    call $check_uint
+    local.get $b
+    call $check_uint
+    local.get $a
+    i64.load
+    local.set $xlo
+    local.get $a
+    i64.load offset=8
+    local.set $xhi
+    local.get $b
+    i64.load
+    local.tee $dlo
+    local.get $b
+    i64.load offset=8
+    local.tee $dhi
+    i64.or
+    i64.eqz
+    if
+      unreachable
+    end
+    i32.const 128
+    local.set $i
+    block $done
+      loop $loop
+        local.get $xhi
+        i64.const 63
+        i64.shr_u
+        local.set $bit
+        local.get $xhi
+        i64.const 1
+        i64.shl
+        local.get $xlo
+        i64.const 63
+        i64.shr_u
+        i64.or
+        local.set $xhi
+        local.get $xlo
+        i64.const 1
+        i64.shl
+        local.set $xlo
+        local.get $r1
+        i64.const 63
+        i64.shr_u
+        local.set $top
+        local.get $r2
+        i64.const 1
+        i64.shl
+        local.get $top
+        i64.or
+        local.set $r2
+        local.get $r1
+        i64.const 1
+        i64.shl
+        local.get $r0
+        i64.const 63
+        i64.shr_u
+        i64.or
+        local.set $r1
+        local.get $r0
+        i64.const 1
+        i64.shl
+        local.get $bit
+        i64.or
+        local.set $r0
+        local.get $r2
+        i64.const 0
+        i64.ne
+        local.get $r1
+        local.get $dhi
+        i64.gt_u
+        i32.or
+        local.get $r1
+        local.get $dhi
+        i64.eq
+        local.get $r0
+        local.get $dlo
+        i64.ge_u
+        i32.and
+        i32.or
+        local.set $ge
+        local.get $ge
+        if
+          local.get $r0
+          local.get $dlo
+          i64.sub
+          local.set $t0
+          local.get $r0
+          local.get $dlo
+          i64.lt_u
+          local.set $borrow0
+          local.get $r1
+          local.get $dhi
+          i64.sub
+          local.set $t1
+          local.get $r1
+          local.get $dhi
+          i64.lt_u
+          local.set $b1a
+          local.get $t1
+          local.get $borrow0
+          i64.extend_i32_u
+          i64.sub
+          local.set $t2
+          local.get $t1
+          local.get $borrow0
+          i64.extend_i32_u
+          i64.lt_u
+          local.set $b1b
+          local.get $b1a
+          local.get $b1b
+          i32.or
+          local.set $borrow1
+          local.get $r2
+          local.get $borrow1
+          i64.extend_i32_u
+          i64.sub
+          local.set $r2
+          local.get $t0
+          local.set $r0
+          local.get $t2
+          local.set $r1
+        end
+        local.get $qhi
+        i64.const 1
+        i64.shl
+        local.get $qlo
+        i64.const 63
+        i64.shr_u
+        i64.or
+        local.set $qhi
+        local.get $qlo
+        i64.const 1
+        i64.shl
+        local.get $ge
+        i64.extend_i32_u
+        i64.or
+        local.set $qlo
+        local.get $i
+        i32.const 1
+        i32.sub
+        local.tee $i
+        i32.eqz
+        br_if $done
+        br $loop
+      end
+    end
+    local.get $want_rem
+    if
+      local.get $dst
+      local.get $r0
+      i64.store
+      local.get $dst
+      local.get $r1
+      i64.store offset=8
+    else
+      local.get $dst
+      local.get $qlo
+      i64.store
+      local.get $dst
+      local.get $qhi
+      i64.store offset=8
+    end
+    local.get $dst
+    i32.const 2
+    i32.store offset=16
+  )
+"#,
+    );
+
+    out.push_str(&format!(
+        r#"  (func $build_key (param $map_ptr i32) (param $map_len i32) (param $key_slot i32) (result i32)
+    (local $kptr i32) (local $klen i32) (local $total i32)
+    local.get $key_slot
+    i32.load offset=16
+    i32.const {TAG_TEXT}
+    i32.ne
+    if
+      unreachable
+    end
+    local.get $key_slot
+    i32.load
+    local.set $kptr
+    local.get $key_slot
+    i32.load offset=4
+    local.set $klen
+    local.get $map_len
+    i32.const 1
+    i32.add
+    local.get $klen
+    i32.add
+    local.tee $total
+    i32.const {KEY_BUF_CAP}
+    i32.gt_u
+    if
+      unreachable
+    end
+    i32.const {KEY_BUF}
+    local.get $map_ptr
+    local.get $map_len
+    call $copy
+    i32.const {KEY_BUF}
+    local.get $map_len
+    i32.add
+    i32.const 0
+    i32.store8
+    i32.const {KEY_BUF}
+    local.get $map_len
+    i32.add
+    i32.const 1
+    i32.add
+    local.get $kptr
+    local.get $klen
+    call $copy
+    local.get $total
+  )
+"#
+    ));
+
+    // event_append: append tagged value at $slot to event buffer position $pos,
+    // returning the new position.
+    out.push_str(&format!(
+        r#"  (func $event_append (param $slot i32) (param $pos i32) (result i32)
+    (local $tag i32) (local $len i32) (local $ptr i32)
+    local.get $pos
+    i32.const {EVENT_END}
+    i32.ge_u
+    if
+      unreachable
+    end
+    local.get $pos
+    local.get $slot
+    i32.load offset=16
+    local.tee $tag
+    i32.store8
+    local.get $pos
+    i32.const 1
+    i32.add
+    local.set $pos
+    local.get $tag
+    i32.const {TAG_BOOL}
+    i32.eq
+    if
+      local.get $pos
+      i32.const {EVENT_END}
+      i32.gt_u
+      if
+        unreachable
+      end
+      local.get $pos
+      local.get $slot
+      i32.load8_u
+      i32.store8
+      local.get $pos
+      i32.const 1
+      i32.add
+      return
+    end
+    local.get $tag
+    i32.const {TAG_UINT}
+    i32.eq
+    if
+      local.get $pos
+      i32.const 16
+      i32.add
+      local.tee $len
+      i32.const {EVENT_END}
+      i32.gt_u
+      if
+        unreachable
+      end
+      local.get $pos
+      local.get $slot
+      i32.const 16
+      call $copy
+      local.get $len
+      return
+    end
+    local.get $tag
+    i32.const {TAG_TEXT}
+    i32.eq
+    local.get $tag
+    i32.const {TAG_BYTES}
+    i32.eq
+    i32.or
+    if
+      local.get $slot
+      i32.load
+      local.set $ptr
+      local.get $slot
+      i32.load offset=4
+      local.set $len
+      local.get $pos
+      i32.const 4
+      i32.add
+      local.get $len
+      i32.add
+      local.tee $tag
+      i32.const {EVENT_END}
+      i32.gt_u
+      if
+        unreachable
+      end
+      local.get $pos
+      local.get $len
+      i32.store
+      local.get $pos
+      i32.const 4
+      i32.add
+      local.get $ptr
+      local.get $len
+      call $copy
+      local.get $tag
+      return
+    end
+    unreachable
+  )
+"#,
+        EVENT_END = EVENT_BUF + EVENT_BUF_CAP
+    ));
+
+    if storage {
+        out.push_str(&format!(
+            r#"  (func $storage_get (param $dst i32) (param $key_ptr i32) (param $key_len i32) (param $ty i32)
+    (local $ret i32) (local $ptr i32)
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {READ_BUF}
+    i32.const {READ_BUF_CAP}
+    call $storage_read
+    local.tee $ret
+    i32.const 0
+    i32.lt_s
+    if
+      unreachable
+    end
+    local.get $ty
+    i32.const {TAG_UINT}
+    i32.eq
+    if
+      local.get $ret
+      i32.eqz
+      if
+        local.get $dst
+        i64.const 0
+        i64.store
+        local.get $dst
+        i64.const 0
+        i64.store offset=8
+      else
+        local.get $ret
+        i32.const 16
+        i32.ne
+        if
+          unreachable
+        end
+        local.get $dst
+        i32.const {READ_BUF}
+        i64.load
+        i64.store
+        local.get $dst
+        i32.const {READ_BUF}
+        i64.load offset=8
+        i64.store offset=8
+      end
+      local.get $dst
+      i32.const {TAG_UINT}
+      i32.store offset=16
+    else
+      local.get $ty
+      i32.const {TAG_BOOL}
+      i32.eq
+      if
+        local.get $ret
+        i32.eqz
+        if
+          local.get $dst
+          i64.const 0
+          i64.store
+        else
+          local.get $ret
+          i32.const 1
+          i32.ne
+          if
+            unreachable
+          end
+          local.get $dst
+          i32.const {READ_BUF}
+          i32.load8_u
+          i64.extend_i32_u
+          i64.store
+        end
+        local.get $dst
+        i32.const {TAG_BOOL}
+        i32.store offset=16
+      else
+        local.get $ret
+        i32.eqz
+        if
+          local.get $dst
+          i32.const 0
+          i32.store
+          local.get $dst
+          i32.const 0
+          i32.store offset=4
+        else
+          local.get $ret
+          call $alloc
+          local.set $ptr
+          local.get $ptr
+          i32.const {READ_BUF}
+          local.get $ret
+          call $copy
+          local.get $dst
+          local.get $ptr
+          i32.store
+          local.get $dst
+          local.get $ret
+          i32.store offset=4
+        end
+        local.get $dst
+        local.get $ty
+        i32.store offset=16
+      end
+    end
+  )
+  (func $storage_put (param $key_ptr i32) (param $key_len i32) (param $value_ptr i32) (param $ty i32)
+    local.get $ty
+    i32.const {TAG_UINT}
+    i32.eq
+    if
+      local.get $value_ptr
+      i32.load offset=16
+      i32.const {TAG_UINT}
+      i32.ne
+      if
+        unreachable
+      end
+      i32.const {TEMP_SLOT}
+      local.get $key_ptr
+      local.get $key_len
+      i32.const {TAG_UINT}
+      call $storage_get
+      i32.const {TEMP_SLOT}
+      i32.const {TEMP_SLOT}
+      local.get $value_ptr
+      call $u128_add
+      local.get $key_ptr
+      local.get $key_len
+      i32.const {TEMP_SLOT}
+      i32.const 16
+      call $storage_write
+      if
+        unreachable
+      end
+    else
+      local.get $ty
+      i32.const {TAG_BOOL}
+      i32.eq
+      if
+        local.get $value_ptr
+        i32.load offset=16
+        i32.const {TAG_BOOL}
+        i32.ne
+        if
+          unreachable
+        end
+        local.get $key_ptr
+        local.get $key_len
+        local.get $value_ptr
+        i32.const 1
+        call $storage_write
+        if
+          unreachable
+        end
+      else
+        local.get $value_ptr
+        i32.load offset=16
+        local.get $ty
+        i32.ne
+        if
+          unreachable
+        end
+        local.get $key_ptr
+        local.get $key_len
+        local.get $value_ptr
+        i32.load
+        local.get $value_ptr
+        i32.load offset=4
+        call $storage_write
+        if
+          unreachable
+        end
+      end
+    end
+  )
+"#
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::core::{
+        AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, ExprKind, Handler, Literal,
+        Operand, Param, SendMessage, Stmt, StorageField, ValueId,
+    };
+    use crate::wasm::WasmRuntime;
+    use sha2::{Digest, Sha256};
+
+    fn simulate(contract: &CoreContract) -> Result<crate::wasm::SimulationResult, String> {
+        let module = compile_core_contract(contract)?;
+        let validation = crate::validation::validate_wasm_against_profile(
+            &module.wasm_bytes,
+            &crate::validation::baals_wasm_v1_profile(),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(validation.status, "pass", "{:?}", validation.errors);
+        let runtime = WasmRuntime::new(&Config::default()).map_err(|error| error.to_string())?;
+        runtime
+            .simulate(&module.wasm_bytes, serde_json::json!({}), 1_000_000)
+            .map_err(|error| error.to_string())
+    }
+
+    fn map(name: &str, value: CoreType) -> StorageField {
+        StorageField {
+            name: name.to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(value),
+                max_entries: None,
+            },
+        }
+    }
+
+    fn handler(body: Vec<Stmt>) -> Handler {
+        Handler {
+            name: "main".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body,
+            sends: vec![],
+        }
+    }
+
+    fn contract_with(storage: Vec<StorageField>, body: Vec<Stmt>) -> CoreContract {
+        CoreContract::new("Test")
+            .with_storage(storage)
+            .with_handler(handler(body))
+    }
+
+    fn bind(result: u32, expr: ExprKind) -> Stmt {
+        Stmt::Bind {
+            result: ValueId(result),
+            linear: false,
+            expr,
+        }
+    }
+
+    fn constant(result: u32, value: Literal) -> Stmt {
+        bind(result, ExprKind::Const { value })
+    }
+
+    fn put(map: &str, key: &str, value: Operand) -> Stmt {
+        Stmt::PutStorage {
+            map: map.to_string(),
+            key: Operand::Lit(Literal::Text(key.to_string())),
+            value,
+        }
+    }
+
+    fn get(result: u32, map: &str, key: &str) -> Stmt {
+        bind(
+            result,
+            ExprKind::StorageGet {
+                map: map.to_string(),
+                key: Operand::Lit(Literal::Text(key.to_string())),
+            },
+        )
+    }
+
+    fn var(id: u32) -> Operand {
+        Operand::Var(ValueId(id))
+    }
+
+    fn event_data(result: &crate::wasm::SimulationResult, index: usize) -> Vec<u8> {
+        let text = result.events[index].data["data"].as_str().unwrap();
+        hex::decode(text.strip_prefix("0x").unwrap()).unwrap()
+    }
+
+    fn u128_contract_with_literals(expr: ExprKind) -> CoreContract {
+        contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                bind(0, expr),
+                put("storage", "out", var(0)),
+                get(1, "storage", "out"),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(1)],
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn compiles_storage_rw_and_runs() {
+        let contract = u128_contract_with_literals(ExprKind::Const {
+            value: Literal::UInt(42),
+        });
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(module.exports, vec!["main", "memory"]);
+        assert_eq!(
+            module.imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string(),
+                "env.baals_emit_event".to_string(),
+            ]
+        );
+        let again = compile_core_contract(&contract).unwrap();
+        assert_eq!(
+            module.wasm_bytes, again.wasm_bytes,
+            "compilation is deterministic"
+        );
+
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(42));
+        let stored = result
+            .env_storage
+            .get(b"storage\0out".as_slice())
+            .expect("stored value");
+        assert_eq!(stored.len(), 16);
+        assert_eq!(
+            u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+            42
+        );
+    }
+
+    #[test]
+    fn u128_arithmetic_helpers_work_for_large_values() {
+        let big = (1u128 << 100) + 7;
+        let a = Literal::UInt(big);
+        let b = Literal::UInt(1000);
+        let cases = [
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: Operand::Lit(a.clone()),
+                    right: Operand::Lit(b.clone()),
+                },
+                big + 1000,
+            ),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Sub,
+                    left: Operand::Lit(a.clone()),
+                    right: Operand::Lit(b.clone()),
+                },
+                big - 1000,
+            ),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Mul,
+                    left: Operand::Lit(Literal::UInt(123_456_789_012_345)),
+                    right: Operand::Lit(Literal::UInt(987_654_321_098_765)),
+                },
+                123_456_789_012_345u128 * 987_654_321_098_765u128,
+            ),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Div,
+                    left: Operand::Lit(a.clone()),
+                    right: Operand::Lit(b.clone()),
+                },
+                big / 1000,
+            ),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Rem,
+                    left: Operand::Lit(a),
+                    right: Operand::Lit(b),
+                },
+                big % 1000,
+            ),
+        ];
+        for (expr, expected) in cases {
+            let contract = u128_contract_with_literals(expr);
+            let result = simulate(&contract).unwrap();
+            let stored = result.env_storage.get(b"storage\0out".as_slice()).unwrap();
+            let value = u128::from_le_bytes(stored.as_slice().try_into().unwrap());
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn u128_arithmetic_failure_cases_trap() {
+        let max = Literal::UInt(u128::MAX);
+        let cases = [
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Add,
+                left: Operand::Lit(max.clone()),
+                right: Operand::Lit(Literal::UInt(1)),
+            },
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Sub,
+                left: Operand::Lit(Literal::UInt(0)),
+                right: Operand::Lit(Literal::UInt(1)),
+            },
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Mul,
+                left: Operand::Lit(max),
+                right: Operand::Lit(Literal::UInt(2)),
+            },
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Div,
+                left: Operand::Lit(Literal::UInt(10)),
+                right: Operand::Lit(Literal::UInt(0)),
+            },
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Rem,
+                left: Operand::Lit(Literal::UInt(10)),
+                right: Operand::Lit(Literal::UInt(0)),
+            },
+        ];
+        for expr in cases {
+            let contract = u128_contract_with_literals(expr);
+            let error = simulate(&contract).unwrap_err();
+            assert!(
+                error.contains("unreachable") || error.contains("Execution failed"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn amount_maps_accumulate_and_trap_on_overflow() {
+        let contract = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(5)),
+                put("storage", "k", var(0)),
+                constant(1, Literal::UInt(7)),
+                put("storage", "k", var(1)),
+                get(2, "storage", "k"),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(2)],
+                },
+            ],
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(12));
+        let stored = result.env_storage.get(b"storage\0k".as_slice()).unwrap();
+        assert_eq!(
+            u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+            12
+        );
+
+        let overflow = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(u128::MAX)),
+                put("storage", "k", var(0)),
+                constant(1, Literal::UInt(1)),
+                put("storage", "k", var(1)),
+            ],
+        );
+        assert!(simulate(&overflow).is_err());
+    }
+
+    #[test]
+    fn scalar_storage_roundtrips_text_bool_and_bytes() {
+        let contract = contract_with(
+            vec![
+                map("texts", CoreType::Text),
+                map("flags", CoreType::Bool),
+                map("blobs", CoreType::Bytes),
+            ],
+            vec![
+                constant(0, Literal::Text("hello".to_string())),
+                put("texts", "k", var(0)),
+                constant(1, Literal::Text("world".to_string())),
+                put("texts", "k", var(1)),
+                constant(2, Literal::Text("k".to_string())),
+                bind(
+                    3,
+                    ExprKind::StorageGet {
+                        map: "texts".to_string(),
+                        key: var(2),
+                    },
+                ),
+                put("texts", "echo", var(3)),
+                get(4, "texts", "missing"),
+                put("texts", "empty_text", var(4)),
+                constant(5, Literal::Bool(true)),
+                put("flags", "f", var(5)),
+                get(6, "flags", "f"),
+                bind(7, ExprKind::Not { operand: var(6) }),
+                put("flags", "not_f", var(7)),
+                get(8, "flags", "missing"),
+                put("flags", "default", var(8)),
+                constant(9, Literal::Bytes(vec![0, 1, 255])),
+                put("blobs", "b", var(9)),
+                get(10, "blobs", "b"),
+                put("blobs", "b2", var(10)),
+                get(11, "blobs", "missing"),
+                put("blobs", "empty", var(11)),
+                Stmt::Emit {
+                    event: "Values".to_string(),
+                    data: vec![var(3), var(6), var(8), var(10)],
+                },
+            ],
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(
+            result.env_storage.get(b"texts\0k".as_slice()).unwrap(),
+            b"world"
+        );
+        assert_eq!(
+            result.env_storage.get(b"texts\0echo".as_slice()).unwrap(),
+            b"world"
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"texts\0empty_text".as_slice())
+                .unwrap(),
+            b""
+        );
+        assert_eq!(
+            result.env_storage.get(b"flags\0f".as_slice()).unwrap(),
+            &[1]
+        );
+        assert_eq!(
+            result.env_storage.get(b"flags\0not_f".as_slice()).unwrap(),
+            &[0]
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"flags\0default".as_slice())
+                .unwrap(),
+            &[0]
+        );
+        assert_eq!(
+            result.env_storage.get(b"blobs\0b".as_slice()).unwrap(),
+            &[0, 1, 255]
+        );
+        assert_eq!(
+            result.env_storage.get(b"blobs\0b2".as_slice()).unwrap(),
+            &[0, 1, 255]
+        );
+        assert_eq!(
+            result.env_storage.get(b"blobs\0empty".as_slice()).unwrap(),
+            b""
+        );
+
+        assert_eq!(result.events.len(), 1);
+        assert_eq!(
+            result.events[0].name,
+            format!("0x{}", hex::encode(b"Values"))
+        );
+        let mut expected = Vec::new();
+        expected.push(TAG_TEXT as u8);
+        expected.extend_from_slice(&5u32.to_le_bytes());
+        expected.extend_from_slice(b"world");
+        expected.extend_from_slice(&[TAG_BOOL as u8, 1, TAG_BOOL as u8, 0]);
+        expected.push(TAG_BYTES as u8);
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&[0, 1, 255]);
+        assert_eq!(event_data(&result, 0), expected);
+    }
+
+    #[test]
+    fn runtime_if_selects_branches_and_rejects_non_bool_conditions() {
+        let make = |condition: bool| {
+            contract_with(
+                vec![map("flags", CoreType::Bool), map("texts", CoreType::Text)],
+                vec![
+                    constant(0, Literal::Bool(condition)),
+                    put("flags", "cond", var(0)),
+                    get(1, "flags", "cond"),
+                    Stmt::If {
+                        condition: var(1),
+                        then_body: vec![
+                            constant(2, Literal::Text("then".to_string())),
+                            put("texts", "branch", var(2)),
+                        ],
+                        else_body: vec![
+                            constant(3, Literal::Text("else".to_string())),
+                            put("texts", "branch", var(3)),
+                        ],
+                    },
+                    get(4, "texts", "branch"),
+                    put("texts", "out", var(4)),
+                ],
+            )
+        };
+        let taken = simulate(&make(true)).unwrap();
+        assert_eq!(
+            taken.env_storage.get(b"texts\0out".as_slice()).unwrap(),
+            b"then"
+        );
+        let not_taken = simulate(&make(false)).unwrap();
+        assert_eq!(
+            not_taken.env_storage.get(b"texts\0out".as_slice()).unwrap(),
+            b"else"
+        );
+
+        let bad_condition = contract_with(
+            vec![map("amounts", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(1)),
+                Stmt::If {
+                    condition: var(0),
+                    then_body: vec![],
+                    else_body: vec![],
+                },
+            ],
+        );
+        assert!(simulate(&bad_condition).is_err());
+    }
+
+    #[test]
+    fn boolean_logic_ops_work_and_reject_non_bools() {
+        let contract = contract_with(
+            vec![map("flags", CoreType::Bool)],
+            vec![
+                constant(0, Literal::Bool(false)),
+                bind(1, ExprKind::Not { operand: var(0) }),
+                put("flags", "not", var(1)),
+                constant(2, Literal::Bool(true)),
+                bind(
+                    3,
+                    ExprKind::And {
+                        left: var(1),
+                        right: var(2),
+                    },
+                ),
+                put("flags", "and", var(3)),
+                bind(
+                    4,
+                    ExprKind::Or {
+                        left: var(0),
+                        right: var(3),
+                    },
+                ),
+                put("flags", "or", var(4)),
+                bind(
+                    5,
+                    ExprKind::And {
+                        left: var(1),
+                        right: var(0),
+                    },
+                ),
+                put("flags", "and_false", var(5)),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(4)],
+                },
+            ],
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(1));
+        assert_eq!(
+            result.env_storage.get(b"flags\0not".as_slice()).unwrap(),
+            &[1]
+        );
+        assert_eq!(
+            result.env_storage.get(b"flags\0and".as_slice()).unwrap(),
+            &[1]
+        );
+        assert_eq!(
+            result.env_storage.get(b"flags\0or".as_slice()).unwrap(),
+            &[1]
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"flags\0and_false".as_slice())
+                .unwrap(),
+            &[0]
+        );
+
+        let bad = contract_with(
+            vec![map("amounts", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::Bool(false)),
+                constant(1, Literal::UInt(5)),
+                bind(
+                    2,
+                    ExprKind::And {
+                        left: var(0),
+                        right: var(1),
+                    },
+                ),
+            ],
+        );
+        assert!(simulate(&bad).is_err());
+
+        let bad_not = contract_with(
+            vec![map("amounts", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(5)),
+                bind(1, ExprKind::Not { operand: var(0) }),
+            ],
+        );
+        assert!(simulate(&bad_not).is_err());
+    }
+
+    #[test]
+    fn environment_reads_hit_baals_env_host_functions() {
+        let contract = contract_with(
+            vec![
+                map("ids", CoreType::Text),
+                map("nums", CoreType::UInt { bits: 128 }),
+            ],
+            vec![
+                bind(0, ExprKind::CallerAddress),
+                bind(1, ExprKind::ContractId),
+                bind(2, ExprKind::BlockHeight),
+                bind(3, ExprKind::Now),
+                put("ids", "sender", var(0)),
+                put("ids", "contract", var(1)),
+                put("nums", "height", var(2)),
+                put("nums", "now", var(3)),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(2)],
+                },
+            ],
+        );
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(
+            module.imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string(),
+                "env.baals_get_sender".to_string(),
+                "env.baals_get_contract_id".to_string(),
+                "env.baals_get_block_timestamp".to_string(),
+                "env.baals_get_block_index".to_string(),
+                "env.baals_emit_event".to_string(),
+            ]
+        );
+
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(1));
+        assert_eq!(
+            result.env_storage.get(b"ids\0sender".as_slice()).unwrap(),
+            "11".repeat(32).as_bytes()
+        );
+        assert_eq!(
+            result.env_storage.get(b"ids\0contract".as_slice()).unwrap(),
+            "22".repeat(32).as_bytes()
+        );
+        let height = result.env_storage.get(b"nums\0height".as_slice()).unwrap();
+        assert_eq!(
+            u128::from_le_bytes(height.as_slice().try_into().unwrap()),
+            1
+        );
+        let now = result.env_storage.get(b"nums\0now".as_slice()).unwrap();
+        assert!(u128::from_le_bytes(now.as_slice().try_into().unwrap()) > 0);
+    }
+
+    #[test]
+    fn hash_sha256_produces_digest_bytes_and_rejects_other_types() {
+        let contract = contract_with(
+            vec![map("blobs", CoreType::Bytes)],
+            vec![
+                bind(
+                    0,
+                    ExprKind::HashSha256 {
+                        input: Operand::Lit(Literal::Text("abc".to_string())),
+                    },
+                ),
+                put("blobs", "digest", var(0)),
+                get(1, "blobs", "digest"),
+                put("blobs", "echo", var(1)),
+                bind(
+                    2,
+                    ExprKind::HashSha256 {
+                        input: Operand::Lit(Literal::Bytes(vec![])),
+                    },
+                ),
+                put("blobs", "empty", var(2)),
+            ],
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(
+            result.env_storage.get(b"blobs\0digest".as_slice()).unwrap(),
+            Sha256::digest(b"abc").as_slice()
+        );
+        assert_eq!(
+            result.env_storage.get(b"blobs\0echo".as_slice()).unwrap(),
+            Sha256::digest(b"abc").as_slice()
+        );
+        assert_eq!(
+            result.env_storage.get(b"blobs\0empty".as_slice()).unwrap(),
+            Sha256::digest(b"").as_slice()
+        );
+
+        let bad = contract_with(
+            vec![map("amounts", CoreType::UInt { bits: 128 })],
+            vec![bind(
+                0,
+                ExprKind::HashSha256 {
+                    input: Operand::Lit(Literal::UInt(5)),
+                },
+            )],
+        );
+        assert!(simulate(&bad).is_err());
+    }
+
+    #[test]
+    fn emit_event_encodes_tagged_operand_payloads() {
+        let big = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128;
+        let contract = contract_with(
+            vec![],
+            vec![
+                constant(0, Literal::UInt(big)),
+                constant(1, Literal::Bool(true)),
+                constant(2, Literal::Text("hi".to_string())),
+                constant(3, Literal::Bytes(vec![0xde, 0xad])),
+                Stmt::Emit {
+                    event: "Mixed".to_string(),
+                    data: vec![var(0), var(1), var(2), var(3)],
+                },
+                Stmt::Emit {
+                    event: "Empty".to_string(),
+                    data: vec![],
+                },
+            ],
+        );
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(0));
+        assert_eq!(result.events.len(), 2);
+        assert_eq!(
+            result.events[0].name,
+            format!("0x{}", hex::encode(b"Mixed"))
+        );
+        let mut expected = Vec::new();
+        expected.push(TAG_UINT as u8);
+        expected.extend_from_slice(&big.to_le_bytes());
+        expected.extend_from_slice(&[TAG_BOOL as u8, 1]);
+        expected.push(TAG_TEXT as u8);
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(b"hi");
+        expected.push(TAG_BYTES as u8);
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(&[0xde, 0xad]);
+        assert_eq!(event_data(&result, 0), expected);
+        assert_eq!(
+            result.events[1].name,
+            format!("0x{}", hex::encode(b"Empty"))
+        );
+        assert!(event_data(&result, 1).is_empty());
+    }
+
+    #[test]
+    fn revert_records_reason_and_stops_execution() {
+        let contract = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![
+                constant(0, Literal::UInt(5)),
+                put("storage", "k", var(0)),
+                Stmt::Emit {
+                    event: "BeforeRevert".to_string(),
+                    data: vec![],
+                },
+                Stmt::Revert {
+                    reason: "stopped".to_string(),
+                },
+                constant(1, Literal::UInt(9)),
+                put("storage", "k", var(1)),
+            ],
+        );
+        let error = simulate(&contract).unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "Execution reverted: 0x{}",
+                hex::encode(b"stopped")
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unsupported_coreir_forms_are_refused_with_reasons() {
+        let base = || CoreContract::new("Test").with_handler(handler(vec![]));
+
+        let mut two_handlers = base();
+        two_handlers.handlers.push(handler(vec![]));
+        assert!(compile_core_contract(&two_handlers)
+            .unwrap_err()
+            .contains("exactly one handler"));
+
+        let mut with_param = base();
+        with_param.handlers[0].params.push(Param {
+            name: "amount".to_string(),
+            ty: CoreType::UInt { bits: 128 },
+        });
+        assert!(compile_core_contract(&with_param)
+            .unwrap_err()
+            .contains("does not support handler parameters"));
+
+        let mut actor = base();
+        actor.handlers[0].by = CallerSpec::Actor("owner".to_string());
+        assert!(compile_core_contract(&actor)
+            .unwrap_err()
+            .contains("only supports handler guards"));
+
+        let mut stateful = base();
+        stateful.handlers[0].in_state = Some("Open".to_string());
+        assert!(compile_core_contract(&stateful)
+            .unwrap_err()
+            .contains("typestate"));
+
+        let mut sending = base();
+        sending.handlers[0].sends.push(SendMessage {
+            route: "ping".to_string(),
+            recipient: Operand::Lit(Literal::Text("0xabc".to_string())),
+            value: Some(AssetTransfer {
+                asset: "Native".to_string(),
+                amount: Operand::Lit(Literal::UInt(1)),
+            }),
+        });
+        assert!(compile_core_contract(&sending)
+            .unwrap_err()
+            .contains("queued outgoing sends"));
+
+        let set_state = CoreContract::new("Test").with_handler(handler(vec![Stmt::SetState {
+            state: "Closed".to_string(),
+        }]));
+        assert!(compile_core_contract(&set_state)
+            .unwrap_err()
+            .contains("SetState"));
+
+        let linear = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![Stmt::Bind {
+                result: ValueId(0),
+                linear: true,
+                expr: ExprKind::Const {
+                    value: Literal::UInt(1),
+                },
+            }],
+        );
+        assert!(compile_core_contract(&linear)
+            .unwrap_err()
+            .contains("linear asset binds"));
+
+        let compare = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::Compare {
+                    op: super::super::CompareOp::Eq,
+                    left: Operand::Lit(Literal::UInt(1)),
+                    right: Operand::Lit(Literal::UInt(2)),
+                },
+            )],
+        );
+        assert!(compile_core_contract(&compare)
+            .unwrap_err()
+            .contains("Compare"));
+
+        let take = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![bind(
+                0,
+                ExprKind::StorageTake {
+                    map: "storage".to_string(),
+                    key: Operand::Lit(Literal::Text("k".to_string())),
+                    amount: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        assert!(compile_core_contract(&take)
+            .unwrap_err()
+            .contains("StorageTake"));
+
+        let mint = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::AssetMint {
+                    asset: "Coin".to_string(),
+                    cap: "Minter".to_string(),
+                    amount: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        assert!(compile_core_contract(&mint)
+            .unwrap_err()
+            .contains("linear asset"));
+
+        for (literal, needle) in [
+            (Literal::Unit, "unit literals"),
+            (Literal::Int(7), "signed integer literals"),
+        ] {
+            let contract = contract_with(vec![], vec![constant(0, literal)]);
+            assert!(compile_core_contract(&contract)
+                .unwrap_err()
+                .contains(needle));
+        }
+
+        let non_text_key = CoreContract::new("Test")
+            .with_storage(vec![StorageField {
+                name: "storage".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::UInt { bits: 128 }),
+                    value: Box::new(CoreType::UInt { bits: 128 }),
+                    max_entries: None,
+                },
+            }])
+            .with_handler(handler(vec![]));
+        assert!(compile_core_contract(&non_text_key)
+            .unwrap_err()
+            .contains("text-keyed storage maps"));
+
+        let bounded = CoreContract::new("Test")
+            .with_storage(vec![StorageField {
+                name: "storage".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Text),
+                    value: Box::new(CoreType::UInt { bits: 128 }),
+                    max_entries: Some(4),
+                },
+            }])
+            .with_handler(handler(vec![]));
+        assert!(compile_core_contract(&bounded)
+            .unwrap_err()
+            .contains("max_entries"));
+
+        let scalar = CoreContract::new("Test")
+            .with_storage(vec![StorageField {
+                name: "storage".to_string(),
+                ty: CoreType::Bool,
+            }])
+            .with_handler(handler(vec![]));
+        assert!(compile_core_contract(&scalar)
+            .unwrap_err()
+            .contains("only supports Map storage fields"));
+
+        let int_map = contract_with(vec![map("storage", CoreType::Int { bits: 128 })], vec![]);
+        assert!(compile_core_contract(&int_map)
+            .unwrap_err()
+            .contains("does not support storage value type"));
+
+        let undeclared = contract_with(
+            vec![],
+            vec![put("missing", "k", Operand::Lit(Literal::UInt(1)))],
+        );
+        assert!(compile_core_contract(&undeclared)
+            .unwrap_err()
+            .contains("undeclared storage map"));
+    }
+}

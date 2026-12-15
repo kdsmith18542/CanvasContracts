@@ -21,10 +21,12 @@ it, and every back end translates it. The Rust implementation lives in
 > `EmitEvent`, `Revert`, `CallContract` and `TransferValue` messages; see
 > [`graph-migration.md`](graph-migration.md)) are implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
-> deterministic `core_ir` safety-report section, and runs the Lean checker when
-> `core_cli` is available (see below); still to come: converting the remaining
-> graph node types and replacing the legacy graph → WASM build path with the
-> CoreIR back end.
+> deterministic `core_ir` safety-report section, requires the Lean `core_cli`
+> checker (see below), and emits `contract.wasm` through the CoreIR WASM back
+> end (`src/core/wasm_backend.rs`, `baals-wasm-v1`). Still to come: converting
+> the remaining graph node types, extending the WASM back end to the rest of
+> CoreIR (parameters, `Compare`, linear assets, sends, typestate), and retiring
+> the legacy graph → AST → WASM fallback for non-lowerable graphs.
 
 ## Data model
 
@@ -239,6 +241,45 @@ Lean program re-checks the core form before a build is accepted.
   form), refuses 22 deliberately corrupted core forms with the expected
   violation codes, and refuses non-canonical/truncated CBOR.
 
+### WASM back end (`baals-wasm-v1`)
+
+`core::wasm_backend::compile_core_contract` compiles a CoreIR contract into
+deterministic WASM bytes (generated WAT lowered with `wat::parse_str`). The
+supported subset is the shape graph lowering emits today:
+
+- one handler, no parameters, a `by anyone` guard, no typestate and no queued
+  sends;
+- `Map<text, u128 | asset | text | address | bool | bytes>` storage maps
+  without `max_entries`;
+- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`,
+  `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
+  `HashSha256` and `StorageGet`, plus `PutStorage`, `Emit`, `Revert` and
+  run-time `If`.
+
+Values live in 24-byte slots in linear memory (16-byte payload plus tag:
+`1` bool, `2` uint, `4` text, `5` bytes). u128 values use two little-endian
+i64 limbs; checked arithmetic traps on overflow, underflow, division by zero
+and type mismatches. Storage uses the `env.baals_storage_*` host functions with
+keys `<map name> 0x00 <UTF-8 key>`. Amount maps read-modify-write with checked
+addition; scalar maps overwrite and return typed defaults when missing. Values
+encode as 16-byte little-endian u128, one byte bool, or raw text/bytes. Events
+use the UTF-8 event name as topic and tag-prefixed operands as data (`tag`,
+then 16 bytes uint, 1 byte bool, or a 4-byte little-endian length followed by
+raw text/bytes). `Revert` calls `env.baals_revert` and returns from the handler
+so the runtime observes the recorded reason instead of a trap.
+
+`main(args_ptr, args_len) -> i32` writes the last top-level `GraphResult` uint
+or bool low limb (otherwise `0`) as an 8-byte little-endian i64 at offset 0 and
+returns `8`. Address reads (`CallerAddress`/`ContractId`) hex-encode the 32
+bytes written by the host into 64-character text. Unsupported CoreIR forms
+(parameters, `Compare`, linear binds/`StorageTake`/`AssetMint`/`AssetMerge`,
+`SetState`, multiple handlers, non-`anyone` guards, typestate, sends, non-text
+map keys, `max_entries`, unit/int literals) are refused with reasons. The
+module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
+memory cap. Unit tests run compiled modules through wasmtime for arithmetic,
+typed storage, branches, logic, environment reads, hashing, events, revert and
+refusal cases.
+
 ### Artifact build integration
 
 `artifact build` lowers the graph with `graph_lowering::lower_graph`:
@@ -247,31 +288,38 @@ Lean program re-checks the core form before a build is accepted.
   CBOR, SHA-256 = `core_ir_hash`) and `safety-report.json` gains a
   deterministic `core_ir` section:
   `{ "status": "lowered", "contract", "handler", "core_ir_hash",
-  "cbor_size_bytes", "notes" }`.
+  "cbor_size_bytes", "notes" }`. `contract.wasm` is emitted by the CoreIR WASM
+  back end (recorded as a note); if the back end refuses the lowered form the
+  build fails with `CoreIR WASM back end failed` rather than falling back.
 - When the graph cannot lower yet, the section records
   `{ "status": "not_lowerable", "reason": "<lowering error>" }` and no
   `core.cbor` is written; the legacy graph → AST → WASM pipeline still builds
-  the WASM artifact.
-- If `core_cli` is found (`CANVAS_LEAN_CORE_CLI` or
-  `lean/.lake/build/bin/core_cli`), the build runs `core_cli check` on
-  `core.cbor`, fails if the checker refuses or cannot run, and writes
-  `core-check.json` (`canvas.core-check.v1`: `core_ir_hash`, `checker`,
-  `accepted`, `exit_code`, `violations`, `error`). Its canonical JSON hash is
-  bound in `manifest.validation.core_check_hash` (covered by the manifest
-  signature). With `CANVAS_REQUIRE_LEAN=1` a missing checker fails a lowerable
-  build; otherwise a warning says it was skipped.
+  the WASM artifact (for example `DormancyOracle`).
+- The Lean `core_cli` checker is required for every lowerable build. It is
+  located through `CANVAS_LEAN_CORE_CLI`, next to the `canvas-contracts`
+  executable (so release archives ship `core_cli(.exe)` alongside the CLI), or
+  at `lean/.lake/build/bin/core_cli(.exe)`. The build runs `core_cli check` on
+  `core.cbor`, fails if the checker is missing, refuses, or cannot run, and
+  writes `core-check.json` (`canvas.core-check.v1`: `core_ir_hash`, `checker`,
+  `checker_sha256`, `accepted`, `exit_code`, `violations`, `error`). Its
+  canonical JSON hash is bound in `manifest.validation.core_check_hash`
+  (covered by the manifest signature).
 - `safety-report.json` stays reproducible across machines: the
   environment-dependent checker outcome lives only in the signed sidecar
-  binding, while `core_ir` is deterministic.
+  binding, while `core_ir` is deterministic (the checker binary's SHA-256 is
+  recorded in `core-check.json` instead of copying the large executable into
+  each bundle).
 - `artifact verify` re-derives the graph's canonical CoreIR, requires
   `core.cbor` to match byte for byte and the safety-report hash, and when
   `manifest.validation.core_check_hash` is present validates the sidecar hash,
-  schema, matching `core_ir_hash` and accepted/empty-violations status.
-  `ArtifactVerifyOutput` exposes `core_ir_hash` and `core_check_hash`.
+  schema, matching `core_ir_hash`, a well-formed `checker_sha256`, and
+  accepted/empty-violations status. `ArtifactVerifyOutput` exposes
+  `core_ir_hash` and `core_check_hash`.
 
 `tests/artifact_coreir_tests.rs` covers the emitted CoreIR, the checker
-sidecar/hash binding, `not_lowerable` reporting, tamper/missing/foreign-hash
-rejections and the CLI build/verify flow.
+sidecar/hash binding and checker binary hash, `not_lowerable` reporting,
+tamper/missing/foreign-hash rejections, built WASM execution and the CLI
+build/verify flow.
 
 ```rust
 use canvas_contracts::core::{Caller, Interpreter, Value};

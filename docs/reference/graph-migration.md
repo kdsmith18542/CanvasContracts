@@ -236,14 +236,21 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
 
 ## Not yet done
 
-- `artifact build` still compiles WASM through the legacy graph → AST → WASM
-  pipeline, but it now lowers supported graphs to CoreIR and emits `core.cbor`
-  plus the deterministic `core_ir` safety-report section, runs the Lean checker
-  when `core_cli` is available (`core-check.json` bound in
-  `manifest.validation.core_check_hash`), and records `not_lowerable` with the
-  reason otherwise. Replacing the WASM path with the CoreIR back end waits for
-  the remaining nodes.
+- `artifact build` emits `contract.wasm` through the CoreIR WASM back end
+  (`src/core/wasm_backend.rs`) for lowerable graphs, alongside `core.cbor` and
+  the deterministic `core_ir` safety-report section. The Lean checker is
+  mandatory for lowerable builds (`core-check.json` with `checker_sha256`
+  bound in `manifest.validation.core_check_hash`). Graphs outside the CoreIR
+  subset record `not_lowerable` with the reason and keep the legacy graph →
+  AST → WASM path (`DormancyOracle`). Lowerable CoreIR forms the WASM back end
+  does not support yet (for example queued sends from `CallContract`/
+  `TransferValue`, since `baals-wasm-v1` has no send host function) fail the
+  build with a back-end reason instead of falling back. Retiring the legacy
+  path waits for the remaining nodes and back-end features.
 - Converting the remaining nodes (`VerifySignature`/`DecodeProof` crypto/proof
   verification, external Chrono/Resurgence nodes, and merging/value-producing
   dynamic branches) comes with the back-end and library work; those graphs are
-  refused by both `lower_graph` and `graph_to_ccl` with reasons.
+  refused by both `lower_graph` and `graph_to_ccl` with reasons. The CoreIR
+  WASM back end also still refuses parameters, `Compare`, linear
+  binds/`StorageTake`/asset expressions, `SetState`, typestate, multiple
+  handlers, non-`anyone` guards and sends.

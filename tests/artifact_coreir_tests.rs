@@ -14,7 +14,6 @@ use canvas_contracts::artifact::hash::{
 use canvas_contracts::artifact::{ArtifactBuildOutput, SafetyReport, CORE_CHECK_SCHEMA};
 use canvas_contracts::config::Config;
 use canvas_contracts::core::graph_lowering::lower_graph;
-use canvas_contracts::core::lean_checker::locate_core_cli;
 use canvas_contracts::core::CoreType;
 use canvas_contracts::types::VisualGraph;
 use canvas_contracts::{
@@ -64,7 +63,10 @@ fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
         Some(expected_hash.as_str())
     );
     assert_eq!(report.core_ir.cbor_size_bytes, Some(expected_bytes.len()));
-    assert_eq!(report.core_ir.notes, lowered.notes);
+    let mut expected_notes = lowered.notes.clone();
+    expected_notes
+        .push("contract.wasm was emitted by the CoreIR WASM back end (baals-wasm-v1)".to_string());
+    assert_eq!(report.core_ir.notes, expected_notes);
     assert_eq!(report.core_ir.reason, None);
 
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
@@ -74,42 +76,40 @@ fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
         Some(expected_hash.as_str())
     );
 
-    if locate_core_cli().is_some() {
-        let check_path = output
-            .core_check_path
-            .as_ref()
-            .expect("core-check.json path");
-        assert_eq!(check_path, &output.output_dir.join("core-check.json"));
-        let check_value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(check_path).unwrap()).unwrap();
-        let expected_check_hash =
-            hash_value_prefixed(&canonicalize_json_value(&check_value)).unwrap();
-        assert_eq!(
-            manifest.validation.core_check_hash.as_deref(),
-            Some(expected_check_hash.as_str())
-        );
-        assert_eq!(
-            verified.core_check_hash.as_deref(),
-            Some(expected_check_hash.as_str())
-        );
-        let check: CoreCheckReport = serde_json::from_value(check_value).unwrap();
-        assert_eq!(check.schema, CORE_CHECK_SCHEMA);
-        assert_eq!(check.core_ir_hash, expected_hash);
-        assert_eq!(check.checker, "lean-core-cli");
-        assert!(check.accepted);
-        assert_eq!(check.exit_code, Some(0));
-        assert!(check.violations.is_empty());
-        assert!(check.error.is_none());
-        eprintln!(
-            "artifact build lowered storage_rw to CoreIR {} and Lean checker accepted it ({})",
-            expected_hash, expected_check_hash
-        );
-    } else {
-        assert!(output.core_check_path.is_none());
-        assert!(manifest.validation.core_check_hash.is_none());
-        assert!(verified.core_check_hash.is_none());
-        eprintln!("core_cli not available at build time; checker sidecar assertions skipped");
-    }
+    let check_path = output
+        .core_check_path
+        .as_ref()
+        .expect("core-check.json path");
+    assert_eq!(check_path, &output.output_dir.join("core-check.json"));
+    let check_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(check_path).unwrap()).unwrap();
+    let expected_check_hash = hash_value_prefixed(&canonicalize_json_value(&check_value)).unwrap();
+    assert_eq!(
+        manifest.validation.core_check_hash.as_deref(),
+        Some(expected_check_hash.as_str())
+    );
+    assert_eq!(
+        verified.core_check_hash.as_deref(),
+        Some(expected_check_hash.as_str())
+    );
+    let check: CoreCheckReport = serde_json::from_value(check_value).unwrap();
+    assert_eq!(check.schema, CORE_CHECK_SCHEMA);
+    assert_eq!(check.core_ir_hash, expected_hash);
+    assert_eq!(check.checker, "lean-core-cli");
+    let checker_sha256 = check
+        .checker_sha256
+        .as_deref()
+        .expect("checker binary hash is recorded");
+    assert_eq!(checker_sha256.len(), "sha256:".len() + 64);
+    assert!(checker_sha256.starts_with("sha256:"));
+    assert!(check.accepted);
+    assert_eq!(check.exit_code, Some(0));
+    assert!(check.violations.is_empty());
+    assert!(check.error.is_none());
+    eprintln!(
+        "artifact build lowered storage_rw to CoreIR {} and Lean checker accepted it ({})",
+        expected_hash, expected_check_hash
+    );
 }
 
 #[test]
@@ -209,10 +209,10 @@ fn verify_rejects_tampered_or_missing_coreir_file() {
 #[test]
 fn verify_rejects_tampered_or_missing_core_checker_report() {
     let (_tmp, output) = build_fixture("storage_rw");
-    let Some(check_path) = output.core_check_path.clone() else {
-        eprintln!("skipping core-check tamper test: Lean core_cli was not available at build time");
-        return;
-    };
+    let check_path = output
+        .core_check_path
+        .clone()
+        .expect("lowerable builds require the Lean checker");
     let original = std::fs::read_to_string(&check_path).unwrap();
 
     let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
@@ -242,10 +242,10 @@ fn verify_rejects_tampered_or_missing_core_checker_report() {
 #[test]
 fn verify_rejects_checker_report_for_a_different_coreir_hash() {
     let (_tmp, output) = build_fixture("storage_rw");
-    let Some(check_path) = output.core_check_path.clone() else {
-        eprintln!("skipping core-check hash-binding test: Lean core_cli was not available");
-        return;
-    };
+    let check_path = output
+        .core_check_path
+        .clone()
+        .expect("lowerable builds require the Lean checker");
     let original = std::fs::read_to_string(&check_path).unwrap();
     let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
     value["core_ir_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
@@ -266,6 +266,99 @@ fn verify_rejects_checker_report_for_a_different_coreir_hash() {
     );
 
     std::fs::write(&check_path, original).unwrap();
+}
+
+#[test]
+fn verify_rejects_missing_or_malformed_checker_binary_hash() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let check_path = output
+        .core_check_path
+        .clone()
+        .expect("core-check.json path");
+    let original = std::fs::read_to_string(&check_path).unwrap();
+
+    for replacement in [None, Some(serde_json::json!("sha256:not-a-digest"))] {
+        let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+        match &replacement {
+            Some(new_hash) => value["checker_sha256"] = new_hash.clone(),
+            None => {
+                value.as_object_mut().unwrap().remove("checker_sha256");
+            }
+        }
+        std::fs::write(&check_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+        manifest.validation.core_check_hash =
+            Some(hash_value_prefixed(&canonicalize_json_value(&value)).unwrap());
+        manifest.write_to_path(&output.manifest_path).unwrap();
+        let error = verify_artifact_manifest(&output.manifest_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checker_sha256"),
+            "unexpected error: {error}"
+        );
+    }
+
+    std::fs::write(&check_path, &original).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.core_check_hash = Some(
+        hash_value_prefixed(&canonicalize_json_value(
+            &serde_json::from_str::<serde_json::Value>(&original).unwrap(),
+        ))
+        .unwrap(),
+    );
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    verify_artifact_manifest(&output.manifest_path).unwrap();
+}
+
+#[test]
+fn built_wasm_runs_with_coreir_storage_semantics() {
+    use canvas_contracts::wasm::WasmRuntime;
+
+    let runtime = WasmRuntime::new(&Config::default()).unwrap();
+
+    let (_tmp, output) = build_fixture("storage_rw");
+    let wasm = std::fs::read(&output.wasm_path).unwrap();
+    let result = runtime
+        .simulate(&wasm, serde_json::json!({}), 1_000_000)
+        .unwrap();
+    assert_eq!(result.output["result"].as_i64(), Some(42));
+    let stored = result
+        .env_storage
+        .get(b"storage\0stored_value".as_slice())
+        .expect("CoreIR storage key");
+    assert_eq!(stored.len(), 16);
+    assert_eq!(
+        u128::from_le_bytes(stored.as_slice().try_into().unwrap()),
+        42
+    );
+
+    let (_tmp, branching) = build_fixture("branching_true");
+    let wasm = std::fs::read(&branching.wasm_path).unwrap();
+    let result = runtime
+        .simulate(&wasm, serde_json::json!({}), 1_000_000)
+        .unwrap();
+    assert_eq!(result.output["result"].as_i64(), Some(0));
+    assert_eq!(
+        result
+            .env_storage
+            .get(b"storage\0branch_result".as_slice())
+            .map(Vec::as_slice),
+        Some(b"true_path".as_slice())
+    );
+
+    let (_tmp, arithmetic) = build_fixture("simple_arithmetic");
+    let wasm = std::fs::read(&arithmetic.wasm_path).unwrap();
+    let result = runtime
+        .simulate(&wasm, serde_json::json!({}), 1_000_000)
+        .unwrap();
+    assert_eq!(result.output["result"].as_i64(), Some(30));
+    assert!(result.env_storage.is_empty());
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(
+        result.events[0].name,
+        "0x4772617068526573756c74" // hex("GraphResult")
+    );
 }
 
 #[test]
@@ -313,9 +406,7 @@ fn cli_artifact_build_and_verify_report_coreir() {
         .canonical_bytes()
         .unwrap();
     assert_eq!(std::fs::read(&core_path).unwrap(), expected);
-    if locate_core_cli().is_some() {
-        assert!(out_dir.join("core-check.json").is_file());
-    }
+    assert!(out_dir.join("core-check.json").is_file());
 
     let verify = Command::new(exe)
         .args([

@@ -128,8 +128,11 @@ canvas-contracts artifact build --input tests/fixtures/storage_rw.json --out dis
 
 The WASM targets the `baals-wasm-v1` profile: imports only the BaaLS node's
 `env` host functions, exports `memory` and `main(args_ptr: i32, args_len: i32) -> i32`,
-and writes `main`'s i64 result (8 bytes, little-endian) at offset 0. Storage
-keys and values are 8-byte little-endian integers.
+and writes `main`'s i64 result (8 bytes, little-endian) at offset 0. Legacy
+graph → AST → WASM artifacts (graphs outside the CoreIR subset) store 8-byte
+little-endian integer storage keys/values. CoreIR-lowered artifacts emitted by
+the CoreIR WASM back end use keys `<map name> 0x00 <UTF-8 key>` and typed values
+(16-byte little-endian u128, 1-byte bool, raw text/bytes).
 
 `VerifySignature` lowers to `env.baals_verify_signature`: byte operands travel
 as `(ptr << 32) | len` descriptors (static `message`/`signature`/`public_key`
@@ -147,19 +150,21 @@ Generated files include:
 `graph.json`, `graph.canonical.json`, `node-pack.lock`, `contract.wasm`, `abi.json`, `safety-report.json`, `canvas.contract.json`, and `wit/*.wit`.
 
 For graphs that lower to CoreIR v1, the bundle also includes `core.cbor`
-(canonical CoreIR CBOR) and `safety-report.json` carries a deterministic
-`core_ir` section (`status: "lowered"`, contract, handler, `core_ir_hash`,
-`cbor_size_bytes`, migration notes). When the Lean `core_cli` checker is found
-(`CANVAS_LEAN_CORE_CLI` or `lean/.lake/build/bin/core_cli`), the build runs it
-on `core.cbor`, fails if it refuses, writes `core-check.json`
-(`canvas.core-check.v1`), and binds its canonical hash in
+(canonical CoreIR CBOR), emits `contract.wasm` through the CoreIR WASM back end,
+and `safety-report.json` carries a deterministic `core_ir` section
+(`status: "lowered"`, contract, handler, `core_ir_hash`, `cbor_size_bytes`,
+migration notes plus the back-end note). The Lean `core_cli` checker is
+required for these builds: it is located through `CANVAS_LEAN_CORE_CLI`, next
+to the `canvas-contracts` executable (release archives ship `core_cli(.exe)`
+there), or at `lean/.lake/build/bin/core_cli(.exe)`. The build runs it on
+`core.cbor`, fails if it is missing, refuses, or cannot run, writes
+`core-check.json` (`canvas.core-check.v1`, including `checker_sha256` for the
+checker binary), and binds its canonical hash in
 `manifest.validation.core_check_hash` (covered by the manifest signature).
-With `CANVAS_REQUIRE_LEAN=1` a missing checker fails a lowerable build;
-otherwise a warning notes that the check was skipped. Graphs CoreIR cannot
-express yet record `core_ir.status: "not_lowerable"` with the lowering reason
-and emit no CoreIR files. `core-check.json` is environment-dependent, so it is
-kept out of the reproducible signed safety report and bound separately in the
-manifest.
+Graphs CoreIR cannot express yet record `core_ir.status: "not_lowerable"` with
+the lowering reason, emit no CoreIR files, and keep the legacy graph → AST →
+WASM build. `core-check.json` is environment-dependent, so it is kept out of
+the reproducible signed safety report and bound separately in the manifest.
 
 `node-pack.lock` pins every official node pack (`@canvas/...`) that provides a
 node type used by the graph: its version, canonical manifest hash and node
@@ -183,9 +188,10 @@ canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
 For a `core_ir.status: "lowered"` safety report, verification re-runs graph →
 CoreIR lowering, requires `core.cbor` to match the graph's canonical CoreIR
 byte for byte and the recorded `core_ir_hash`, and checks that any
-`manifest.validation.core_check_hash` matches `core-check.json` and that its
-report is accepted for the same CoreIR hash. Verification prints the CoreIR
-hash (and checker report hash when bound) on success.
+`manifest.validation.core_check_hash` matches `core-check.json`, that its
+report is accepted for the same CoreIR hash, and that `checker_sha256` is a
+well-formed `sha256:` digest. Verification prints the CoreIR hash (and checker
+report hash when bound) on success.
 
 Every signature present must verify. Without a trust list, an unsigned or
 signed-but-unpinned bundle passes with a warning, because an embedded public

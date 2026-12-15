@@ -12,7 +12,6 @@ pub use signing::{
 use std::path::{Path, PathBuf};
 
 use crate::timestamp::UtcTimestamp;
-use log::warn;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
@@ -23,6 +22,7 @@ use crate::{
     core::{
         graph_lowering::lower_graph,
         lean_checker::{locate_core_cli, run_lean_checker, CheckerViolation},
+        wasm_backend::compile_core_contract,
     },
     error::{CanvasError, CanvasResult},
     node_packs::{resolve_lock_for_graph, NodePackLock, NodePackRegistry},
@@ -171,6 +171,9 @@ pub struct CoreCheckReport {
     pub schema: String,
     pub core_ir_hash: String,
     pub checker: String,
+    /// SHA-256 of the Lean `core_cli` executable that produced this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checker_sha256: Option<String>,
     pub accepted: bool,
     pub exit_code: Option<i32>,
     #[serde(default)]
@@ -222,11 +225,30 @@ pub fn build_artifact_bundle(
         )));
     }
 
-    let compilation = compiler.compile(graph)?;
+    let lowered_result = lower_graph(graph);
+    let (wasm_bytes, abi, gas_estimate) = match &lowered_result {
+        Ok(lowered) => {
+            let module = compile_core_contract(&lowered.contract).map_err(|error| {
+                CanvasError::Compilation(format!("CoreIR WASM back end failed: {error}"))
+            })?;
+            let abi = compiler.abi_for_wasm(graph, &module.wasm_bytes);
+            let gas_estimate = compiler.gas_estimate_for_wasm(graph, &module.wasm_bytes);
+            (module.wasm_bytes, abi, gas_estimate)
+        }
+        Err(_) => {
+            // Graphs outside the current CoreIR subset still use the legacy
+            // graph -> AST -> WASM pipeline (for example DormancyOracle).
+            let compilation = compiler.compile(graph)?;
+            (
+                compilation.wasm_bytes,
+                compilation.abi,
+                compilation.gas_estimate,
+            )
+        }
+    };
     let runtime = WasmRuntime::new(config)?;
-    runtime.validate_module(&compilation.wasm_bytes)?;
-    let wasm_validation =
-        validate_wasm_against_profile(&compilation.wasm_bytes, &baals_wasm_v1_profile())?;
+    runtime.validate_module(&wasm_bytes)?;
+    let wasm_validation = validate_wasm_against_profile(&wasm_bytes, &baals_wasm_v1_profile())?;
 
     let mut warnings = validation_result.warnings.clone();
     warnings.extend(wasm_validation.warnings.clone());
@@ -251,7 +273,7 @@ pub fn build_artifact_bundle(
         forbidden_features.push("floating-point".to_string());
     }
 
-    let (core_ir_report, core_bytes, core_check) = match lower_graph(graph) {
+    let (core_ir_report, core_bytes, core_check) = match lowered_result {
         Ok(lowered) => {
             let bytes = lowered.contract.canonical_bytes().map_err(|error| {
                 CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
@@ -260,6 +282,10 @@ pub fn build_artifact_bundle(
                 CanvasError::Validation(format!("CoreIR hashing failed: {error}"))
             })?;
             let check = run_build_core_check(&bytes, &core_ir_hash)?;
+            let mut notes = lowered.notes.clone();
+            notes.push(
+                "contract.wasm was emitted by the CoreIR WASM back end (baals-wasm-v1)".to_string(),
+            );
             (
                 CoreIrReport {
                     status: "lowered".to_string(),
@@ -267,11 +293,11 @@ pub fn build_artifact_bundle(
                     handler: Some(lowered.handler_name.clone()),
                     core_ir_hash: Some(core_ir_hash),
                     cbor_size_bytes: Some(bytes.len()),
-                    notes: lowered.notes.clone(),
+                    notes,
                     reason: None,
                 },
                 Some(bytes),
-                check,
+                Some(check),
             )
         }
         Err(error) => (
@@ -293,12 +319,12 @@ pub fn build_artifact_bundle(
     let canonical_graph = canonical_graph_json(graph)?;
     let node_pack_lock = resolve_lock_for_graph(graph)?;
     let node_pack_lock_json = node_pack_lock.canonical_value()?;
-    let abi_value = serde_json::to_value(&compilation.abi).map_err(CanvasError::Serialization)?;
+    let abi_value = serde_json::to_value(&abi).map_err(CanvasError::Serialization)?;
     let canonical_abi_value = canonicalize_json_value(&abi_value);
 
     let graph_hash = canonical_graph_hash(graph)?;
     let node_pack_lock_hash = hash_value_prefixed(&node_pack_lock_json)?;
-    let wasm_hash = hash_bytes_prefixed(&compilation.wasm_bytes);
+    let wasm_hash = hash_bytes_prefixed(&wasm_bytes);
     let wit_hash = hash_default_wit_files()?;
     let json_abi_hash = hash_value_prefixed(&canonical_abi_value)?;
 
@@ -311,7 +337,7 @@ pub fn build_artifact_bundle(
         target_profile: TARGET_PROFILE_BAALS_WASM_V1.to_string(),
         wasm: WasmReport {
             valid: errors.is_empty(),
-            size_bytes: compilation.wasm_bytes.len(),
+            size_bytes: wasm_bytes.len(),
             imports: imports.clone(),
             exports: exports.clone(),
             memory_pages: wasm_validation.inspection.memory_pages,
@@ -326,7 +352,7 @@ pub fn build_artifact_bundle(
             auth_guards: count_graph_nodes(graph, "VerifySignature"),
         },
         gas: GasReport {
-            estimate: compilation.gas_estimate,
+            estimate: gas_estimate,
             max_configured: config.compiler.max_gas_limit,
         },
         warnings,
@@ -361,7 +387,7 @@ pub fn build_artifact_bundle(
         serde_json::to_string_pretty(&node_pack_lock_json).map_err(CanvasError::Serialization)?,
     )
     .map_err(CanvasError::Io)?;
-    std::fs::write(&output.wasm_path, &compilation.wasm_bytes).map_err(CanvasError::Io)?;
+    std::fs::write(&output.wasm_path, &wasm_bytes).map_err(CanvasError::Io)?;
     std::fs::write(
         &output.abi_path,
         serde_json::to_string_pretty(&canonical_abi_value).map_err(CanvasError::Serialization)?,
@@ -410,7 +436,7 @@ pub fn build_artifact_bundle(
         },
         artifact: ArtifactSection {
             wasm_hash,
-            wasm_size_bytes: compilation.wasm_bytes.len(),
+            wasm_size_bytes: wasm_bytes.len(),
             exports,
             imports,
         },
@@ -456,21 +482,20 @@ pub fn build_artifact_bundle(
     Ok(output)
 }
 
-fn run_build_core_check(cbor: &[u8], core_ir_hash: &str) -> CanvasResult<Option<CoreCheckReport>> {
+fn run_build_core_check(cbor: &[u8], core_ir_hash: &str) -> CanvasResult<CoreCheckReport> {
     let Some(cli) = locate_core_cli() else {
-        if std::env::var("CANVAS_REQUIRE_LEAN").as_deref() == Ok("1") {
-            return Err(CanvasError::Validation(
-                "CANVAS_REQUIRE_LEAN=1 but the Lean CoreIR checker (core_cli) was not found; \
-                 run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI"
-                    .to_string(),
-            ));
-        }
-        warn!(
-            "Lean CoreIR checker (core_cli) not found; core.cbor was emitted but not checked. \
-             Run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI."
-        );
-        return Ok(None);
+        return Err(CanvasError::Validation(
+            "the Lean CoreIR checker (core_cli) is required for lowerable CoreIR artifacts; \
+             run `cd lean && lake build` or set CANVAS_LEAN_CORE_CLI"
+                .to_string(),
+        ));
     };
+    let checker_sha256 = hash_bytes_prefixed(&std::fs::read(&cli).map_err(|error| {
+        CanvasError::Validation(format!(
+            "failed to read Lean CoreIR checker `{}`: {error}",
+            cli.display()
+        ))
+    })?);
     let run = run_lean_checker(&cli, cbor).map_err(|error| {
         CanvasError::Validation(format!("Lean CoreIR checker failed to run: {error}"))
     })?;
@@ -484,15 +509,16 @@ fn run_build_core_check(cbor: &[u8], core_ir_hash: &str) -> CanvasResult<Option<
             "Lean CoreIR checker refused the lowered contract: {detail}"
         )));
     }
-    Ok(Some(CoreCheckReport {
+    Ok(CoreCheckReport {
         schema: CORE_CHECK_SCHEMA.to_string(),
         core_ir_hash: core_ir_hash.to_string(),
         checker: "lean-core-cli".to_string(),
+        checker_sha256: Some(checker_sha256),
         accepted: true,
         exit_code: run.exit_code,
         violations: run.report.violations,
         error: run.report.error,
-    }))
+    })
 }
 
 /// Verifies bundle hashes, runtime compatibility and signatures, without a
@@ -704,6 +730,14 @@ pub fn verify_artifact_manifest_with_trust(
                 check.core_ir_hash, core_hash
             )));
         }
+        let checker_sha256 = check.checker_sha256.as_deref().ok_or_else(|| {
+            CanvasError::Validation("CoreIR checker report is missing checker_sha256".to_string())
+        })?;
+        if !is_prefixed_sha256(checker_sha256) {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR checker report has malformed checker_sha256 `{checker_sha256}`"
+            )));
+        }
         if !check.accepted || !check.violations.is_empty() || check.error.is_some() {
             return Err(CanvasError::Validation(
                 "CoreIR checker report is not an accepted check".to_string(),
@@ -752,6 +786,15 @@ pub fn verify_artifact_manifest_with_trust(
 
 pub fn inspect_artifact_manifest(manifest_path: &Path) -> CanvasResult<ContractManifest> {
     ContractManifest::read_from_path(manifest_path)
+}
+
+fn is_prefixed_sha256(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn write_default_wit_files(wit_dir: &Path) -> CanvasResult<()> {

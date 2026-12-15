@@ -71,9 +71,9 @@ pub struct ValidationSection {
     pub status: String,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
-    /// Canonical hash of `core-check.json` when the Lean CoreIR checker ran
-    /// during the build; absent when no checker was available or the graph is
-    /// not lowerable to CoreIR yet.
+    /// Canonical hash of `core-check.json`; present for CoreIR-lowerable
+    /// graphs (the Lean checker is required) and absent when the graph is not
+    /// lowerable to CoreIR yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_check_hash: Option<String>,
 }

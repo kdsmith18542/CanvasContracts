@@ -79,10 +79,12 @@ impl From<std::io::Error> for LeanCheckerError {
 
 /// Finds the Lean CoreIR checker executable without running it.
 ///
-/// Search order: `CANVAS_LEAN_CORE_CLI` when it points to a file, then
-/// `lean/.lake/build/bin/core_cli(.exe)` under the crate manifest directory
-/// (development builds after `cd lean && lake build`), then the same path
-/// relative to the current working directory.
+/// Search order: `CANVAS_LEAN_CORE_CLI` when it points to a file, then a
+/// `core_cli(.exe)` shipped next to the `canvas-contracts` executable (release
+/// bundles place the checker there), then `lean/.lake/build/bin/core_cli(.exe)`
+/// under the crate manifest directory (development builds after
+/// `cd lean && lake build`), then the same path relative to the current
+/// working directory.
 pub fn locate_core_cli() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("CANVAS_LEAN_CORE_CLI") {
         let path = PathBuf::from(path);
@@ -95,6 +97,14 @@ pub fn locate_core_cli() -> Option<PathBuf> {
     } else {
         "core_cli"
     };
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let adjacent = dir.join(exe_name);
+            if adjacent.is_file() {
+                return Some(adjacent);
+            }
+        }
+    }
     if let Some(root) = option_env!("CARGO_MANIFEST_DIR") {
         let built = Path::new(root).join("lean/.lake/build/bin").join(exe_name);
         if built.is_file() {
