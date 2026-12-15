@@ -787,6 +787,9 @@ impl Parser {
                 if name == "now" {
                     return Ok(Expr::Now);
                 }
+                if name == "payment" {
+                    return Ok(Expr::Payment);
+                }
                 if matches!(self.peek_kind(), TokenKind::Dot) {
                     self.bump();
                     let method = self.expect_ident()?;

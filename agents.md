@@ -271,13 +271,17 @@ signatures never satisfy `--trusted-signers`.
   or non-empty payload properties) and `Revert` to `Stmt::Revert` with
   unreachable flow skipped (refusing connected reasons and missing/non-string
   properties).
-- **Environment**: `ExprKind::ContractId`, `BlockHeight` and `Now` read
-  `Caller.contract_id` (text), `Caller.block_height` (uint) and
-  `Caller.block_timestamp` (uint); missing values abort `MissingEnv(name)` /
-  JSON `missing_env`. `CallerJson`/Lean `Differential` carry the same fields
-  (heights/timestamps as decimal strings). `Now` requires `Effect::Now`
-  (`uses now`) in the Lean checker and CCL. CCL expressions add reserved words
-  `contract_id`, `block_height` and `now`; graph lowering converts
+- **Environment**: `ExprKind::ContractId`, `BlockHeight`, `Now` and `Payment`
+  read `Caller.contract_id` (text), `Caller.block_height` (uint),
+  `Caller.block_timestamp` (uint) and `Caller.payment` (uint, linear `Native`
+  payment in CCL); missing values abort `MissingEnv(name)` / JSON
+  `missing_env`. `CallerJson`/Lean `Differential` carry the same fields
+  (heights/timestamps/payment as decimal strings). `Now` requires
+  `Effect::Now` (`uses now`) in the Lean checker and CCL. CCL expressions add
+  reserved words `contract_id`, `block_height`, `now` and `payment` (linear,
+  bound lazily on first use, exactly-once consumed, refused in specs/guards
+  and by the WASM backend until BaaLS has a call-value host function); graph
+  lowering converts
   `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp` with fallback notes
   (zero address / 0 / wall clock), adds `Effect::Now`, and refuses legacy
   `contract_id`/`height` property overrides.
@@ -311,6 +315,7 @@ signatures never satisfy `--trusted-signers`.
   across supported types, ordering on matching uint/int/text, unit equality),
   `And`/`Or`/`Not`, `CallerAddress`/
   `ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`, `StorageTake`,
+  (`Payment` is refused: no BaaLS call-value host function),
   `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`, run-time `If`.
   Each handler is exported under its CoreIR name with BaaLS's
   `(args_ptr, args_len) -> i32` ABI; arguments are bincode `Vec<Vec<u8>>`
@@ -367,12 +372,16 @@ signatures never satisfy `--trusted-signers`.
   bound` via checked add and stores `value` in the day bucket on success;
   failures revert with `Reverted("limit exceeded")` atomically. Limits reject
   signed int literals and static constant violations, and are non-linear.
-  `ensures` supports pre-handler `old(<expr>)` snapshots: lowering rewrites
+  `payment` lowers lazily to a linear `ExprKind::Payment` bind (implicit
+  `Native` asset), refuses double use/drop/spec use and reserved parameter or
+  local names, and is accepted by Rust/Lean/CoreIR but refused by the WASM
+  backend (no BaaLS call-value host). `ensures` supports pre-handler
+  `old(<expr>)` snapshots: lowering rewrites
   each occurrence to a pre-body `Expr` snapshot lowered after pre-body checks
   and before the body, stores it under an internal placeholder local, and uses
   it in the postcondition; nested `old`, `old` outside `ensures`, body locals
-  in `old`, linear values, and undeclared effects are refused. `payment`, SMT
-  proving, and general value-flow analysis remain unsupported.
+  in `old`, linear values, and undeclared effects are refused. SMT proving
+  and general value-flow analysis remain unsupported.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

@@ -638,6 +638,9 @@ impl<'a> Backend<'a> {
                 self.hosts.insert(HostFn::GetBlockTimestamp);
                 Ok(())
             }
+            ExprKind::Payment => self.error(
+                "CoreIR WASM back end does not support incoming call payment (Payment) because baals-wasm-v1 exposes no call-value host function",
+            ),
             ExprKind::CheckedBinOp { left, right, .. } => {
                 self.scan_operand(left)?;
                 self.scan_operand(right)
@@ -1117,6 +1120,12 @@ impl<'a> Backend<'a> {
                     "{pad}i32.const {HOST_OUT}\n{pad}call {}\n{pad}i32.const 64\n{pad}call $alloc\n{pad}local.set $t0\n{pad}local.get $t0\n{pad}i32.const {HOST_OUT}\n{pad}i32.const 32\n{pad}call $hex_encode\n{pad}i32.const {dest}\n{pad}local.get $t0\n{pad}i32.store\n{pad}i32.const {dest}\n{pad}i32.const 64\n{pad}i32.store offset=4\n{pad}i32.const {dest}\n{pad}i32.const {TAG_TEXT}\n{pad}i32.store offset=16\n",
                     host.wat_name()
                 ));
+            }
+            ExprKind::Payment => {
+                return Err(
+                    "CoreIR WASM back end does not support incoming call payment (Payment) because baals-wasm-v1 exposes no call-value host function"
+                        .to_string(),
+                )
             }
             ExprKind::BlockHeight | ExprKind::Now => {
                 let host = if matches!(expr, ExprKind::Now) {
@@ -5068,6 +5077,11 @@ mod tests {
         assert!(compile_core_contract(&mint)
             .unwrap_err()
             .contains("linear asset"));
+
+        let payment = contract_with(vec![], vec![bind(0, ExprKind::Payment)]);
+        assert!(compile_core_contract(&payment)
+            .unwrap_err()
+            .contains("incoming call payment"));
 
         let unsupported_key = CoreContract::new("Test")
             .with_storage(vec![StorageField {

@@ -182,6 +182,7 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
         Expr::ContractId => "contract_id".to_string(),
         Expr::BlockHeight => "block_height".to_string(),
         Expr::Now => "now".to_string(),
+        Expr::Payment => "payment".to_string(),
         Expr::Ident(name) => name.clone(),
         Expr::Call {
             target,

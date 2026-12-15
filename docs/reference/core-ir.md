@@ -35,7 +35,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -88,12 +88,14 @@ rules that the Lean semantics will define:
   `i128::MIN % -1` both abort with `Overflow` in the Rust and Lean
   interpreters (and trap in the WASM back end).
 - **Environment reads:** `CallerAddress` reads `caller.address` (aborting
-  `unauthorized` when missing); `ContractId`, `BlockHeight` and `Now` read
-  `caller.contract_id` (text), `caller.block_height` (uint) and
-  `caller.block_timestamp` (uint), aborting with `missing_env` (`name` =
-  `contract_id`, `block_height` or `now`) when the call environment omits them.
-  The Lean checker and CCL front end require any handler reading `Now` to
-  declare the `Now` effect (`uses now`).
+  `unauthorized` when missing); `ContractId`, `BlockHeight`, `Now` and
+  `Payment` read `caller.contract_id` (text), `caller.block_height` (uint),
+  `caller.block_timestamp` (uint) and `caller.payment` (uint), aborting with
+  `missing_env` (`name` = `contract_id`, `block_height`, `now` or `payment`)
+  when the call environment omits them. `Payment` is bound as a linear value in
+  CCL (`payment`) and consumed exactly once; it is not an effect. The Lean
+  checker and CCL front end require any handler reading `Now` to declare the
+  `Now` effect (`uses now`).
 - **Boolean connectives:** `And { left, right }`, `Or { left, right }` and
   `Not { operand }` evaluate their operands eagerly (both operands of `And`/
   `Or` are evaluated and consumed before the result is computed; there is no
@@ -187,10 +189,11 @@ JSON for:
   release-once typestate, atomic abort (6 calls);
 - **linear_rules** — dropped and reused linear coins leave storage untouched
   (3 calls);
-- **toolbox** - every `CoreType` variant, every expression form, abort reasons,
-  `u128`/`i128` edge cases, truncated signed division and remainder (including
-  `i128::MIN % -1` overflow) and key encodings for bytes/text/bool/int keys
-  (34 calls).
+- **toolbox** - every `CoreType` variant, every expression form (including
+  linear `Payment` with caller payment values and missing-payment abort), abort
+  reasons, `u128`/`i128` edge cases, truncated signed division and remainder
+  (including `i128::MIN % -1` overflow) and key encodings for
+  bytes/text/bool/int keys (36 calls).
 - **typed_storage** - `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 - **bounded_maps** - `Map<text, u128, 2>` and `Map<text, text, 1>` fill to
@@ -279,7 +282,8 @@ supported subset is:
   matching signedness; mixed types trap), `Compare` (equality across supported
   types; ordering on matching `uint`/`int`/`text`; unit equality only),
   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
-  `BlockHeight`, `Now`, `HashSha256`, `StorageGet`, `StorageTake` and
+  `BlockHeight`, `Now`, `Payment` (refused: no BaaLS call-value host
+  function), `HashSha256`, `StorageGet`, `StorageTake` and
   `AssetMerge` (checked addition for a declared asset), including
   `linear: true` binds, plus `PutStorage`, `Emit`, `Revert` and run-time `If`.
 
@@ -325,8 +329,8 @@ bounds overflow, or arguments overlapping the static data region; `text` and
 
 Address reads (`CallerAddress`/`ContractId`) hex-encode the 32 bytes written by
 the host into 64-character text. Unsupported CoreIR forms (`AssetMint`,
-non-`anyone` guards, sends, `max_entries`, decimal/unsupported keys/values,
-unsupported parameter types) are refused with reasons. The module
+`Payment`, non-`anyone` guards, sends, `max_entries`, decimal/unsupported
+keys/values, unsupported parameter types) are refused with reasons. The module
 uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1` memory
 cap. Unit tests run compiled modules through wasmtime for multi-handler
 dispatch and the fail-closed fallback, parameter decoding and arity/width/bool

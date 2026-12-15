@@ -2835,6 +2835,171 @@ contract OldSpec {
 }
 
 #[test]
+fn payment_is_a_linear_call_value_and_roundtrips() {
+    let source = r#"
+contract PaymentContract {
+  asset Native: u128
+  states Open | Closed
+
+  storage {
+    held: Map<text, Native>
+  }
+
+  handler deposit() in Open -> Closed
+    by anyone
+    uses write(held)
+  {
+    held.put("escrow", payment)
+  }
+
+  handler refund(to: Address)
+    by anyone
+    uses send(native)
+  {
+    send native to to <- payment
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains("    held.put(\"escrow\", payment)\n"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("    send native to to <- payment\n"),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+
+    let deposit = core.handler("deposit").unwrap();
+    assert_eq!(
+        deposit.body,
+        vec![
+            bind(0, true, ExprKind::Payment),
+            Stmt::PutStorage {
+                map: "held".to_string(),
+                key: lit(Literal::Text("escrow".to_string())),
+                value: var(0),
+            },
+        ]
+    );
+    let refund = core.handler("refund").unwrap();
+    assert_eq!(refund.body, vec![bind(0, true, ExprKind::Payment)]);
+    assert_eq!(
+        refund.sends,
+        vec![SendMessage {
+            route: "native".to_string(),
+            recipient: param_op(0),
+            value: Some(AssetTransfer {
+                asset: "Native".to_string(),
+                amount: var(0),
+            }),
+        }]
+    );
+
+    let printed = core_to_text(&core).unwrap();
+    assert!(printed.contains("let v0 = payment"), "{printed}");
+    assert!(printed.contains("held.put(\"escrow\", v0)"), "{printed}");
+    assert!(printed.contains("send native to to <- v0"), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("payment_call_value", &core);
+
+    let mut interpreter = Interpreter::new(core.clone());
+    let error = interpreter
+        .call("deposit", &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::MissingEnv("payment".to_string()));
+    assert!(interpreter.storage().is_empty());
+    assert_eq!(interpreter.state(), Some("Open"));
+
+    let outcome = interpreter
+        .call("deposit", &[], &Caller::anyone().with_payment(50))
+        .unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Closed"));
+    assert_eq!(
+        interpreter
+            .storage_value("held", &Value::Text("escrow".to_string()))
+            .unwrap(),
+        Value::UInt(50)
+    );
+
+    let outcome = interpreter
+        .call(
+            "refund",
+            &[Value::Text("0xbuyer".to_string())],
+            &Caller::anyone().with_payment(30),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome.sends,
+        vec![OutgoingMessage {
+            route: "native".to_string(),
+            recipient: Value::Text("0xbuyer".to_string()),
+            asset: Some("Native".to_string()),
+            amount: Some(30),
+        }]
+    );
+    let error = interpreter
+        .call(
+            "refund",
+            &[Value::Text("0xbuyer".to_string())],
+            &Caller::anyone(),
+        )
+        .unwrap_err();
+    assert_eq!(error, AbortReason::MissingEnv("payment".to_string()));
+
+    // Payment is linear: dropping, copying/reusing, using it in specs, and
+    // naming parameters/locals `payment` are all refused.
+    let dropped = parse_contract(
+        "contract DroppedPayment {\n  handler h()\n    by anyone\n    uses\n  {\n    let p = payment\n  }\n}\n",
+    )
+    .unwrap();
+    let error = dropped.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("linear value `p` is never used (dropped)"),
+        "{error}"
+    );
+    let doubled = parse_contract(
+        "contract DoublePayment {\n  asset Native: u128\n  storage {\n    held: Map<text, Native>\n  }\n  handler h()\n    by anyone\n    uses write(held)\n  {\n    held.put(\"a\", payment)\n    held.put(\"b\", payment)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = doubled.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("linear value `payment` is used more than once"),
+        "{error}"
+    );
+    let in_spec = parse_contract(
+        "contract SpecPayment {\n  handler h()\n    by anyone\n    uses\n    requires payment == 0\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = in_spec.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`requires` cannot use linear value `payment`"),
+        "{error}"
+    );
+    let reserved_param = parse_contract(
+        "contract ReservedPayment {\n  handler h(payment: u128)\n    by anyone\n    uses\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = reserved_param.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`payment` is reserved and cannot be a parameter name"),
+        "{error}"
+    );
+    let reserved_local = parse_contract(
+        "contract ReservedPaymentLocal {\n  handler h()\n    by anyone\n    uses\n  {\n    let payment = 1\n  }\n}\n",
+    )
+    .unwrap();
+    let error = reserved_local.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`payment` is reserved and cannot be a local name"),
+        "{error}"
+    );
+}
+
+#[test]
 fn take_all_desugars_to_get_and_take_and_conserves_linear_assets() {
     let source = r#"
 contract Vault {

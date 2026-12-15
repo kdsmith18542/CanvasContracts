@@ -438,6 +438,23 @@ fn valid_types_contract() -> CoreContract {
             sends: vec![],
         })
         .with_handler(Handler {
+            name: "pay".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("data".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(0, true, ExprKind::Payment),
+                Stmt::PutStorage {
+                    map: "data".to_string(),
+                    key: lit(Literal::Bytes(vec![10])),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
             name: "calc".to_string(),
             by: CallerSpec::Anyone,
             uses: vec![Effect::Emit("Calc".to_string())],

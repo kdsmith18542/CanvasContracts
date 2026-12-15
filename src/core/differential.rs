@@ -24,6 +24,8 @@ pub struct CallerJson {
     pub block_height: Option<u128>,
     #[serde(default, with = "super::serde_decimal::opt_u128_decimal")]
     pub block_timestamp: Option<u128>,
+    #[serde(default, with = "super::serde_decimal::opt_u128_decimal")]
+    pub payment: Option<u128>,
 }
 
 impl CallerJson {
@@ -35,6 +37,7 @@ impl CallerJson {
             contract_id: self.contract_id.clone(),
             block_height: self.block_height,
             block_timestamp: self.block_timestamp,
+            payment: self.payment,
         }
     }
 
@@ -52,6 +55,11 @@ impl CallerJson {
         self.block_timestamp = Some(timestamp);
         self
     }
+
+    pub fn with_payment(mut self, payment: u128) -> Self {
+        self.payment = Some(payment);
+        self
+    }
 }
 
 impl From<&Caller> for CallerJson {
@@ -67,6 +75,7 @@ impl From<&Caller> for CallerJson {
             contract_id: caller.contract_id.clone(),
             block_height: caller.block_height,
             block_timestamp: caller.block_timestamp,
+            payment: caller.payment,
         }
     }
 }

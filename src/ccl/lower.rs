@@ -15,7 +15,14 @@ use crate::core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const RESERVED_EXPR_NAMES: &[&str] = &["sender", "cap", "contract_id", "block_height", "now"];
+const RESERVED_EXPR_NAMES: &[&str] = &[
+    "sender",
+    "cap",
+    "contract_id",
+    "block_height",
+    "now",
+    "payment",
+];
 const WHEN_GUARD_REASON: &str = "when guard failed";
 const REQUIRES_REASON: &str = "requires failed";
 const ENSURES_REASON: &str = "ensures failed";
@@ -45,7 +52,8 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         | Expr::Sender
         | Expr::ContractId
         | Expr::BlockHeight
-        | Expr::Now => None,
+        | Expr::Now
+        | Expr::Payment => None,
     }
 }
 
@@ -371,6 +379,7 @@ struct LowerCtx<'a> {
     locals: BTreeMap<String, Operand>,
     linear_live: BTreeMap<ValueId, LinearEntry>,
     linear_consumed: BTreeMap<ValueId, String>,
+    payment_binding: Option<Operand>,
     capabilities: Vec<String>,
     next_id: u32,
     statements: Vec<CoreStmt>,
@@ -906,6 +915,7 @@ impl LowerCtx<'_> {
         let saved_locals = self.locals.clone();
         let saved_live = self.linear_live.clone();
         let saved_consumed = self.linear_consumed.clone();
+        let saved_payment = self.payment_binding.clone();
         let saved_statements = std::mem::take(&mut self.statements);
         let saved_seen_send = self.seen_send;
         let saved_seen_revert = self.seen_revert;
@@ -939,6 +949,7 @@ impl LowerCtx<'_> {
         self.locals = saved_locals;
         self.linear_live = saved_live;
         self.linear_consumed = saved_consumed;
+        self.payment_binding = saved_payment;
         self.statements = saved_statements;
         self.seen_send = saved_seen_send;
         self.seen_revert = saved_seen_revert;
@@ -1078,6 +1089,22 @@ impl LowerCtx<'_> {
                 "handler `{}`: `old(...)` is only allowed inside `ensures` postconditions",
                 self.handler.name
             )),
+            Expr::Payment => {
+                if let Some(existing) = &self.payment_binding {
+                    return Ok(existing.clone());
+                }
+                let id = self.bind(true, ExprKind::Payment);
+                let operand = Operand::Var(id);
+                self.linear_live.insert(
+                    id,
+                    LinearEntry {
+                        name: "payment".to_string(),
+                        asset: "Native".to_string(),
+                    },
+                );
+                self.payment_binding = Some(operand.clone());
+                Ok(operand)
+            }
             Expr::Call {
                 target,
                 method,
@@ -1390,6 +1417,7 @@ fn lower_handler(
         locals: BTreeMap::new(),
         linear_live: BTreeMap::new(),
         linear_consumed: BTreeMap::new(),
+        payment_binding: None,
         capabilities,
         next_id: 0,
         statements: Vec::new(),

@@ -127,6 +127,7 @@ fn caller(address: Option<&str>, roles: &[&str], actors: &[(&str, &str)]) -> Cal
         contract_id: None,
         block_height: None,
         block_timestamp: None,
+        payment: None,
     }
 }
 
@@ -1572,6 +1573,23 @@ fn toolbox_contract() -> CoreContract {
             sends: vec![],
         })
         .with_handler(Handler {
+            name: "pay".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("counters".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text)],
+            body: vec![
+                bind(0, true, ExprKind::Payment),
+                Stmt::PutStorage {
+                    map: "counters".to_string(),
+                    key: param_op(0),
+                    value: var(0),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
             name: "merge".to_string(),
             by: CallerSpec::Anyone,
             uses: vec![Effect::Write("data".to_string())],
@@ -1844,6 +1862,12 @@ fn toolbox_scenario() -> Scenario {
             call("int_rem", two(int(-7), int(2)), nobody.clone()),
             call("int_rem", two(int(i128::MIN), int(-1)), nobody.clone()),
             call("int_rem", two(int(5), int(0)), nobody.clone()),
+            call(
+                "pay",
+                vec![text("paid")],
+                CallerJson::default().with_payment(25),
+            ),
+            call("pay", vec![text("missing")], CallerJson::default()),
         ],
     }
 }
@@ -2262,6 +2286,7 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
         (30, "unknown_handler"),
         (32, "overflow"),
         (33, "divide_by_zero"),
+        (35, "missing_env"),
     ];
     for (index, kind) in expected_aborts {
         assert_eq!(
@@ -2304,7 +2329,10 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
     let expected = vec![
         (
             "counters".to_string(),
-            vec![("0263616c6c73".to_string(), "18".to_string())],
+            vec![
+                ("0263616c6c73".to_string(), "18".to_string()),
+                ("0270616964".to_string(), "25".to_string()),
+            ],
         ),
         (
             "data".to_string(),
@@ -2337,6 +2365,8 @@ fn toolbox_scenario_hits_every_expected_abort_and_storage_encoding() {
     assert!(outcome.results[31].ok);
     let int_rem = serde_json::to_value(&outcome.results[31]).unwrap();
     assert_eq!(int_rem["events"][0]["data"][0]["value"], "-1");
+    assert!(outcome.results[34].ok);
+    assert_eq!(abort_kind(&outcome, 35).as_deref(), Some("missing_env"));
 }
 
 #[test]

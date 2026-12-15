@@ -244,6 +244,7 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
   | .array [.text "contract_id"] => pure .contractId
   | .array [.text "block_height"] => pure .blockHeight
   | .array [.text "now"] => pure .now
+  | .array [.text "payment"] => pure .payment
   | .array [.text "checked_binop", .text op, left, right] =>
       pure (.checkedBinOp (← decodeBinaryOp op) (← decodeOperand left) (← decodeOperand right))
   | .array [.text "compare", .text op, left, right] =>
@@ -520,6 +521,7 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
   | .now =>
       if usesNow state.handler then state
       else addViolation state (.missingEffect state.handler.name "now")
+  | .payment => state
   | .checkedBinOp _ left right => useOperand (useOperand state left) right
   | .compare _ left right => useOperand (useOperand state left) right
   | .logicalAnd left right => useOperand (useOperand state left) right

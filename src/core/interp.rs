@@ -62,6 +62,8 @@ pub struct Caller {
     pub block_height: Option<u128>,
     /// Runtime block timestamp (`ExprKind::Now`).
     pub block_timestamp: Option<u128>,
+    /// Native payment amount sent with the call (`ExprKind::Payment`).
+    pub payment: Option<u128>,
 }
 
 impl Caller {
@@ -91,6 +93,11 @@ impl Caller {
 
     pub fn with_block_timestamp(mut self, timestamp: u128) -> Self {
         self.block_timestamp = Some(timestamp);
+        self
+    }
+
+    pub fn with_payment(mut self, payment: u128) -> Self {
+        self.payment = Some(payment);
         self
     }
 }
@@ -659,6 +666,11 @@ impl Frame<'_> {
                 .block_timestamp
                 .map(Value::UInt)
                 .ok_or_else(|| AbortReason::MissingEnv("now".to_string())),
+            ExprKind::Payment => self
+                .caller
+                .payment
+                .map(Value::UInt)
+                .ok_or_else(|| AbortReason::MissingEnv("payment".to_string())),
             ExprKind::CheckedBinOp { op, left, right } => {
                 let left = self.operand(left)?;
                 let right = self.operand(right)?;

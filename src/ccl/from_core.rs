@@ -67,7 +67,7 @@ fn ensure_identifier(kind: &str, name: &str) -> Result<(), CoreToTextError> {
 fn is_reserved_expr_word(name: &str) -> bool {
     matches!(
         name,
-        "true" | "false" | "sender" | "contract_id" | "block_height" | "now" | "cap"
+        "true" | "false" | "sender" | "contract_id" | "block_height" | "now" | "payment" | "cap"
     )
 }
 
@@ -322,6 +322,7 @@ impl HandlerConverter<'_> {
             ExprKind::ContractId => Ok((Expr::ContractId, false, None)),
             ExprKind::BlockHeight => Ok((Expr::BlockHeight, false, None)),
             ExprKind::Now => Ok((Expr::Now, false, None)),
+            ExprKind::Payment => Ok((Expr::Payment, true, Some("Native".to_string()))),
             ExprKind::CheckedBinOp { op, left, right } => {
                 let left_expr = self.operand_expr(left)?;
                 self.consume_operand(left, "arithmetic operand")?;

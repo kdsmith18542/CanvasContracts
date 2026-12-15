@@ -180,8 +180,9 @@ contract <Name> {
   `"strings"` with `\" \\ \n \t \r \0` escapes,
   `b"<hex>"` bytes, identifiers (parameters or locals), environment reads
   `sender` (the caller address), `contract_id` (the contract identifier),
-  `block_height` and `now` (the block timestamp, requiring `uses now`), method
-  calls, `+ - * / %` (checked), `== != < <= > >=`, boolean
+  `block_height`, `now` (the block timestamp, requiring `uses now`) and
+  `payment` (incoming native payment, a linear `Native` value; see Payment
+  below), method calls, `+ - * / %` (checked), `== != < <= > >=`, boolean
   connectives `&&` and `||` (eager: both operands are evaluated and must be
   `bool`, otherwise the handler aborts with `type_mismatch`), `!`, and
   parentheses. Precedence from loosest to tightest is `||`, `&&`, comparisons,
@@ -202,14 +203,27 @@ contract <Name> {
     with `type_mismatch` (`expected: "bytes or text"`) on other values;
   - `old(expr)` — pre-handler snapshot expression, valid only inside
     `ensures` postconditions (see Specs above).
+- **Payment**: `payment` is the incoming native coin sent with the call
+  (`ExprKind::Payment` reading `Caller.payment`), a linear value of the
+  implicit `Native` asset. It is bound lazily on first use in a handler as a
+  linear CoreIR `Bind`, so referencing it twice, dropping it without consuming
+  it, or using it in guards/specs (`when`/`requires`/`ensures`/`invariant`/
+  `limit`/`old`) is refused. It can be consumed exactly once by a storage
+  `put` (amount/asset map), a linear `send ... <- payment`, or an asset merge
+  (`Native.merge(...)` when `Native` is declared), and a missing call
+  environment value aborts with `missing_env` (`payment`) in the Rust and
+  Lean interpreters. `payment` is a reserved expression word (cannot be a
+  parameter or local name). The WASM back end refuses `ExprKind::Payment`
+  because `baals-wasm-v1` currently exposes no call-value host function.
 
 ## Rules enforced while lowering
 
 The front end refuses a bad program with a message naming the handler and the
 rule:
 
-- a linear value must be used exactly once (`take`, `mint`, `merge`): using it
-  twice, dropping it, or copying it with `let` is an error;
+- a linear value must be used exactly once (`take`, `mint`, `merge`,
+  `payment`): using it twice, dropping it, or copying it with `let` is an
+  error;
 - `Asset.mint` needs `cap` in scope from `by role <Role>`; `cap` is only valid
   as its first argument;
 - assets, roles, states, storage fields and names must be declared (and not
@@ -224,8 +238,8 @@ rule:
   Asset(<amount>)` needs a declared asset and a non-linear `u128` amount;
   value-less sends only need the `send(route)` effect;
 - reading `now` requires the `now` effect in `uses`; `sender`, `contract_id`,
-  `block_height`, `now` and `cap` are reserved expression words and cannot be
-  parameter or local names;
+  `block_height`, `now`, `payment` and `cap` are reserved expression words and
+  cannot be parameter or local names;
 - `revert` requires a string literal reason and terminates its block (no
   statement may follow it).
 
@@ -235,15 +249,16 @@ checker over the canonical CBOR (`core_cli check`, see
 
 ## Not in CoreIR v1 yet
 
-The design document's sketches include `payment` (incoming value) and scalar
-storage fields with actor names (`by buyer` without `actor`). These are not
-part of CoreIR v1 and are reported as unsupported, not silently ignored.
+The design document's sketches also include scalar storage fields with actor
+names (`by buyer` without `actor`) and SMT/value-flow verification. Those are
+not part of CoreIR v1 and are reported as unsupported, not silently ignored.
 `when` guards, `requires`/`ensures` pre/postconditions (with `old(...)`
-pre-state snapshots), contract-level storage `invariant` clauses and
-`limit ... per call|day` clauses lower to runtime checks/counters (see
-above); specs are not sent to an SMT solver yet, general value-flow analysis
-is not implemented, and handler-level `invariant` is refused with a message
-to declare it at contract level.
+pre-state snapshots), contract-level storage `invariant` clauses,
+`limit ... per call|day` clauses and `payment` linear call values are modeled
+and lowered (see above); specs are not sent to an SMT solver yet, general
+value-flow analysis is not implemented, and handler-level `invariant` is
+refused with a message to declare it at contract level. Payment contracts are
+refused by the WASM back end until BaaLS provides a call-value host function.
 
 ## Printing CoreIR back to text
 
@@ -331,7 +346,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (28 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (29 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -391,4 +406,6 @@ requirement, canonical/CoreIR/CCL round-trips, hidden-map collision avoidance,
 static constant/signed-literal validation, linearity and malformed clause
 errors), and `old(...)` postconditions (pre-body snapshot binding ordering,
 interpreter updates across calls, old-state failure rollback, CoreIR/CCL
-round-trip, nested/outside-ensures/linear/effect refusals).
+round-trip, nested/outside-ensures/linear/effect refusals), and `payment`
+linear call values (storage/send consumption, missing-payment abort, double
+use/drop/spec/reserved-name refusals, CoreIR/CCL round-trip).

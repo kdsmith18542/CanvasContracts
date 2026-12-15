@@ -659,6 +659,8 @@ pub enum ExprKind {
     BlockHeight,
     /// Runtime block timestamp from the call environment (requires `uses now`).
     Now,
+    /// Incoming native payment amount sent with the call (linear in CCL).
+    Payment,
     CheckedBinOp {
         op: BinaryOp,
         left: Operand,
@@ -724,6 +726,7 @@ impl ExprKind {
             ExprKind::ContractId => Cbor::Array(vec![Cbor::Text("contract_id".to_string())]),
             ExprKind::BlockHeight => Cbor::Array(vec![Cbor::Text("block_height".to_string())]),
             ExprKind::Now => Cbor::Array(vec![Cbor::Text("now".to_string())]),
+            ExprKind::Payment => Cbor::Array(vec![Cbor::Text("payment".to_string())]),
             ExprKind::CheckedBinOp { op, left, right } => Cbor::Array(vec![
                 Cbor::Text("checked_binop".to_string()),
                 Cbor::Text(op.as_str().to_string()),

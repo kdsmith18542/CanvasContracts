@@ -161,6 +161,8 @@ pub enum Expr {
     BlockHeight,
     /// Runtime block timestamp (`now`, requires `uses now`).
     Now,
+    /// Incoming native payment sent with the call (linear value).
+    Payment,
     Ident(String),
     Call {
         target: String,

@@ -215,6 +215,7 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
   | "contract_id" => pure .contractId
   | "block_height" => pure .blockHeight
   | "now" => pure .now
+  | "payment" => pure .payment
   | "checked_bin_op" => do
       let op ← decodeBinaryOp (← fieldStr j "op")
       let left ← decodeOperand (← field j "left")
@@ -370,9 +371,13 @@ def decodeCaller (j : Json) : Decode Caller := do
     match ← fieldOpt j "block_timestamp" with
     | none => pure none
     | some value => pure (some (← decodeNatString value))
+  let payment ←
+    match ← fieldOpt j "payment" with
+    | none => pure none
+    | some value => pure (some (← decodeNatString value))
   pure { address := address, roles := roles, actors := actors,
          contract_id := contractId, block_height := blockHeight,
-         block_timestamp := blockTimestamp }
+         block_timestamp := blockTimestamp, payment := payment }
 
 def decodeScenario (j : Json) : Decode Scenario := do
   let contract ← decodeContract (← field j "contract")

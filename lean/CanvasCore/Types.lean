@@ -100,6 +100,7 @@ inductive ExprKind where
   | contractId
   | blockHeight
   | now
+  | payment
   | checkedBinOp (op : BinaryOp) (left right : Operand)
   | compare (op : CompareOp) (left right : Operand)
   | logicalAnd (left right : Operand)

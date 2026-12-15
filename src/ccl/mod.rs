@@ -14,10 +14,11 @@
 //! - [`migrate`] converts legacy `canvas.graph.v1` graphs to canonical CCL.
 //!
 //! `when` guards, `requires` preconditions, `ensures` postconditions (including
-//! pre-body `old(...)` snapshots), contract-level storage `invariant` clauses
-//! and `limit ... per call|day` clauses lower to runtime checks (and generated
-//! daily counters for per-day limits) over CoreIR. `docs/reference/ccl-text.md`
-//! documents the accepted grammar.
+//! pre-body `old(...)` snapshots), contract-level storage `invariant` clauses,
+//! `limit ... per call|day` clauses and the linear `payment` call value lower
+//! to CoreIR checks/counters/expressions (with generated daily counters for
+//! per-day limits). `docs/reference/ccl-text.md` documents the accepted
+//! grammar.
 
 pub mod ast;
 pub mod from_core;
