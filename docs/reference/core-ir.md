@@ -247,11 +247,17 @@ Statement-level effect preservation is proved by `Meta` and
 `evalOperands_preserves_world_fields`/`execStmt_preserves_meta`/
 `execStatements_preserves_meta`: successful statements never change the
 contract, granted capabilities or queued send list (only storage, typestate,
-events, env and linear bookkeeping may change). `CanvasCore.Semantics` proves
-the arithmetic and contract facts (`maxU128_add_one_overflows`,
-`checkedSubU_underflow`, `checkedRemI_min_neg_one_overflows`,
-`call_keeps_contract`). The full six-core-rule and checker-soundness
-development (checker soundness/completeness) remains future work.
+events, env and linear bookkeeping may change). Checker completeness lemmas
+cover the top-level contract rules: `checkContract_rejects_unsupported_schema`,
+`checkContract_rejects_undeclared_initial_state`,
+`checkCoreType_undeclared_asset` and
+`checkContract_rejects_storage_undeclared_asset` (using
+`mem_foldl_append_of_mem`), and `checkCoreType` is now a total structural
+definition. `CanvasCore.Semantics` proves the arithmetic and contract facts
+(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
+soundness/completeness for handler bodies and linear-use rules remains future
+work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

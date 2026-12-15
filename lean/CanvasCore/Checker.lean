@@ -688,7 +688,7 @@ def checkHandler (contract : CoreContract) (handler : Handler) : List Violation 
       afterLinear
   withBranchDuplicates.violations.reverse
 
-partial def checkCoreType (contract : CoreContract) (field : String) (ty : CoreType) :
+def checkCoreType (contract : CoreContract) (field : String) (ty : CoreType) :
     List Violation :=
   match ty with
   | .asset asset =>

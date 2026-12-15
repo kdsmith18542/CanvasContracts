@@ -245,8 +245,12 @@ signatures never satisfy `--trusted-signers`.
   proved by `Meta` with `evalOperands_preserves_world_fields`,
   `execStmt_preserves_meta` and `execStatements_preserves_meta`: successful
   statements never change contract, capabilities or queued sends (only
-  storage, typestate, events, env and linear bookkeeping may change). Full
-  checker soundness/completeness remain future work.
+  storage, typestate, events, env and linear bookkeeping may change).
+  Checker completeness is proved for top-level contract rules
+  (`checkContract_rejects_unsupported_schema`,
+  `checkContract_rejects_undeclared_initial_state`,
+  `checkContract_rejects_storage_undeclared_asset`, `checkCoreType` made
+  total); handler-body/linear checker soundness remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

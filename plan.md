@@ -1329,6 +1329,26 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+68. **Lean checker completeness slice: top-level contract rules** - done:
+    - Made `checkCoreType` a total structural definition in
+      `lean/CanvasCore/Checker.lean`.
+    - Added `lean/CanvasCore/Proofs.lean` lemmas:
+      `mem_foldl_append_of_mem`, `checkCoreType_undeclared_asset`,
+      `checkContract_rejects_unsupported_schema`,
+      `checkContract_rejects_undeclared_initial_state` and
+      `checkContract_rejects_storage_undeclared_asset` (a storage field whose
+      type is an undeclared `asset` yields
+      `Violation.undeclaredStorageAsset` in `checkContract`).
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: handler-body effect/linear-use
+      soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

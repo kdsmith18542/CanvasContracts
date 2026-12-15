@@ -1311,4 +1311,76 @@ theorem execStatements_preserves_meta (frame : Frame) (statements : List Stmt) (
 termination_by sizeOf statements
 end
 
+/-! ## Checker soundness/completeness: top-level contract checks -/
+
+theorem mem_foldl_append_of_mem {α β : Type} (g : α → List β) (xs : List α)
+    (acc : List β) (v : β)
+    (h : v ∈ acc ∨ ∃ x ∈ xs, v ∈ g x) :
+    v ∈ xs.foldl (fun acc x => acc ++ g x) acc := by
+  induction xs generalizing acc with
+  | nil => simpa using h
+  | cons x rest ih =>
+      simp only [List.foldl_cons]
+      apply ih
+      rcases h with hv | ⟨y, hy, hvy⟩
+      · exact Or.inl (List.mem_append_left _ hv)
+      · rcases List.mem_cons.mp hy with rfl | hmem
+        · exact Or.inl (List.mem_append_right _ hvy)
+        · exact Or.inr ⟨y, hmem, hvy⟩
+
+theorem checkCoreType_undeclared_asset (contract : CoreContract) (field asset : String)
+    (hdecl : isDeclaredAsset contract asset = false) :
+    Violation.undeclaredStorageAsset field asset ∈
+      checkCoreType contract field (.asset asset) := by
+  simp [checkCoreType, hdecl]
+
+theorem checkContract_rejects_unsupported_schema (contract : CoreContract)
+    (hschema : contract.schema != "canvas.core.v1") :
+    Violation.unsupportedSchema contract.schema ∈ checkContract contract := by
+  have hbeq : (contract.schema == "canvas.core.v1") = false := by
+    cases h : (contract.schema == "canvas.core.v1") with
+    | false => rfl
+    | true =>
+        have hne : contract.schema ≠ "canvas.core.v1" := by
+          simpa [bne_iff_ne] using hschema
+        exact absurd (beq_iff_eq.mp h) hne
+  have hA : Violation.unsupportedSchema contract.schema ∈
+      (if (contract.schema == "canvas.core.v1") = true then []
+        else [Violation.unsupportedSchema contract.schema]) := by
+    simp [hbeq]
+  unfold checkContract
+  simp only [List.mem_append]
+  exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl hA))))
+
+theorem checkContract_rejects_undeclared_initial_state (contract : CoreContract)
+    (state : String) (hinit : contract.initialState = some state)
+    (hdecl : isDeclaredState contract state = false) :
+    Violation.undeclaredInitialState state ∈ checkContract contract := by
+  have hD : Violation.undeclaredInitialState state ∈
+      (match contract.initialState with
+        | some state => if isDeclaredState contract state = true then [] else [Violation.undeclaredInitialState state]
+        | none => []) := by
+    simp [hinit, hdecl]
+  unfold checkContract
+  simp only [List.mem_append]
+  exact Or.inl (Or.inl (Or.inr hD))
+
+theorem checkContract_rejects_storage_undeclared_asset (contract : CoreContract)
+    (field : StorageField) (asset : String)
+    (hmem : field ∈ contract.storage) (hty : field.ty = .asset asset)
+    (hdecl : isDeclaredAsset contract asset = false) :
+    Violation.undeclaredStorageAsset field.name asset ∈ checkContract contract := by
+  have hfield : Violation.undeclaredStorageAsset field.name asset ∈
+      checkCoreType contract field.name field.ty := by
+    rw [hty]
+    exact checkCoreType_undeclared_asset contract field.name asset hdecl
+  have hfold : Violation.undeclaredStorageAsset field.name asset ∈
+      contract.storage.foldl
+        (fun acc (field : StorageField) => acc ++ checkCoreType contract field.name field.ty) [] := by
+    apply mem_foldl_append_of_mem (acc := [])
+    exact Or.inr ⟨field, hmem, hfield⟩
+  unfold checkContract
+  simp only [List.mem_append]
+  exact Or.inl (Or.inr hfold)
+
 end CanvasCore
