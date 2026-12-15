@@ -71,6 +71,12 @@ pub fn format_contract(contract: &Contract) -> String {
         if let Some(guard) = &handler.when_guard {
             let _ = writeln!(out, "    when {}", format_expr(guard, 0));
         }
+        for requirement in &handler.requires {
+            let _ = writeln!(out, "    requires {}", format_expr(requirement, 0));
+        }
+        for guarantee in &handler.ensures {
+            let _ = writeln!(out, "    ensures {}", format_expr(guarantee, 0));
+        }
         let _ = writeln!(out, "  {{");
         write_statements(&mut out, &handler.body, 4);
         let _ = writeln!(out, "  }}");

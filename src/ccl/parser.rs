@@ -214,6 +214,8 @@ impl Parser {
         let mut by: Option<CallerClause> = None;
         let mut uses: Option<Vec<EffectClause>> = None;
         let mut when_guard: Option<Expr> = None;
+        let mut requires: Vec<Expr> = Vec::new();
+        let mut ensures: Vec<Expr> = Vec::new();
         loop {
             if self.is_ident("by") {
                 if by.is_some() {
@@ -241,6 +243,8 @@ impl Parser {
                 if matches!(self.peek_kind(), TokenKind::LBrace)
                     || self.is_ident("by")
                     || self.is_ident("when")
+                    || self.is_ident("requires")
+                    || self.is_ident("ensures")
                 {
                     uses = Some(Vec::new());
                 } else {
@@ -257,12 +261,18 @@ impl Parser {
                 }
                 self.bump();
                 when_guard = Some(self.parse_expr()?);
+            } else if self.is_ident("requires") {
+                self.bump();
+                requires.push(self.parse_expr()?);
+            } else if self.is_ident("ensures") {
+                self.bump();
+                ensures.push(self.parse_expr()?);
             } else {
                 break;
             }
         }
 
-        for unsupported in ["ensures", "requires", "invariant", "limit"] {
+        for unsupported in ["invariant", "limit"] {
             if self.is_ident(unsupported) {
                 return self.error(format!(
                     "`{unsupported}` clauses are not part of CoreIR v1 yet"
@@ -287,6 +297,8 @@ impl Parser {
             by,
             uses,
             when_guard,
+            requires,
+            ensures,
             body,
         })
     }

@@ -342,7 +342,12 @@ signatures never satisfy `--trusted-signers`.
   `Not` bind plus `if !guard { revert "when guard failed" } else { }`, so a
   false guard aborts atomically before the body/`next_state` and a non-boolean
   guard aborts with `type_mismatch`; guards cannot consume linear values and
-  `now` in a guard still requires `uses now`.
+  `now` in a guard still requires `uses now`. Repeatable `requires` clauses
+  lower before the body and `ensures` clauses after the body as the same
+  `Not`+`if`+`Revert` checks (`"requires failed"`/`"ensures failed"`), aborting
+  atomically before `next_state`/sends; specs reject linear values (including
+  consumed locals) and still require `uses` effects. Storage contract-level
+  `invariant`, `limit` and `payment` remain unsupported.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

@@ -798,6 +798,8 @@ fn handler_to_contract(
         by: caller_clause(&handler.by)?,
         uses,
         when_guard: None,
+        requires: Vec::new(),
+        ensures: Vec::new(),
         body: converter.statements,
     })
 }

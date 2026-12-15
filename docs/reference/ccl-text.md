@@ -64,6 +64,8 @@ contract <Name> {
     by <anyone | role <Role> | actor <name>>
     uses [<effect> [, <effect> ...]]
     [when <expr>]
+    [requires <expr>]...
+    [ensures <expr>]...
   {
     <statement> ...
   }
@@ -88,6 +90,17 @@ contract <Name> {
   separate guard node, so lowering emits a leading `Not` bind plus
   `if !guard { revert "when guard failed" } else { }`; `core_to_text` prints
   that equivalent CoreIR form.
+- **Specs**: repeatable `requires <expr>` preconditions are evaluated before
+  the body (after `when`), and repeatable `ensures <expr>` postconditions are
+  evaluated after the body (and before `next_state`/queued sends are
+  committed). A false check aborts atomically with
+  `Reverted("requires failed")` or `Reverted("ensures failed")`, rolling back
+  body storage writes/state; a non-boolean check aborts with `type_mismatch`.
+  Both clauses are printed canonically after `when` in declaration order, are
+  non-linear (linear values cannot be consumed or referenced), and must
+  declare any `uses` effect they rely on (`now`, storage reads). They are
+  enforced at run time as equivalent `if !cond { revert ... } else { }` CoreIR
+  checks; SMT proving/report status and `old(...)` are not implemented yet.
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
@@ -182,12 +195,14 @@ checker over the canonical CBOR (`core_cli check`, see
 
 ## Not in CoreIR v1 yet
 
-The design document's sketches include `ensures`/`requires`/`invariant` specs,
-`limit ... per day`, `payment` (incoming value), scalar storage
-fields with actor names (`by buyer` without `actor`).
-These are not part of CoreIR v1 and are reported as unsupported (parser
-errors such as `` `ensures` clauses are not part of CoreIR v1 yet ``), not
-silently ignored. `when` handler guards lower to an early revert (see above).
+The design document's sketches include storage `invariant` specs,
+`limit ... per day`, `payment` (incoming value), `old(...)` in
+postconditions, and scalar storage fields with actor names (`by buyer`
+without `actor`). These are not part of CoreIR v1 and are reported as
+unsupported (parser errors such as `` `limit` clauses are not part of CoreIR
+v1 yet ``), not silently ignored. `when` guards and `requires`/`ensures`
+pre/postconditions lower to runtime reverts (see above); `invariant`/`limit`
+still refuse, and specs are not sent to an SMT solver yet.
 
 ## Printing CoreIR back to text
 
@@ -275,7 +290,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (24 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (25 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -322,4 +337,8 @@ linear-asset desugaring/execution, explicit `state <- <State>` transitions
 and undeclared-state refusal), `()`/`int(N)` literals (storage/events,
 compiler range errors and CoreIR round-trip), and `when` guards (canonical
 printing, early-revert CoreIR shape/round-trip, atomic false-guard abort,
-non-boolean `type_mismatch`, missing `now` effect and linear-guard refusals).
+non-boolean `type_mismatch`, missing `now` effect and linear-guard refusals),
+and `requires`/`ensures` specs (canonical clause order, check placement
+around the body, CoreIR/CCL round-trip, atomic abort/rollback for false
+preconditions and postconditions, non-linear/consumed-linear refusals and
+effect checks).

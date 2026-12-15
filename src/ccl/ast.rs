@@ -40,6 +40,11 @@ pub struct Handler {
     /// Optional `when <expr>` guard evaluated before the handler body; a
     /// false (or non-boolean) guard aborts the call before any body effect.
     pub when_guard: Option<Expr>,
+    /// `requires <expr>` preconditions checked before the body.
+    pub requires: Vec<Expr>,
+    /// `ensures <expr>` postconditions checked after the body (before
+    /// `next_state`/sends commit; a failure aborts atomically).
+    pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
 }
 

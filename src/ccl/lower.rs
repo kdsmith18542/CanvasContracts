@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RESERVED_EXPR_NAMES: &[&str] = &["sender", "cap", "contract_id", "block_height", "now"];
 const WHEN_GUARD_REASON: &str = "when guard failed";
+const REQUIRES_REASON: &str = "requires failed";
+const ENSURES_REASON: &str = "ensures failed";
 
 fn semantic<T>(message: impl Into<String>) -> Result<T, CclError> {
     Err(CclError::new(0, 0, message))
@@ -403,13 +405,24 @@ impl LowerCtx<'_> {
         self.asset_names.iter().any(|asset| asset == name)
     }
 
-    fn lower_when_guard(&mut self, guard: &Expr) -> Result<(), CclError> {
-        let operand = self.lower_expr(guard)?;
+    fn lower_guard_check(
+        &mut self,
+        expr: &Expr,
+        clause: &str,
+        reason: &str,
+    ) -> Result<(), CclError> {
+        let operand = self.lower_expr(expr)?;
         if let Operand::Var(id) = &operand {
             if let Some(entry) = self.linear_live.get(id) {
                 return self.error(format!(
-                    "handler `{}`: `when` guard cannot use linear value `{}`",
+                    "handler `{}`: `{clause}` cannot use linear value `{}`",
                     self.handler.name, entry.name
+                ));
+            }
+            if let Some(name) = self.linear_consumed.get(id) {
+                return self.error(format!(
+                    "handler `{}`: `{clause}` cannot use linear value `{name}`",
+                    self.handler.name
                 ));
             }
         }
@@ -418,11 +431,15 @@ impl LowerCtx<'_> {
         self.statements.push(CoreStmt::If {
             condition: Operand::Var(negated),
             then_body: vec![CoreStmt::Revert {
-                reason: WHEN_GUARD_REASON.to_string(),
+                reason: reason.to_string(),
             }],
             else_body: Vec::new(),
         });
         Ok(())
+    }
+
+    fn lower_when_guard(&mut self, guard: &Expr) -> Result<(), CclError> {
+        self.lower_guard_check(guard, "when", WHEN_GUARD_REASON)
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CclError> {
@@ -1138,6 +1155,9 @@ fn lower_handler(
     if let Some(guard) = &handler.when_guard {
         ctx.lower_when_guard(guard)?;
     }
+    for requirement in &handler.requires {
+        ctx.lower_guard_check(requirement, "requires", REQUIRES_REASON)?;
+    }
     for stmt in &handler.body {
         ctx.lower_stmt(stmt)?;
     }
@@ -1146,6 +1166,9 @@ fn lower_handler(
             "handler `{}`: linear value `{}` is never used (dropped); store it, send it or merge it",
             handler.name, entry.name
         ));
+    }
+    for guarantee in &handler.ensures {
+        ctx.lower_guard_check(guarantee, "ensures", ENSURES_REASON)?;
     }
 
     Ok(CoreHandler {

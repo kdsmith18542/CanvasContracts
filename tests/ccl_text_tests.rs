@@ -1155,15 +1155,15 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         "{error}"
     );
 
-    // Specs from the design sketch are not in CoreIR v1 yet.
+    // Remaining spec/limit clauses and invariants are not in CoreIR v1 yet.
     let error = parse_contract(
-        "contract X {\n  handler h()\n    by anyone\n    uses now\n    ensures true\n  {\n  }\n}\n",
+        "contract X {\n  handler h()\n    by anyone\n    uses now\n    invariant true\n  {\n  }\n}\n",
     )
     .unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("`ensures` clauses are not part of CoreIR v1 yet"),
+            .contains("`invariant` clauses are not part of CoreIR v1 yet"),
         "{error}"
     );
     let error = parse_contract(
@@ -1174,16 +1174,6 @@ fn parser_errors_have_positions_and_name_unsupported_clauses() {
         error
             .to_string()
             .contains("`limit` clauses are not part of CoreIR v1 yet"),
-        "{error}"
-    );
-    let error = parse_contract(
-        "contract X {\n  handler h()\n    by anyone\n    uses now\n    requires true\n  {\n  }\n}\n",
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("`requires` clauses are not part of CoreIR v1 yet"),
         "{error}"
     );
 
@@ -2079,10 +2069,7 @@ contract Guarded {
     )
     .unwrap();
     let error = linear_guard.to_core().unwrap_err().to_string();
-    assert!(
-        error.contains("`when` guard cannot use linear value"),
-        "{error}"
-    );
+    assert!(error.contains("`when` cannot use linear value"), "{error}");
 
     let duplicate = parse_contract(
         "contract DupGuard {\n  handler h(a: bool, b: bool)\n    by anyone\n    uses\n    when a\n    when b\n  {\n  }\n}\n",
@@ -2092,6 +2079,184 @@ contract Guarded {
     assert!(
         duplicate.contains("more than one `when` clause"),
         "{duplicate}"
+    );
+}
+
+#[test]
+fn requires_and_ensures_lower_to_runtime_checks_and_abort_atomically() {
+    let source = r#"
+contract Specs {
+  states Open | Closed
+
+  storage {
+    marks: Map<text, bool>
+    values: Map<text, u128>
+  }
+
+  handler set(amount: u128) in Open -> Closed
+    by anyone
+    uses write(marks), write(values), read(values)
+    requires amount <= 10
+    requires amount > 0
+    ensures values.get("total") >= amount
+    ensures marks.get("ran")
+  {
+    values.put("total", amount)
+    marks.put("ran", true)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    let expected_clauses = [
+        "    requires amount <= 10\n",
+        "    requires amount > 0\n",
+        "    ensures values.get(\"total\") >= amount\n",
+        "    ensures marks.get(\"ran\")\n",
+    ];
+    let mut previous = 0;
+    for clause in expected_clauses {
+        let position = canonical[previous..]
+            .find(clause)
+            .unwrap_or_else(|| panic!("missing canonical clause {clause:?}:\n{canonical}"));
+        previous += position + clause.len();
+    }
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let body = &core.handler("set").unwrap().body;
+    let first_put = body
+        .iter()
+        .position(|stmt| matches!(stmt, Stmt::PutStorage { .. }))
+        .unwrap();
+    let last_put = body
+        .iter()
+        .rposition(|stmt| matches!(stmt, Stmt::PutStorage { .. }))
+        .unwrap();
+    let is_revert_check = |stmt: &Stmt, expected: &str| match stmt {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } if else_body.is_empty() && then_body.len() == 1 => matches!(
+            &then_body[0],
+            Stmt::Revert { reason } if reason == expected
+        ),
+        _ => false,
+    };
+    let requires_checks: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, stmt)| is_revert_check(stmt, "requires failed"))
+        .map(|(index, _)| index)
+        .collect();
+    let ensures_checks: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, stmt)| is_revert_check(stmt, "ensures failed"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(requires_checks.len(), 2, "{body:?}");
+    assert_eq!(ensures_checks.len(), 2, "{body:?}");
+    assert!(
+        requires_checks.iter().all(|index| *index < first_put),
+        "requires checks must precede the body: {body:?}"
+    );
+    assert!(
+        ensures_checks.iter().all(|index| *index > last_put),
+        "ensures checks must follow the body: {body:?}"
+    );
+
+    let printed = core_to_text(&core).unwrap();
+    assert!(printed.contains("revert \"requires failed\""), "{printed}");
+    assert!(printed.contains("revert \"ensures failed\""), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("requires_ensures", &core);
+
+    let mut interpreter = Interpreter::new(core.clone());
+    for amount in [0, 11] {
+        let error = interpreter
+            .call("set", &[Value::UInt(amount)], &Caller::anyone())
+            .unwrap_err();
+        assert_eq!(error, AbortReason::Reverted("requires failed".to_string()));
+        assert!(interpreter.storage().is_empty());
+        assert_eq!(interpreter.state(), Some("Open"));
+    }
+    let outcome = interpreter
+        .call("set", &[Value::UInt(5)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(outcome.state.as_deref(), Some("Closed"));
+    assert_eq!(
+        interpreter
+            .storage_value("values", &Value::Text("total".to_string()))
+            .unwrap(),
+        Value::UInt(5)
+    );
+    assert_eq!(
+        interpreter
+            .storage_value("marks", &Value::Text("ran".to_string()))
+            .unwrap(),
+        Value::Bool(true)
+    );
+
+    // A failing ensures check aborts the whole handler, rolling back the
+    // body's storage write and typestate transition.
+    let bad_ensures = parse_contract(
+        r#"
+contract BadEnsures {
+  states Open | Closed
+  storage {
+    marks: Map<text, bool>
+  }
+  handler close() in Open -> Closed
+    by anyone
+    uses write(marks)
+    ensures marks.get("missing")
+  {
+    marks.put("ran", true)
+  }
+}
+"#,
+    )
+    .unwrap()
+    .to_core()
+    .unwrap();
+    assert_lean_accepts("bad_ensures_runtime", &bad_ensures);
+    let mut interpreter = Interpreter::new(bad_ensures);
+    let error = interpreter
+        .call("close", &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("ensures failed".to_string()));
+    assert!(interpreter.storage().is_empty());
+    assert_eq!(interpreter.state(), Some("Open"));
+
+    // Specs are non-linear, must declare effects they use, and cannot refer to
+    // consumed linear values.
+    let linear_requires = parse_contract(
+        "contract LinearRequires {\n  asset Coin: u128\n  role Minter\n  storage {\n    balances: Map<text, Coin>\n  }\n  handler h()\n    by role Minter\n    uses write(balances)\n    requires Coin.mint(cap, 1)\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = linear_requires.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`requires` cannot use linear value"),
+        "{error}"
+    );
+    let consumed = parse_contract(
+        "contract ConsumedLinear {\n  asset Coin: u128\n  storage {\n    balances: Map<text, Coin>\n  }\n  handler h()\n    by anyone\n    uses write(balances)\n    ensures c\n  {\n    let c = balances.take(\"x\", 1)\n    balances.put(\"y\", c)\n  }\n}\n",
+    )
+    .unwrap();
+    let error = consumed.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`ensures` cannot use linear value"),
+        "{error}"
+    );
+    let missing_now = parse_contract(
+        "contract MissingNow {\n  handler h()\n    by anyone\n    uses\n    requires now > 0\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_now.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("use `now`") || error.contains("`now`"),
+        "{error}"
     );
 }
 
