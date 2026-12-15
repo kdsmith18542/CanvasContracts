@@ -605,6 +605,11 @@ impl HandlerConverter<'_> {
                     )
                 }
                 CoreStmt::Emit { event, data } => self.lower_emit(event, data)?,
+                CoreStmt::Revert { reason } => {
+                    self.statements.push(Stmt::Revert {
+                        reason: reason.clone(),
+                    });
+                }
                 CoreStmt::If {
                     condition,
                     then_body,

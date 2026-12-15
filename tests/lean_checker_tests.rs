@@ -666,6 +666,47 @@ fn environment_contract() -> CoreContract {
     })
 }
 
+fn events_contract() -> CoreContract {
+    CoreContract::new("Events")
+        .with_handler(Handler {
+            name: "emit_and_revert".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Ping".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                Stmt::Emit {
+                    event: "Ping".to_string(),
+                    data: vec![],
+                },
+                Stmt::Revert {
+                    reason: "halted".to_string(),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "branch".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Ok".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![Stmt::Revert {
+                    reason: "no".to_string(),
+                }],
+                else_body: vec![Stmt::Emit {
+                    event: "Ok".to_string(),
+                    data: vec![],
+                }],
+            }],
+            sends: vec![],
+        })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -677,6 +718,7 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "IfContract", &if_contract());
     expect_valid(&cli, "Logic", &logic_contract());
     expect_valid(&cli, "Environment", &environment_contract());
+    expect_valid(&cli, "Events", &events_contract());
 }
 
 #[test]

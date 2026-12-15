@@ -390,7 +390,7 @@ impl Parser {
                 token.line,
                 token.col,
                 format!(
-                    "expected statement (`let`, `map.put`, `emit` or `send`), found {}",
+                    "expected statement (`let`, `map.put`, `emit`, `revert`, `if` or `send`), found {}",
                     token.kind.describe()
                 ),
             ));
@@ -409,6 +409,21 @@ impl Parser {
                 self.expect(TokenKind::LParen, "`(`")?;
                 let args = self.parse_args()?;
                 Ok(Stmt::Emit { event, args })
+            }
+            "revert" => {
+                self.bump();
+                let token = self.bump();
+                match token.kind {
+                    TokenKind::Str(reason) => Ok(Stmt::Revert { reason }),
+                    other => Err(CclError::new(
+                        token.line,
+                        token.col,
+                        format!(
+                            "revert reason must be a string literal, found {}",
+                            other.describe()
+                        ),
+                    )),
+                }
             }
             "if" => {
                 self.bump();

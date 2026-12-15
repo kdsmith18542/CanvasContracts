@@ -767,6 +767,108 @@ fn environment_scenario() -> Scenario {
     }
 }
 
+/// Contract exercising events and `Stmt::Revert`: emitting events with empty
+/// and operand payloads, reverting after a storage write (atomic abort),
+/// reverting inside an `If` branch and the non-reverting branch.
+fn events_scenario() -> Scenario {
+    let contract = CoreContract::new("Events")
+        .with_storage(vec![StorageField {
+            name: "items".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(uint_ty()),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "emit_one".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Ping".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![Stmt::Emit {
+                event: "Ping".to_string(),
+                data: vec![],
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "emit_data".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Val".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: param_op(0),
+                        right: lit(Literal::UInt(1)),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Val".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "abort_after_write".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("items".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("amount", uint_ty())],
+            body: vec![
+                Stmt::PutStorage {
+                    map: "items".to_string(),
+                    key: lit(Literal::Text("x".to_string())),
+                    value: param_op(0),
+                },
+                Stmt::Revert {
+                    reason: "halted".to_string(),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "abort_in_branch".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Mark".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("flag", CoreType::Bool)],
+            body: vec![Stmt::If {
+                condition: param_op(0),
+                then_body: vec![Stmt::Revert {
+                    reason: "branch stop".to_string(),
+                }],
+                else_body: vec![Stmt::Emit {
+                    event: "Mark".to_string(),
+                    data: vec![],
+                }],
+            }],
+            sends: vec![],
+        });
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("emit_one", vec![], anyone()),
+            call("emit_data", vec![Value::UInt(5)], anyone()),
+            call("abort_after_write", vec![Value::UInt(9)], anyone()),
+            call("abort_in_branch", vec![Value::Bool(true)], anyone()),
+            call("abort_in_branch", vec![Value::Bool(false)], anyone()),
+        ],
+    }
+}
+
 /// Contract exercising eager boolean connectives `And`/`Or`/`Not`: full truth
 /// tables, left/right non-boolean aborts and eager evaluation of the right
 /// operand even when the left side already decides the result.
@@ -1711,6 +1813,40 @@ fn environment_semantics_reads_env_and_aborts_missing() {
     assert_eq!(outcome.results[4].events[0].data, vec![Value::Bool(true)]);
     assert!(outcome.results[5].ok);
     assert_eq!(outcome.results[5].events[0].data, vec![Value::Bool(false)]);
+    assert!(outcome.storage.is_empty());
+}
+
+#[test]
+fn events_scenario_agrees_between_rust_and_lean() {
+    assert_matches_lean("events", &events_scenario());
+}
+
+#[test]
+fn events_semantics_emits_and_reverts_atomically() {
+    let outcome = run_scenario(&events_scenario()).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(outcome.results[0].events.len(), 1);
+    assert_eq!(outcome.results[0].events[0].event, "Ping");
+    assert!(outcome.results[0].events[0].data.is_empty());
+
+    assert!(outcome.results[1].ok);
+    assert_eq!(outcome.results[1].events.len(), 1);
+    assert_eq!(outcome.results[1].events[0].event, "Val");
+    assert_eq!(outcome.results[1].events[0].data, vec![Value::UInt(6)]);
+
+    for (index, reason) in [(2, "halted"), (3, "branch stop")] {
+        assert!(!outcome.results[index].ok, "call {index} should abort");
+        let error = serde_json::to_value(outcome.results[index].error.as_ref().unwrap()).unwrap();
+        assert_eq!(error["kind"], "reverted", "call {index}: {error}");
+        assert_eq!(error["reason"], reason, "call {index}: {error}");
+        assert!(outcome.results[index].events.is_empty());
+        assert!(outcome.results[index].sends.is_empty());
+    }
+
+    assert!(outcome.results[4].ok);
+    assert_eq!(outcome.results[4].events.len(), 1);
+    assert_eq!(outcome.results[4].events[0].event, "Mark");
+    assert!(outcome.results[4].events[0].data.is_empty());
     assert!(outcome.storage.is_empty());
 }
 

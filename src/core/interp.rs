@@ -175,6 +175,8 @@ pub enum AbortReason {
     ParamOutOfRange(u32),
     #[error("missing environment value '{0}'")]
     MissingEnv(String),
+    #[error("handler reverted: {0}")]
+    Reverted(String),
 }
 
 /// Map value types stored as numeric amounts (balances): missing keys default
@@ -572,6 +574,7 @@ impl Frame<'_> {
                 });
                 Ok(())
             }
+            Stmt::Revert { reason } => Err(AbortReason::Reverted(reason.clone())),
             Stmt::If {
                 condition,
                 then_body,

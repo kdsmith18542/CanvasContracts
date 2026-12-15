@@ -84,6 +84,9 @@ contract <Name> {
     `bytes`, `int`, ...) overwrite the entry and `get` returns a typed default
     (`0`, `false`, empty text/bytes) when missing;
   - `emit <Event>(<arg>, ...)`;
+  - `revert "<reason>"` — aborts the handler call atomically with a constant
+    string reason (`Stmt::Revert`); no statement may follow a `revert` in the
+    same block;
   - `send <route> to <recipient> <- <asset-expr>` — queues an outgoing
     message carrying a linear asset value (`SendMessage.value = Some(...)`);
     no statement may follow a `send` (messages leave after the handler body),
@@ -138,7 +141,9 @@ rule:
   value-less sends only need the `send(route)` effect;
 - reading `now` requires the `now` effect in `uses`; `sender`, `contract_id`,
   `block_height`, `now` and `cap` are reserved expression words and cannot be
-  parameter or local names.
+  parameter or local names;
+- `revert` requires a string literal reason and terminates its block (no
+  statement may follow it).
 
 The resulting CoreIR is then re-checked independently by the Lean per-build
 checker over the canonical CBOR (`core_cli check`, see
@@ -162,9 +167,9 @@ contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
 `StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
-`&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, pure handlers
-with empty `uses`, and the migrated arithmetic/storage/branching/message/
-logic/system fixtures).
+`&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, `Halt` with
+`revert`, pure handlers with empty `uses`, and the migrated arithmetic/
+storage/branching/message/logic/system/event/revert fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
@@ -227,7 +232,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (17 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (18 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -241,13 +246,15 @@ Native(amount)` transfers and runtime queued-send checks (plus a pure handler
 with empty `uses`), a `Logic` contract covering `&&`/`||`/`!` precedence,
 truth tables, eager evaluation and non-boolean aborts, a `System` contract
 covering `contract_id`, `block_height` and `now` (with `uses now`, missing
-environment aborts and reserved-name refusals), and CoreIR → CCL text → CoreIR
-round-trips that preserve the exact CoreIR hash and pass the Lean checker
-(plus refusal cases for non-representable forms). It also checks source-level
-refusals for dropped/reused/copied linear values, missing capabilities,
-undeclared names/types/maps/states/roles/assets, missing effects, statements
-after `send`, non-linear sends, malformed send syntax, duplicate handlers and
-unsupported clauses.
+environment aborts and reserved-name refusals), a `Halt` contract covering
+`revert "reason"` (nested in `if` branches, atomic `Reverted` aborts,
+statements-after-revert and non-string reason refusals), and CoreIR → CCL text
+→ CoreIR round-trips that preserve the exact CoreIR hash and pass the Lean
+checker (plus refusal cases for non-representable forms). It also checks
+source-level refusals for dropped/reused/copied linear values, missing
+capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
+statements after `send`, non-linear sends, malformed send syntax, duplicate
+handlers and unsupported clauses.
 
 `tests/ccl_migration_tests.rs` checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and

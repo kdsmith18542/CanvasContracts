@@ -24,8 +24,8 @@ src/
                         harness + Lean checker client, graph→CoreIR lowering
                         (arithmetic, logic, storage, If,
                         GetSender/GetContractId/GetBlockHeight/
-                        GetBlockTimestamp/CallContract/TransferValue;
-                        docs/reference/graph-migration.md)
+                        GetBlockTimestamp/EmitEvent/Revert/CallContract/
+                        TransferValue; docs/reference/graph-migration.md)
   ccl/                  CCL text syntax: lexer/parser, canonical formatter +
                         text_hash, lowering to CoreIR, CoreIR->text printer
                         (from_core.rs), graph->CCL migration (migrate.rs)
@@ -207,6 +207,16 @@ signatures never satisfy `--trusted-signers`.
   lowering converts `And`/`Or`/`Not` from bool properties or connected bool
   values to `CoreType::Bool` binds, refuses non-bool/missing inputs and logic
   nodes inside dynamic branches (value-producing branch nodes).
+- **Events and revert**: `Stmt::Revert { reason }` aborts the call atomically
+  (`AbortReason::Reverted(reason)` / JSON `reverted`), discarding storage,
+  state, events and sends; Rust/Lean interpreters, Lean checker, CCL
+  `revert "<reason>"` (string literal, no statements after revert in a block)
+  and `from_core` round-trip it. Graph lowering converts `EmitEvent` to
+  `Stmt::Emit` with a constant identifier event name, empty payload and
+  `Effect::Emit` (refusing dynamic/non-identifier names, connected `event_data`
+  or non-empty payload properties) and `Revert` to `Stmt::Revert` with
+  unreachable flow skipped (refusing connected reasons and missing/non-string
+  properties).
 - **Environment**: `ExprKind::ContractId`, `BlockHeight` and `Now` read
   `Caller.contract_id` (text), `Caller.block_height` (uint) and
   `Caller.block_timestamp` (uint); missing values abort `MissingEnv(name)` /
@@ -278,14 +288,14 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   artifact; it emits/checks `core.cbor` only for graphs CoreIR can lower today
   (arithmetic, logic `And`/`Or`/`Not`, constant/run-time `If`,
   `Map<text, u128 | text | bool>` storage, `GetSender`/`GetContractId`/
-  `GetBlockHeight`/`GetBlockTimestamp`, `CallContract`/`TransferValue`),
-  records `not_lowerable` otherwise, and a release binary does not yet bundle
-  `core_cli` (set `CANVAS_LEAN_CORE_CLI` or `CANVAS_REQUIRE_LEAN=1` to
-  enforce). Legacy `GraphExecutor` still refuses `CallContract`/
-  `TransferValue` locally and falls back for environment nodes.
-- Remaining graph node families (crypto/proof, `EmitEvent`/`Revert`,
-  ChronoNode/Resurgence) and dynamic branches that merge at a non-`End` node
-  or produce result values are still refused by graph lowering.
+  `GetBlockHeight`/`GetBlockTimestamp`, `EmitEvent`/`Revert`,
+  `CallContract`/`TransferValue`), records `not_lowerable` otherwise, and a
+  release binary does not yet bundle `core_cli` (set `CANVAS_LEAN_CORE_CLI` or
+  `CANVAS_REQUIRE_LEAN=1` to enforce). Legacy `GraphExecutor` still refuses
+  `CallContract`/`TransferValue` locally and falls back for environment nodes.
+- Remaining graph node families (crypto/proof `HashSha256`/`VerifySignature`/
+  `DecodeProof`, ChronoNode/Resurgence) and dynamic branches that merge at a
+  non-`End` node or produce result values are still refused by graph lowering.
 - `canvas-contracts editor` only logs a placeholder message; use
   `npm run tauri dev` (or `npm run dev` in `frontend/`) for the UI.
 - Library modules for deployment/monitoring/sdk/marketplace have no CLI or Tauri

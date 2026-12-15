@@ -64,6 +64,7 @@ inductive AbortReason where
   | unknownState (state : String)
   | paramOutOfRange (index : Nat)
   | missingEnv (name : String)
+  | reverted (reason : String)
   deriving Repr, DecidableEq
 
 structure Caller where
@@ -532,6 +533,7 @@ partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
   | .emit event data => do
       let (values, frame1) ← evalOperands frame data
       pure { frame1 with events := frame1.events ++ [{ event := event, data := values }] }
+  | .revert reason => .error (.reverted reason)
   | .ite condition thenBody elseBody => do
       let (conditionValue, frame1) ← evalOperand frame condition
       match conditionValue with

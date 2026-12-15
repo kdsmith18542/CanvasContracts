@@ -14,8 +14,8 @@ use canvas_contracts::core::graph_lowering::{
 };
 use canvas_contracts::core::lean_checker::run_lean_checker;
 use canvas_contracts::core::{
-    AbortReason, AssetKind, BinaryOp, Caller, CallerSpec, CoreType, Effect, ExprKind, Interpreter,
-    Literal, Operand, OutgoingMessage, Stmt, Value, ValueId,
+    AbortReason, AssetKind, BinaryOp, Caller, CallerSpec, CoreType, Effect, EmittedEvent, ExprKind,
+    Interpreter, Literal, Operand, OutgoingMessage, Stmt, Value, ValueId,
 };
 use canvas_contracts::nodes::{builtin_node_definitions, NodeRegistry};
 use canvas_contracts::types::{
@@ -2467,6 +2467,253 @@ fn system_access_nodes_refuse_legacy_property_overrides() {
     assert!(
         error.contains("has a `height` property")
             && error.contains("GraphExecutor would return the property value"),
+        "{error}"
+    );
+}
+
+#[test]
+fn emit_event_and_revert_nodes_lower_with_events_aborts_and_ccl() {
+    // Start -> EmitEvent(event_name="Paused", event_data={}) -> End
+    let mut graph = VisualGraph::new("Emit");
+    let start = Uuid::new_v4();
+    let emit = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(emit, "EmitEvent")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("event_name", "Event Name", ValueType::String),
+                Port::new(
+                    "event_data",
+                    "Event Data",
+                    ValueType::Object(std::collections::HashMap::new()),
+                ),
+            ])
+            .with_property("event_name", serde_json::json!("Paused"))
+            .with_property("event_data", serde_json::json!({})),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", emit, "flow_in");
+    connect(&mut graph, emit, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![Stmt::Emit {
+            event: "Paused".to_string(),
+            data: Vec::new(),
+        }]
+    );
+    assert_eq!(handler.uses, vec![Effect::Emit("Paused".to_string())]);
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("EmitEvent") && note.contains("empty payload")));
+    assert_lean_accepts("emit_event", &lowered);
+
+    let (trace, context) = simulate_graph(&graph);
+    assert!(trace.success);
+    assert_eq!(context.events.len(), 1);
+    assert_eq!(context.events[0].name, "Paused");
+    assert!(context.events[0].data.is_empty());
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        outcome.events,
+        vec![EmittedEvent {
+            event: "Paused".to_string(),
+            data: Vec::new(),
+        }]
+    );
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    for needle in ["uses emit(Paused)", "emit Paused()"] {
+        assert!(
+            migrated.text.contains(needle),
+            "missing {needle:?}:\n{}",
+            migrated.text
+        );
+    }
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+
+    // Start -> Revert(reason="stopped") -> End
+    let mut graph = VisualGraph::new("Halt");
+    let start = Uuid::new_v4();
+    let revert = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(revert, "Revert")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("reason", "Reason", ValueType::String),
+            ])
+            .with_property("reason", serde_json::json!("stopped")),
+    );
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", revert, "flow_in");
+    connect(&mut graph, revert, "flow_out", end, "flow_in");
+
+    let lowered = lower_graph(&graph).unwrap();
+    let handler = &lowered.contract.handlers[0];
+    assert_eq!(
+        handler.body,
+        vec![Stmt::Revert {
+            reason: "stopped".to_string(),
+        }]
+    );
+    assert!(handler.uses.is_empty());
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("Revert") && note.contains("unreachable")));
+    assert_lean_accepts("revert_node", &lowered);
+
+    let (trace, _) = simulate_graph(&graph);
+    assert!(!trace.success);
+    assert!(
+        trace
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("stopped")),
+        "{:?}",
+        trace.error
+    );
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let aborted = interpreter
+        .call(&lowered.handler_name, &[], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(aborted, AbortReason::Reverted("stopped".to_string()));
+
+    let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
+    assert!(
+        migrated.text.contains("    revert \"stopped\"\n"),
+        "{}",
+        migrated.text
+    );
+    let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
+    assert_eq!(tree.canonical_text(), migrated.text);
+    assert_eq!(tree.to_core().unwrap(), migrated.contract);
+}
+
+fn connected_environment_input_graph(
+    target_node_type: &str,
+    target_port: &str,
+    configure: impl FnOnce(VisualNode) -> VisualNode,
+) -> VisualGraph {
+    let mut graph = VisualGraph::new("Connected Input");
+    let start = Uuid::new_v4();
+    let sender = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(flow_node(sender, "GetSender"));
+    graph.add_node(configure(
+        VisualNode::new(target, target_node_type, Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new(target_port, "Input", ValueType::String),
+            ])
+            .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]),
+    ));
+    connect(&mut graph, start, "flow_out", sender, "flow_in");
+    connect(&mut graph, sender, "flow_out", target, "flow_in");
+    connect(&mut graph, sender, "sender", target, target_port);
+    graph
+}
+
+#[test]
+fn emit_event_and_revert_refuse_dynamic_or_payload_inputs() {
+    let graph = single_node_graph("EmitEvent", |node| node);
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("missing string `event_name` property"),
+        "{error}"
+    );
+
+    let graph = single_node_graph("EmitEvent", |node| {
+        node.with_property("event_name", serde_json::json!("Bad Event"))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`event_name` `Bad Event` is not an identifier"),
+        "{error}"
+    );
+
+    let graph = single_node_graph("EmitEvent", |node| {
+        node.with_property("event_name", serde_json::json!("Paused"))
+            .with_property("event_data", serde_json::json!({"k": 1}))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`event_data` is an object") && error.contains("empty payload"),
+        "{error}"
+    );
+
+    let graph = connected_environment_input_graph("EmitEvent", "event_name", |node| node);
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`event_name` is connected") && error.contains("constant event names"),
+        "{error}"
+    );
+
+    let graph = connected_environment_input_graph("EmitEvent", "event_data", |node| {
+        node.with_property("event_name", serde_json::json!("Paused"))
+    });
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`event_data` is connected") && error.contains("empty payload"),
+        "{error}"
+    );
+
+    let graph = single_node_graph("Revert", |node| node);
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("missing string `reason` property"),
+        "{error}"
+    );
+
+    let graph = connected_environment_input_graph("Revert", "reason", |node| node);
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("`reason` is connected") && error.contains("constant revert reasons"),
         "{error}"
     );
 }

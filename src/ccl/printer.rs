@@ -243,6 +243,7 @@ pub fn format_stmt(stmt: &Stmt) -> String {
             let args: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
             format!("emit {event}({})", args.join(", "))
         }
+        Stmt::Revert { reason } => format!("revert {}", format_string(reason)),
         Stmt::Send {
             route,
             recipient,

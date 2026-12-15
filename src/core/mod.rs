@@ -568,6 +568,10 @@ pub enum Stmt {
         event: String,
         data: Vec<Operand>,
     },
+    /// Aborts the handler call atomically with a constant reason.
+    Revert {
+        reason: String,
+    },
     /// Conditional statement: evaluates `condition` (a bool) and executes one
     /// branch. Branch bodies are scoped: bindings inside a branch are not
     /// visible after the `If`.
@@ -610,6 +614,10 @@ impl Stmt {
                     "data",
                     Cbor::Array(data.iter().map(Operand::to_cbor).collect()),
                 ),
+            ]),
+            Stmt::Revert { reason } => Cbor::text_map(vec![
+                ("kind", Cbor::Text("revert".to_string())),
+                ("reason", Cbor::Text(reason.clone())),
             ]),
             Stmt::If {
                 condition,

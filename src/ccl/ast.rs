@@ -90,6 +90,9 @@ pub enum Stmt {
         event: String,
         args: Vec<Expr>,
     },
+    Revert {
+        reason: String,
+    },
     Send {
         route: String,
         recipient: Expr,

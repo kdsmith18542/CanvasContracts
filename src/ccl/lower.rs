@@ -243,6 +243,7 @@ struct LowerCtx<'a> {
     statements: Vec<CoreStmt>,
     sends: Vec<SendMessage>,
     seen_send: bool,
+    seen_revert: bool,
     branch_depth: usize,
 }
 
@@ -393,6 +394,12 @@ impl LowerCtx<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), CclError> {
+        if self.seen_revert {
+            return self.error(format!(
+                "handler `{}`: statements cannot follow a `revert`",
+                self.handler.name
+            ));
+        }
         if self.seen_send && !matches!(stmt, Stmt::Send { .. }) {
             return self.error(format!(
                 "handler `{}`: statements cannot follow a `send` (messages are queued after the handler body)",
@@ -468,6 +475,13 @@ impl LowerCtx<'_> {
                     event: event.clone(),
                     data,
                 });
+                Ok(())
+            }
+            Stmt::Revert { reason } => {
+                self.statements.push(CoreStmt::Revert {
+                    reason: reason.clone(),
+                });
+                self.seen_revert = true;
                 Ok(())
             }
             Stmt::If {
@@ -570,9 +584,11 @@ impl LowerCtx<'_> {
         let saved_consumed = self.linear_consumed.clone();
         let saved_statements = std::mem::take(&mut self.statements);
         let saved_seen_send = self.seen_send;
+        let saved_seen_revert = self.seen_revert;
         let saved_sends_len = self.sends.len();
         self.branch_depth += 1;
         self.seen_send = false;
+        self.seen_revert = false;
         let result = (|| -> Result<Vec<CoreStmt>, CclError> {
             for stmt in body {
                 self.lower_stmt(stmt)?;
@@ -601,6 +617,7 @@ impl LowerCtx<'_> {
         self.linear_consumed = saved_consumed;
         self.statements = saved_statements;
         self.seen_send = saved_seen_send;
+        self.seen_revert = saved_seen_revert;
         self.sends.truncate(saved_sends_len);
         result
     }
@@ -992,6 +1009,7 @@ fn lower_handler(
         statements: Vec::new(),
         sends: Vec::new(),
         seen_send: false,
+        seen_revert: false,
         branch_depth: 0,
     };
     for stmt in &handler.body {

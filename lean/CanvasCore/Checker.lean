@@ -283,6 +283,7 @@ partial def decodeStmt (item : Cbor) : Decode Stmt := do
       let dataJson ← fieldArray entries "data"
       let data ← dataJson.mapM (fun operand => decodeOperand operand)
       pure (.emit event data)
+  | "revert" => pure (.revert (← fieldText entries "reason"))
   | "if" =>
       let condition ← decodeOperand (← requireField entries "condition")
       let thenJson ← fieldArray entries "then_body"
@@ -582,6 +583,7 @@ partial def checkStmt (state : HandlerCheck) (stmt : Stmt) : HandlerCheck :=
         if usesEmit state.handler event then state
         else addViolation state (.missingEffect state.handler.name s!"emit({event})")
       data.foldl useOperand state1
+  | .revert _ => state
   | .ite condition thenBody elseBody =>
       let state1 := useOperand state condition
       let thenState := thenBody.foldl checkStmt state1

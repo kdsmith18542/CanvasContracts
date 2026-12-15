@@ -9,9 +9,9 @@
 //! `And`, `Or`, `Not`, `If` (constant conditions are folded while converting
 //! flow; a connected boolean condition lowers to a run-time `Stmt::If`),
 //! `ReadStorage`, `WriteStorage`, `GetSender`, `GetContractId`,
-//! `GetBlockHeight`, `GetBlockTimestamp`, `CallContract` and
-//! `TransferValue`. The whole graph becomes one handler `main` with
-//! `by anyone`, no parameters and no typestate:
+//! `GetBlockHeight`, `GetBlockTimestamp`, `EmitEvent`, `Revert`,
+//! `CallContract` and `TransferValue`. The whole graph becomes one handler
+//! `main` with `by anyone`, no parameters and no typestate:
 //!
 //! - arithmetic lowers to checked u128 `CheckedBinOp` statements (legacy i64
 //!   wrapping/overflow differences are reported in the lowering notes);
@@ -72,6 +72,8 @@ const SUPPORTED_NODES: &[&str] = &[
     "GetContractId",
     "GetBlockHeight",
     "GetBlockTimestamp",
+    "EmitEvent",
+    "Revert",
     "CallContract",
     "TransferValue",
 ];
@@ -683,6 +685,90 @@ impl Lowerer<'_> {
                     node.id
                 ));
             }
+            "EmitEvent" => {
+                if let Some(conn) = self.incoming(node.id, "event_name") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `event_name` is connected to node `{}` output `{}`; only constant event names are supported",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                let event = node
+                    .properties
+                    .get("event_name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: missing string `event_name` property",
+                            label
+                        ))
+                    })?;
+                if !is_identifier_name(event) {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `event_name` `{event}` is not an identifier; CoreIR event names must be constant identifiers",
+                        label
+                    )));
+                }
+                let event = event.to_string();
+                if let Some(conn) = self.incoming(node.id, "event_data") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `event_data` is connected to node `{}` output `{}`; GraphExecutor EmitEvent emits an empty payload and graph lowering does not map event payloads",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                match node.properties.get("event_data") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::Object(map)) if map.is_empty() => {}
+                    Some(other) => {
+                        return Err(GraphLoweringError::new(format!(
+                            "{}: `event_data` is {}; GraphExecutor EmitEvent emits an empty payload and graph lowering does not map event payloads",
+                            label,
+                            json_kind(other)
+                        )));
+                    }
+                }
+                self.statements.push(Stmt::Emit {
+                    event: event.clone(),
+                    data: Vec::new(),
+                });
+                self.add_effect(Effect::Emit(event.clone()));
+                self.values.insert(
+                    (node.id, "event_name".to_string()),
+                    Operand::Lit(Literal::Text(event.clone())),
+                );
+                self.value_types
+                    .insert((node.id, "event_name".to_string()), CoreType::Text);
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "EmitEvent node `{}` lowered to Stmt::Emit `{event}` with an empty payload (GraphExecutor emits the event name only; event_data payloads are not lowered)",
+                    node.id
+                ));
+            }
+            "Revert" => {
+                if let Some(conn) = self.incoming(node.id, "reason") {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `reason` is connected to node `{}` output `{}`; only constant revert reasons are supported",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+                let reason = node
+                    .properties
+                    .get("reason")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{}: missing string `reason` property",
+                            label
+                        ))
+                    })?;
+                let reason = reason.to_string();
+                self.statements.push(Stmt::Revert {
+                    reason: reason.clone(),
+                });
+                self.notes.push(format!(
+                    "Revert node `{}` lowered to Stmt::Revert `{reason}`; subsequent flow is unreachable and is not lowered",
+                    node.id
+                ));
+            }
             "CallContract" => {
                 if self.branch_depth > 0 {
                     return Err(GraphLoweringError::new(format!(
@@ -705,7 +791,7 @@ impl Lowerer<'_> {
                             label
                         ))
                     })?;
-                if !is_route_identifier(route) {
+                if !is_identifier_name(route) {
                     return Err(GraphLoweringError::new(format!(
                         "{}: `method` `{route}` is not an identifier; CoreIR routes must be constant identifiers",
                         label
@@ -1003,7 +1089,7 @@ impl Lowerer<'_> {
     }
 }
 
-fn is_route_identifier(name: &str) -> bool {
+fn is_identifier_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}

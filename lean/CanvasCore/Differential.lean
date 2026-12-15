@@ -274,6 +274,7 @@ partial def decodeStmt (j : Json) : Decode Stmt := do
       let dataJson ← fieldArr j "data"
       let data ← dataJson.mapM (fun item => decodeOperand item)
       pure (.emit event data)
+  | "revert" => pure (.revert (← fieldStr j "reason"))
   | "if" => do
       let condition ← decodeOperand (← field j "condition")
       let thenJson ← fieldArr j "then_body"
@@ -502,6 +503,8 @@ def abortToJson : AbortReason → Json
       Json.mkObj [("kind", toJson "param_out_of_range"), ("index", toJson index)]
   | .missingEnv name =>
       Json.mkObj [("kind", toJson "missing_env"), ("name", toJson name)]
+  | .reverted reason =>
+      Json.mkObj [("kind", toJson "reverted"), ("reason", toJson reason)]
 
 def callResultToJson (result : CallResult) : Json :=
   Json.mkObj [

@@ -319,6 +319,29 @@ contract Messaging {
 }
 "#;
 
+const REVERT_CCL: &str = r#"
+contract Halt {
+  handler stop(reason: text)
+    by anyone
+    uses emit(AboutToStop)
+  {
+    emit AboutToStop(reason)
+    revert "stopped by guard"
+  }
+
+  handler stop_if(flag: bool)
+    by anyone
+    uses emit(Mark)
+  {
+    if flag {
+      revert "branch stop"
+    } else {
+      emit Mark("ok")
+    }
+  }
+}
+"#;
+
 const SYSTEM_CCL: &str = r#"
 contract System {
   handler read_env()
@@ -1331,6 +1354,7 @@ fn coreir_prints_back_to_canonical_ccl_for_all_contracts() {
         ("Branch", BRANCH_CCL),
         ("Messaging", MESSAGING_CCL),
         ("System", SYSTEM_CCL),
+        ("Halt", REVERT_CCL),
     ] {
         let (_, core) = compile_text(source).unwrap();
         let text = core_to_text(&core).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2165,6 +2189,112 @@ fn system_environment_expressions_parse_print_lower_and_execute() {
         .call("after", &[Value::UInt(2_000_000_000)], &env)
         .unwrap();
     assert_eq!(false_outcome.events[0].data, vec![Value::Bool(false)]);
+}
+
+#[test]
+fn revert_statements_parse_print_lower_and_abort_atomically() {
+    let contract = parse_contract(REVERT_CCL).unwrap();
+    let canonical = contract.canonical_text();
+    for expected in [
+        "    emit AboutToStop(reason)\n",
+        "    revert \"stopped by guard\"\n",
+        "      revert \"branch stop\"\n",
+    ] {
+        assert!(
+            canonical.contains(expected),
+            "missing {expected:?}:\n{canonical}"
+        );
+    }
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+    assert_eq!(
+        parse_contract(&canonical).unwrap().canonical_text(),
+        canonical
+    );
+
+    let core = contract.to_core().unwrap();
+    let stop = core.handler("stop").unwrap();
+    assert_eq!(
+        stop.body,
+        vec![
+            Stmt::Emit {
+                event: "AboutToStop".to_string(),
+                data: vec![param_op(0)],
+            },
+            Stmt::Revert {
+                reason: "stopped by guard".to_string(),
+            },
+        ]
+    );
+    match &core.handler("stop_if").unwrap().body[0] {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            assert_eq!(
+                then_body,
+                &vec![Stmt::Revert {
+                    reason: "branch stop".to_string(),
+                }]
+            );
+            assert_eq!(
+                else_body,
+                &vec![Stmt::Emit {
+                    event: "Mark".to_string(),
+                    data: vec![Operand::Lit(Literal::Text("ok".to_string()))],
+                }]
+            );
+        }
+        other => panic!("expected if, got {other:?}"),
+    }
+    assert_lean_accepts("Halt", &core);
+    let text = core_to_text(&core).unwrap();
+    let (reparsed, lowered) = compile_text(&text).unwrap();
+    assert_eq!(lowered, core);
+    assert_eq!(reparsed.canonical_text(), text);
+    assert!(text.contains("revert \"stopped by guard\""), "{text}");
+
+    let statement_after = REVERT_CCL.replace(
+        "    revert \"stopped by guard\"\n",
+        "    revert \"stopped by guard\"\n    emit AboutToStop(\"late\")\n",
+    );
+    let error = compile_text(&statement_after).unwrap_err().to_string();
+    assert!(
+        error.contains("statements cannot follow a `revert`"),
+        "{error}"
+    );
+    let non_literal = REVERT_CCL.replace("revert \"stopped by guard\"", "revert reason");
+    let error = compile_text(&non_literal).unwrap_err().to_string();
+    assert!(
+        error.contains("revert reason must be a string literal"),
+        "{error}"
+    );
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    let aborted = interpreter
+        .call("stop", &[Value::Text("why".to_string())], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        aborted,
+        AbortReason::Reverted("stopped by guard".to_string())
+    );
+    let branch_abort = interpreter
+        .call("stop_if", &[Value::Bool(true)], &anyone)
+        .unwrap_err();
+    assert_eq!(
+        branch_abort,
+        AbortReason::Reverted("branch stop".to_string())
+    );
+    let branch_ok = interpreter
+        .call("stop_if", &[Value::Bool(false)], &anyone)
+        .unwrap();
+    assert_eq!(branch_ok.events.len(), 1);
+    assert_eq!(branch_ok.events[0].event, "Mark");
+    assert_eq!(
+        branch_ok.events[0].data,
+        vec![Value::Text("ok".to_string())]
+    );
 }
 
 #[test]

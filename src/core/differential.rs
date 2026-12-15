@@ -197,6 +197,9 @@ pub enum AbortJson {
     MissingEnv {
         name: String,
     },
+    Reverted {
+        reason: String,
+    },
 }
 
 impl From<&AbortReason> for AbortJson {
@@ -256,6 +259,9 @@ impl From<&AbortReason> for AbortJson {
             },
             AbortReason::ParamOutOfRange(index) => AbortJson::ParamOutOfRange { index: *index },
             AbortReason::MissingEnv(name) => AbortJson::MissingEnv { name: name.clone() },
+            AbortReason::Reverted(reason) => AbortJson::Reverted {
+                reason: reason.clone(),
+            },
         }
     }
 }

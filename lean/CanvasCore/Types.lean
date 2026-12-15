@@ -116,6 +116,7 @@ inductive Stmt where
   | putStorage (map : String) (key value : Operand)
   | setState (state : String)
   | emit (event : String) (data : List Operand)
+  | revert (reason : String)
   | ite (condition : Operand) (thenBody elseBody : List Stmt)
   deriving Repr
 

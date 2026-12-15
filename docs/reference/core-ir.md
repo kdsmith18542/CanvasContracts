@@ -17,9 +17,9 @@ it, and every back end translates it. The Rust implementation lives in
 > migration; see [`ccl-text.md`](ccl-text.md)) and the graph → CoreIR migration
 > slice (arithmetic, boolean `And`/`Or`/`Not`, constant/run-time `If`, typed
 > `Map<text, u128 | text | bool>` storage, environment reads `GetSender`/
-> `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `CallContract` and
-> `TransferValue` messages; see [`graph-migration.md`](graph-migration.md)) are
-> implemented and tested.
+> `GetContractId`/`GetBlockHeight`/`GetBlockTimestamp`, `EmitEvent`, `Revert`,
+> `CallContract` and `TransferValue` messages; see
+> [`graph-migration.md`](graph-migration.md)) are implemented and tested.
 > `artifact build` emits canonical `core.cbor` for lowerable graphs, records a
 > deterministic `core_ir` safety-report section, and runs the Lean checker when
 > `core_cli` is available (see below); still to come: converting the remaining
@@ -32,7 +32,7 @@ it, and every back end translates it. The Rust implementation lives in
 |------|---------|
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
-| `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
+| `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
 | `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
@@ -118,7 +118,9 @@ rules that the Lean semantics will define:
 - **Atomicity and messages:** the handler body runs against a working copy of
   storage and state. Outgoing `sends` are evaluated after the body and only
   returned in `HandlerOutcome` when the whole call succeeds. Any abort discards
-  storage, state, events and queued messages.
+  storage, state, events and queued messages. `Stmt::Revert { reason }` is an
+  explicit abort: the call fails with `Reverted(reason)` (JSON `reverted` with
+  the constant `reason`) and nothing from the call is committed.
 
 The tests build the design document's `Token` and `Escrow` examples in CoreIR
 and cover conservation on mint/transfer, insufficient-balance atomicity,
@@ -167,9 +169,9 @@ JSON for:
   release-once typestate, atomic abort (6 calls);
 - **linear_rules** — dropped and reused linear coins leave storage untouched
   (3 calls);
-- **toolbox** — every `CoreType` variant, every expression form, all abort
-  reasons, `u128`/`i128` edge cases, truncated signed division and key
-  encodings for bytes/text/bool/int keys (31 calls).
+- **toolbox** — every `CoreType` variant, every expression form, abort reasons,
+  `u128`/`i128` edge cases, truncated signed division and key encodings for
+  bytes/text/bool/int keys (31 calls).
 - **typed_storage** — `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
 - **conditional** — `Stmt::If` true/false branch execution with branch-local
@@ -181,8 +183,11 @@ JSON for:
   `type_mismatch` aborts, and eager evaluation of the right operand even when
   the left side already decides the result (8 calls).
 - **environment** — `ContractId`/`BlockHeight`/`Now` reads, environment-based
-  branching and `missing_env` aborts for each field (6 calls; 80 total across
-  all scenarios).
+  branching and `missing_env` aborts for each field (6 calls).
+- **events** — `Stmt::Emit` with empty and operand payloads, `Stmt::Revert`
+  after a storage write (atomic abort leaves storage untouched), revert inside
+  an `If` branch and the non-reverting branch (5 calls; 85 total across all
+  scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -222,10 +227,10 @@ Lean program re-checks the core form before a build is accepted.
   and exits `0` when accepted, `1` when refused. The Rust client is
   `core::lean_checker::run_lean_checker(cli, cbor) -> CheckerRun`.
 - `tests/lean_checker_tests.rs` accepts valid Token, Escrow, `AllTypes`,
-  `IfContract`, `Logic` and `Environment` contracts (the `AllTypes` contract
-  uses every `CoreType`, `Literal`, `Effect` and expression form), refuses 22
-  deliberately corrupted core forms with the expected violation codes, and
-  refuses non-canonical/truncated CBOR.
+  `IfContract`, `Logic`, `Environment` and `Events` contracts (the `AllTypes`
+  contract uses every `CoreType`, `Literal`, `Effect` and expression form),
+  refuses 22 deliberately corrupted core forms with the expected violation
+  codes, and refuses non-canonical/truncated CBOR.
 
 ### Artifact build integration
 
