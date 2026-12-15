@@ -177,6 +177,7 @@ struct Backend<'a> {
     storage: BTreeMap<String, StorageInfo>,
     hosts: BTreeSet<HostFn>,
     storage_used: bool,
+    compare_used: bool,
 }
 
 impl<'a> Backend<'a> {
@@ -193,6 +194,7 @@ impl<'a> Backend<'a> {
             storage: BTreeMap::new(),
             hosts: BTreeSet::new(),
             storage_used: false,
+            compare_used: false,
         }
     }
 
@@ -470,8 +472,10 @@ impl<'a> Backend<'a> {
                 self.hosts.insert(HostFn::StorageRead);
                 self.scan_operand(key)
             }
-            ExprKind::Compare { .. } => {
-                self.error("CoreIR WASM back end does not support Compare expressions yet")
+            ExprKind::Compare { left, right, .. } => {
+                self.compare_used = true;
+                self.scan_operand(left)?;
+                self.scan_operand(right)
             }
             ExprKind::StorageTake { .. } => {
                 self.error("CoreIR WASM back end does not support linear StorageTake yet")
@@ -552,7 +556,7 @@ impl<'a> Backend<'a> {
             }
             wat.push_str("\")\n");
         }
-        wat.push_str(&wat_helpers(self.storage_used));
+        wat.push_str(&wat_helpers(self.storage_used, self.compare_used));
         wat.push_str(&self.wat_main()?);
         wat.push_str(")\n");
 
@@ -794,8 +798,21 @@ impl<'a> Backend<'a> {
                     info.ty_code
                 ));
             }
-            ExprKind::Compare { .. } => {
-                return Err("CoreIR WASM back end does not support Compare".to_string())
+            ExprKind::Compare { op, left, right } => {
+                let a = self.operand_addr(left)?;
+                let b = self.operand_addr(right)?;
+                let (helper, post) = match op {
+                    super::CompareOp::Eq => ("$value_eq", ""),
+                    super::CompareOp::Ne => ("$value_eq", "{pad}i32.eqz\n"),
+                    super::CompareOp::Lt => ("$value_cmp", "{pad}i32.const 0\n{pad}i32.lt_s\n"),
+                    super::CompareOp::Le => ("$value_cmp", "{pad}i32.const 0\n{pad}i32.le_s\n"),
+                    super::CompareOp::Gt => ("$value_cmp", "{pad}i32.const 0\n{pad}i32.gt_s\n"),
+                    super::CompareOp::Ge => ("$value_cmp", "{pad}i32.const 0\n{pad}i32.ge_s\n"),
+                };
+                let post = post.replace("{pad}", &pad);
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n{pad}call {helper}\n{post}{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
+                ));
             }
             ExprKind::Param { .. } => {
                 return Err("CoreIR WASM back end does not support Param".to_string())
@@ -815,7 +832,7 @@ fn align_up(value: u32, align: u32) -> u32 {
     (value + align - 1) & !(align - 1)
 }
 
-fn wat_helpers(storage: bool) -> String {
+fn wat_helpers(storage: bool, compare: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         r#"  (func $alloc (param $len i32) (result i32)
@@ -964,6 +981,244 @@ fn wat_helpers(storage: bool) -> String {
   )
 "#
     ));
+    if compare {
+        out.push_str(&format!(
+            r#"  (func $u128_cmp (param $a i32) (param $b i32) (result i32)
+    local.get $a
+    i64.load offset=8
+    local.get $b
+    i64.load offset=8
+    i64.gt_u
+    if
+      i32.const 1
+      return
+    end
+    local.get $a
+    i64.load offset=8
+    local.get $b
+    i64.load offset=8
+    i64.lt_u
+    if
+      i32.const -1
+      return
+    end
+    local.get $a
+    i64.load
+    local.get $b
+    i64.load
+    i64.gt_u
+    if
+      i32.const 1
+      return
+    end
+    local.get $a
+    i64.load
+    local.get $b
+    i64.load
+    i64.lt_u
+    if
+      i32.const -1
+      return
+    end
+    i32.const 0
+  )
+  (func $bytes_eq (param $a_ptr i32) (param $a_len i32) (param $b_ptr i32) (param $b_len i32) (result i32)
+    (local $i i32)
+    local.get $a_len
+    local.get $b_len
+    i32.ne
+    if
+      i32.const 0
+      return
+    end
+    block $done
+      loop $loop
+        local.get $i
+        local.get $a_len
+        i32.ge_u
+        br_if $done
+        local.get $a_ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        local.get $b_ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        i32.ne
+        if
+          i32.const 0
+          return
+        end
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+    i32.const 1
+  )
+  (func $bytes_cmp (param $a_ptr i32) (param $a_len i32) (param $b_ptr i32) (param $b_len i32) (result i32)
+    (local $i i32) (local $min i32) (local $a_byte i32) (local $b_byte i32)
+    local.get $a_len
+    local.get $b_len
+    local.get $a_len
+    local.get $b_len
+    i32.lt_u
+    select
+    local.set $min
+    block $done
+      loop $loop
+        local.get $i
+        local.get $min
+        i32.ge_u
+        br_if $done
+        local.get $a_ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        local.set $a_byte
+        local.get $b_ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        local.set $b_byte
+        local.get $a_byte
+        local.get $b_byte
+        i32.lt_u
+        if
+          i32.const -1
+          return
+        end
+        local.get $a_byte
+        local.get $b_byte
+        i32.gt_u
+        if
+          i32.const 1
+          return
+        end
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+    local.get $a_len
+    local.get $b_len
+    i32.lt_u
+    if
+      i32.const -1
+      return
+    end
+    local.get $a_len
+    local.get $b_len
+    i32.gt_u
+    if
+      i32.const 1
+      return
+    end
+    i32.const 0
+  )
+  (func $value_eq (param $a i32) (param $b i32) (result i32)
+    (local $ta i32) (local $tb i32)
+    local.get $a
+    i32.load offset=16
+    local.set $ta
+    local.get $b
+    i32.load offset=16
+    local.set $tb
+    local.get $ta
+    local.get $tb
+    i32.ne
+    if
+      i32.const 0
+      return
+    end
+    local.get $ta
+    i32.const {TAG_BOOL}
+    i32.eq
+    if
+      local.get $a
+      i64.load
+      local.get $b
+      i64.load
+      i64.eq
+      return
+    end
+    local.get $ta
+    i32.const {TAG_UINT}
+    i32.eq
+    if
+      local.get $a
+      local.get $b
+      call $u128_cmp
+      i32.eqz
+      return
+    end
+    local.get $ta
+    i32.const {TAG_TEXT}
+    i32.eq
+    local.get $ta
+    i32.const {TAG_BYTES}
+    i32.eq
+    i32.or
+    if
+      local.get $a
+      i32.load
+      local.get $a
+      i32.load offset=4
+      local.get $b
+      i32.load
+      local.get $b
+      i32.load offset=4
+      call $bytes_eq
+      return
+    end
+    unreachable
+  )
+  (func $value_cmp (param $a i32) (param $b i32) (result i32)
+    (local $ta i32)
+    local.get $a
+    i32.load offset=16
+    local.set $ta
+    local.get $b
+    i32.load offset=16
+    local.get $ta
+    i32.ne
+    if
+      unreachable
+    end
+    local.get $ta
+    i32.const {TAG_UINT}
+    i32.eq
+    if
+      local.get $a
+      local.get $b
+      call $u128_cmp
+      return
+    end
+    local.get $ta
+    i32.const {TAG_TEXT}
+    i32.eq
+    if
+      local.get $a
+      i32.load
+      local.get $a
+      i32.load offset=4
+      local.get $b
+      i32.load
+      local.get $b
+      i32.load offset=4
+      call $bytes_cmp
+      return
+    end
+    unreachable
+  )
+"#
+        ));
+    }
     out.push_str(
         r#"  (func $u128_add (param $dst i32) (param $a i32) (param $b i32)
     (local $a_lo i64) (local $a_hi i64) (local $b_lo i64) (local $b_hi i64)
@@ -2183,6 +2438,196 @@ mod tests {
     }
 
     #[test]
+    fn compare_ops_match_coreir_semantics() {
+        use super::super::CompareOp;
+
+        let mut body = Vec::new();
+        let mut next = 0u32;
+        let mut add_compare =
+            |body: &mut Vec<Stmt>, left: Literal, right: Literal, op: CompareOp, key: &str| {
+                let l = next;
+                let r = next + 1;
+                let result = next + 2;
+                next += 3;
+                body.push(constant(l, left));
+                body.push(constant(r, right));
+                body.push(bind(
+                    result,
+                    ExprKind::Compare {
+                        op,
+                        left: var(l),
+                        right: var(r),
+                    },
+                ));
+                body.push(put("flags", key, var(result)));
+            };
+
+        let big_lo = (1u128 << 100) + 5;
+        let big_hi = (1u128 << 100) + 7;
+        for (op, key, expected) in [
+            (CompareOp::Lt, "uint_lt", true),
+            (CompareOp::Le, "uint_le", true),
+            (CompareOp::Gt, "uint_gt", false),
+            (CompareOp::Ge, "uint_ge", false),
+            (CompareOp::Eq, "uint_eq", false),
+            (CompareOp::Ne, "uint_ne", true),
+        ] {
+            add_compare(
+                &mut body,
+                Literal::UInt(big_lo),
+                Literal::UInt(big_hi),
+                op,
+                key,
+            );
+            let contract = contract_with(vec![map("flags", CoreType::Bool)], body.clone());
+            let result = simulate(&contract).unwrap();
+            assert_eq!(
+                result.env_storage.get(format!("flags\0{key}").as_bytes()),
+                Some(&vec![u8::from(expected)]),
+                "{key}"
+            );
+            body.clear();
+        }
+
+        // High-limb ordering and across-type equality/inequality.
+        add_compare(
+            &mut body,
+            Literal::UInt((1u128 << 100) + 1),
+            Literal::UInt((1u128 << 64) + 1),
+            CompareOp::Gt,
+            "high_limb_gt",
+        );
+        add_compare(
+            &mut body,
+            Literal::UInt(1),
+            Literal::Bool(true),
+            CompareOp::Eq,
+            "cross_eq",
+        );
+        add_compare(
+            &mut body,
+            Literal::UInt(1),
+            Literal::Bool(true),
+            CompareOp::Ne,
+            "cross_ne",
+        );
+        add_compare(
+            &mut body,
+            Literal::Text("abc".to_string()),
+            Literal::Text("abd".to_string()),
+            CompareOp::Lt,
+            "text_lt",
+        );
+        add_compare(
+            &mut body,
+            Literal::Text("abc".to_string()),
+            Literal::Text("abc".to_string()),
+            CompareOp::Eq,
+            "text_eq",
+        );
+        add_compare(
+            &mut body,
+            Literal::Text("ab".to_string()),
+            Literal::Text("abc".to_string()),
+            CompareOp::Le,
+            "text_prefix_le",
+        );
+        add_compare(
+            &mut body,
+            Literal::Bool(true),
+            Literal::Bool(true),
+            CompareOp::Eq,
+            "bool_eq",
+        );
+        add_compare(
+            &mut body,
+            Literal::Bytes(vec![1, 2, 3]),
+            Literal::Bytes(vec![1, 2, 3]),
+            CompareOp::Eq,
+            "bytes_eq",
+        );
+        add_compare(
+            &mut body,
+            Literal::Bytes(vec![1, 2]),
+            Literal::Bytes(vec![1, 3]),
+            CompareOp::Ne,
+            "bytes_ne",
+        );
+        let contract = contract_with(vec![map("flags", CoreType::Bool)], body);
+        let result = simulate(&contract).unwrap();
+        for (key, expected) in [
+            ("high_limb_gt", true),
+            ("cross_eq", false),
+            ("cross_ne", true),
+            ("text_lt", true),
+            ("text_eq", true),
+            ("text_prefix_le", true),
+            ("bool_eq", true),
+            ("bytes_eq", true),
+            ("bytes_ne", true),
+        ] {
+            assert_eq!(
+                result.env_storage.get(format!("flags\0{key}").as_bytes()),
+                Some(&vec![u8::from(expected)]),
+                "{key}"
+            );
+        }
+
+        // Comparison results feed run-time branches.
+        let branch = contract_with(
+            vec![map("texts", CoreType::Text)],
+            vec![
+                bind(
+                    0,
+                    ExprKind::Compare {
+                        op: CompareOp::Lt,
+                        left: Operand::Lit(Literal::UInt(1)),
+                        right: Operand::Lit(Literal::UInt(2)),
+                    },
+                ),
+                Stmt::If {
+                    condition: var(0),
+                    then_body: vec![put(
+                        "texts",
+                        "branch",
+                        Operand::Lit(Literal::Text("yes".to_string())),
+                    )],
+                    else_body: vec![put(
+                        "texts",
+                        "branch",
+                        Operand::Lit(Literal::Text("no".to_string())),
+                    )],
+                },
+            ],
+        );
+        let result = simulate(&branch).unwrap();
+        assert_eq!(
+            result.env_storage.get(b"texts\0branch".as_slice()).unwrap(),
+            b"yes"
+        );
+
+        // Ordering is only defined for matching uint/text values.
+        for (left, right) in [
+            (Literal::Bool(true), Literal::Bool(false)),
+            (Literal::Bytes(vec![1]), Literal::Bytes(vec![2])),
+            (Literal::UInt(1), Literal::Text("1".to_string())),
+        ] {
+            let bad = contract_with(
+                vec![],
+                vec![bind(
+                    0,
+                    ExprKind::Compare {
+                        op: CompareOp::Lt,
+                        left: Operand::Lit(left),
+                        right: Operand::Lit(right),
+                    },
+                )],
+            );
+            assert!(simulate(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn environment_reads_hit_baals_env_host_functions() {
         let contract = contract_with(
             vec![
@@ -2423,21 +2868,6 @@ mod tests {
         assert!(compile_core_contract(&linear)
             .unwrap_err()
             .contains("linear asset binds"));
-
-        let compare = contract_with(
-            vec![],
-            vec![bind(
-                0,
-                ExprKind::Compare {
-                    op: super::super::CompareOp::Eq,
-                    left: Operand::Lit(Literal::UInt(1)),
-                    right: Operand::Lit(Literal::UInt(2)),
-                },
-            )],
-        );
-        assert!(compile_core_contract(&compare)
-            .unwrap_err()
-            .contains("Compare"));
 
         let take = contract_with(
             vec![map("storage", CoreType::UInt { bits: 128 })],

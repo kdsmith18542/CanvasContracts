@@ -498,9 +498,11 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `CoreWasmModule` bytes/imports/exports. Scope: one handler, no params,
       `by anyone`, no typestate, no sends; `Map<text, u128 | asset | text |
       address | bool | bytes>` storage (no `max_entries`); `Const`
-      (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `And`/`Or`/`Not`,
-      `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `HashSha256`,
-      `StorageGet`, `PutStorage`, `Emit`, `Revert`, run-time `If`.
+      (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare` (equality
+      across supported types, ordering on matching `uint`/`text`),
+      `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
+      `HashSha256`, `StorageGet`, `PutStorage`, `Emit`, `Revert`, run-time
+      `If`.
     - 24-byte value slots (16-byte payload + tag) in linear memory, fixed
       buffers (`HOST_OUT`, `TEMP_SLOT`, `READ_BUF`, `KEY_BUF`, `EVENT_BUF`),
       bump allocator, 16-page memory cap. Checked u128 add/sub/mul/div/rem
@@ -521,18 +523,18 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       next to the `canvas-contracts` executable, or
       `lean/.lake/build/bin/core_cli`) and `core-check.json` records
       `checker_sha256`. `artifact verify` rejects missing/malformed
-      `checker_sha256`. Unsupported CoreIR forms (params, `Compare`, linear
+      `checker_sha256`. Unsupported CoreIR forms (params, linear
       binds/`StorageTake`/`AssetMint`/`AssetMerge`, `SetState`, multi-handler,
       guards, typestate, sends, non-text keys, `max_entries`, unit/int
       literals) are refused with reasons; graph-lowered message sends are
       refused because `baals-wasm-v1` has no queued-send/transfer host function.
-    - Tests: 12 new unit tests in `core::wasm_backend` (storage, arithmetic and
+    - Tests: 13 unit tests in `core::wasm_backend` (storage, arithmetic and
       failure traps, amount accumulation/overflow, scalar text/bool/bytes
-      round-trips/defaults, `If`, logic, environment reads, `HashSha256`,
-      event payloads, revert, unsupported refusals, deterministic compilation)
-      + artifact CoreIR tests (10) + golden hashes (`storage_rw` regenerated,
-      `dormancy_oracle` unchanged) + built-WASM execution checks; 375 tests
-      total with `CANVAS_REQUIRE_LEAN=1`. Remaining: `Compare`, parameters,
+      round-trips/defaults, `If`, logic, `Compare`, environment reads,
+      `HashSha256`, event payloads, revert, unsupported refusals, deterministic
+      compilation) + artifact CoreIR tests (10) + golden hashes (`storage_rw`
+      regenerated, `dormancy_oracle` unchanged) + built-WASM execution checks;
+      376 tests total with `CANVAS_REQUIRE_LEAN=1`. Remaining: parameters,
       linear assets, sends/transfer, typestate, multiple handlers, and retiring
       the legacy graph → AST → WASM path.
 

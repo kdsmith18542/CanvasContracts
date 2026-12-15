@@ -25,7 +25,7 @@ it, and every back end translates it. The Rust implementation lives in
 > checker (see below), and emits `contract.wasm` through the CoreIR WASM back
 > end (`src/core/wasm_backend.rs`, `baals-wasm-v1`). Still to come: converting
 > the remaining graph node types, extending the WASM back end to the rest of
-> CoreIR (parameters, `Compare`, linear assets, sends, typestate), and retiring
+> CoreIR (parameters, linear assets, sends, typestate), and retiring
 > the legacy graph → AST → WASM fallback for non-lowerable graphs.
 
 ## Data model
@@ -251,7 +251,8 @@ supported subset is the shape graph lowering emits today:
   sends;
 - `Map<text, u128 | asset | text | address | bool | bytes>` storage maps
   without `max_entries`;
-- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`,
+- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare`
+  (equality across supported types; ordering on matching `uint`/`text`),
   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
   `HashSha256` and `StorageGet`, plus `PutStorage`, `Emit`, `Revert` and
   run-time `If`.
@@ -272,9 +273,9 @@ so the runtime observes the recorded reason instead of a trap.
 or bool low limb (otherwise `0`) as an 8-byte little-endian i64 at offset 0 and
 returns `8`. Address reads (`CallerAddress`/`ContractId`) hex-encode the 32
 bytes written by the host into 64-character text. Unsupported CoreIR forms
-(parameters, `Compare`, linear binds/`StorageTake`/`AssetMint`/`AssetMerge`,
-`SetState`, multiple handlers, non-`anyone` guards, typestate, sends, non-text
-map keys, `max_entries`, unit/int literals) are refused with reasons. The
+(parameters, linear binds/`StorageTake`/`AssetMint`/`AssetMerge`, `SetState`,
+multiple handlers, non-`anyone` guards, typestate, sends, non-text map keys,
+`max_entries`, unit/int literals) are refused with reasons. The
 module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
 memory cap. Unit tests run compiled modules through wasmtime for arithmetic,
 typed storage, branches, logic, environment reads, hashing, events, revert and

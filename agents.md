@@ -256,7 +256,8 @@ signatures never satisfy `--trusted-signers`.
   single-handler CoreIR subset to deterministic `baals-wasm-v1` WASM (WAT via
   `wat::parse_str`): no params, `by anyone`, no typestate, no sends;
   `Map<text, u128 | asset | text | address | bool | bytes>` storage (no
-  `max_entries`); constants, checked u128 binops, `And`/`Or`/`Not`,
+  `max_entries`); constants, checked u128 binops, `Compare` (equality across
+  supported types, ordering on matching uint/text), `And`/`Or`/`Not`,
   `CallerAddress`/`ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`,
   `PutStorage`, `Emit`, `Revert`, run-time `If`. Values are 24-byte slots
   (16-byte payload + tag) in linear memory with a bump allocator and 16-page

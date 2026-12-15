@@ -251,6 +251,6 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   verification, external Chrono/Resurgence nodes, and merging/value-producing
   dynamic branches) comes with the back-end and library work; those graphs are
   refused by both `lower_graph` and `graph_to_ccl` with reasons. The CoreIR
-  WASM back end also still refuses parameters, `Compare`, linear
+  WASM back end also still refuses parameters, linear
   binds/`StorageTake`/asset expressions, `SetState`, typestate, multiple
   handlers, non-`anyone` guards and sends.
