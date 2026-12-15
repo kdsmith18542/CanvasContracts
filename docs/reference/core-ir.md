@@ -259,7 +259,13 @@ with handler-body effect violation lemmas:
 `checkStmt_putStorage_undeclared_map`,
 `checkStmt_putStorage_missing_write_effect`,
 `checkStmt_setState_undeclared` and `checkStmt_emit_missing_effect`.
-`CanvasCore.Semantics` proves the arithmetic and contract facts
+Violation-preservation soundness is proved for `useOperand`,
+`checkStorageRead`, `checkExpr`, `checkStmt`, `checkStmts`, `checkSend` and
+fold helpers (`foldl_checkStmt_preserves_violations`,
+`foldl_checkSend_preserves_violations`); linear-drop completeness is exposed
+by `foldl_addViolation_preserves_violations` and
+`linearDropped_mem_foldl`. `CanvasCore.Semantics` proves the arithmetic and
+contract facts
 (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
 `checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Full checker
 soundness/completeness for handler bodies and linear-use rules remains future

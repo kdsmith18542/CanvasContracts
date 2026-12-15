@@ -1368,6 +1368,29 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
       `git diff --check` clean.
 
+70. **Lean checker soundness: violation preservation and linear-drop accumulation** - done:
+    - Added `lean/CanvasCore/Proofs.lean` violation-preservation lemmas:
+      `mem_addViolation`, `checkStorageRead_preserves_violations`,
+      `checkExpr_preserves_violations`, `checkStmt_preserves_violations`,
+      `checkStmts_preserves_violations`, `checkSend_preserves_violations`,
+      `foldl_checkStmt_preserves_violations` and
+      `foldl_checkSend_preserves_violations`: any violation already recorded
+      in a `HandlerCheck` survives expression checking, statement checking
+      (including nested branches), send checking and their list folds.
+    - Added linear-drop accumulation lemmas:
+      `foldl_addViolation_preserves_violations` and
+      `linearDropped_mem_foldl` (every id remaining in `linearLive` yields a
+      `Violation.linearDropped` in the handler's final linear-check fold).
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining checker work: connecting all checkHandler passes to
+      end-to-end soundness/completeness.
+    - Verified with `lake build` (27 jobs) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links and
+      `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

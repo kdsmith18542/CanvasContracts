@@ -120,6 +120,8 @@ truncated CBOR is refused before checking.
   undeclared storage asset via the total structural `checkCoreType`), and
   handler-body effect violation lemmas for the total `checkStmt`/`checkStmts`
   (undeclared map, missing `write(map)`/`emit(event)` effects, undeclared
-  state).
+  state), violation-preservation soundness for `checkExpr`/`checkStmt`/
+  `checkStmts`/`checkSend`, and linear-drop fold lemmas
+  (`foldl_addViolation_preserves_violations`, `linearDropped_mem_foldl`).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

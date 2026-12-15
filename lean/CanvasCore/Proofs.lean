@@ -1426,4 +1426,182 @@ theorem checkStmt_emit_missing_effect (state : HandlerCheck) (event : String)
   simp only [checkStmt, huse]
   exact foldl_useOperand_preserves_violations data _ _ (by simp [addViolation])
 
+/-! ## Checker soundness: violations are never lost -/
+
+theorem mem_addViolation (state : HandlerCheck) (violation v : Violation)
+    (hv : v ∈ state.violations) : v ∈ (addViolation state violation).violations := by
+  simp [addViolation]
+  exact Or.inr hv
+
+theorem checkStorageRead_preserves_violations (state : HandlerCheck) (map : String)
+    (operand : Operand) (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (checkStorageRead state map operand).violations := by
+  unfold checkStorageRead
+  split
+  · exact useOperand_preserves_violations _ _ v (mem_addViolation _ _ v hv)
+  · split
+    · exact useOperand_preserves_violations _ _ v (mem_addViolation _ _ v hv)
+    · exact useOperand_preserves_violations _ _ v hv
+
+theorem checkExpr_preserves_violations (state : HandlerCheck) (expr : ExprKind)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (checkExpr state expr).violations := by
+  cases expr with
+  | const _ | callerAddress | contractId | blockHeight | payment => exact hv
+  | param index =>
+      by_cases hlt : index < state.handler.params.length <;>
+        simp [checkExpr, hlt, mem_addViolation, hv]
+  | now =>
+      cases hnow : usesNow state.handler <;>
+        simp [checkExpr, hnow, mem_addViolation, hv]
+  | checkedBinOp _ left right | compare _ left right
+  | logicalAnd left right | logicalOr left right =>
+      exact useOperand_preserves_violations _ _ v
+        (useOperand_preserves_violations _ _ v hv)
+  | not operand | hashSha256 operand =>
+      exact useOperand_preserves_violations state operand v hv
+  | verifySignature message signature publicKey =>
+      exact useOperand_preserves_violations _ _ v
+        (useOperand_preserves_violations _ _ v
+          (useOperand_preserves_violations _ _ v hv))
+  | storageGet map key =>
+      exact checkStorageRead_preserves_violations state map key v hv
+  | storageTake map key amount =>
+      exact useOperand_preserves_violations _ _ v
+        (checkStorageRead_preserves_violations state map key v hv)
+  | assetMint asset cap amount =>
+      simp only [checkExpr]
+      apply useOperand_preserves_violations
+      by_cases hasset : isDeclaredAsset state.contract asset = true <;>
+        by_cases hcap : cap ∈ state.capabilities <;>
+          simp [hcap, hasset, mem_addViolation, hv]
+  | assetMerge asset left right =>
+      simp only [checkExpr]
+      apply useOperand_preserves_violations
+      apply useOperand_preserves_violations
+      by_cases hasset : isDeclaredAsset state.contract asset = true <;>
+        simp [hasset, mem_addViolation, hv]
+  | assetBurn asset cap value =>
+      simp only [checkExpr]
+      apply useOperand_preserves_violations
+      by_cases hasset : isDeclaredAsset state.contract asset = true <;>
+        by_cases hcap : cap ∈ state.capabilities <;>
+          simp [hcap, hasset, mem_addViolation, hv]
+
+theorem checkStmt_preserves_violations (state : HandlerCheck) (stmt : Stmt)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (checkStmt state stmt).violations := by
+  cases stmt with
+  | bind result linear expr =>
+      have h1 := checkExpr_preserves_violations state expr v hv
+      simp only [checkStmt]
+      split
+      · simp [addViolation]
+        exact Or.inr h1
+      · split <;> simpa using h1
+  | putStorage map key value =>
+      simp only [checkStmt]
+      split
+      · apply useOperand_preserves_violations
+        apply useOperand_preserves_violations
+        simp [addViolation]
+        exact Or.inr hv
+      · split
+        · apply useOperand_preserves_violations
+          apply useOperand_preserves_violations
+          simp [addViolation]
+          exact Or.inr hv
+        · apply useOperand_preserves_violations
+          apply useOperand_preserves_violations
+          exact hv
+  | setState target =>
+      simp only [checkStmt]
+      split
+      · exact hv
+      · simp [addViolation]
+        exact Or.inr hv
+  | emit event data =>
+      simp only [checkStmt]
+      split
+      · apply foldl_useOperand_preserves_violations
+        exact hv
+      · apply foldl_useOperand_preserves_violations
+        simp [addViolation]
+        exact Or.inr hv
+  | revert reason => simpa [checkStmt] using hv
+  | ite condition thenBody elseBody =>
+      simp only [checkStmt]
+      have h1 := useOperand_preserves_violations state condition v hv
+      simp only [List.mem_append]
+      exact Or.inr h1
+
+theorem checkStmts_preserves_violations (stmts : List Stmt) (state : HandlerCheck)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (checkStmts stmts state).violations := by
+  induction stmts generalizing state with
+  | nil => simpa [checkStmts] using hv
+  | cons s rest ih =>
+      simp only [checkStmts]
+      exact ih _ (checkStmt_preserves_violations state s v hv)
+
+theorem checkSend_preserves_violations (state : HandlerCheck) (send : SendMessage)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (checkSend state send).violations := by
+  cases hval : send.value with
+  | none =>
+      simp only [checkSend, hval]
+      cases hs : usesSend state.handler send.route <;>
+        simp [hs, useOperand_preserves_violations, mem_addViolation, hv]
+  | some transfer =>
+      simp only [checkSend, hval]
+      apply useOperand_preserves_violations
+      cases hs : usesSend state.handler send.route <;>
+        cases ha : isDeclaredAsset state.contract transfer.asset <;>
+          first
+          | (simp [hs, ha, useOperand_preserves_violations, mem_addViolation, hv]; done)
+          | (apply mem_addViolation
+             apply useOperand_preserves_violations
+             apply mem_addViolation
+             exact hv)
+
+theorem foldl_checkStmt_preserves_violations (stmts : List Stmt) (state : HandlerCheck)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (stmts.foldl checkStmt state).violations := by
+  induction stmts generalizing state with
+  | nil => exact hv
+  | cons s rest ih =>
+      simp only [List.foldl_cons]
+      exact ih _ (checkStmt_preserves_violations state s v hv)
+
+theorem foldl_checkSend_preserves_violations (sends : List SendMessage) (state : HandlerCheck)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (sends.foldl checkSend state).violations := by
+  induction sends generalizing state with
+  | nil => exact hv
+  | cons s rest ih =>
+      simp only [List.foldl_cons]
+      exact ih _ (checkSend_preserves_violations state s v hv)
+
+theorem foldl_addViolation_preserves_violations (ids : List Nat) (handlerName : String)
+    (state : HandlerCheck) (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (ids.foldl (fun state id => addViolation state (.linearDropped handlerName id)) state).violations := by
+  induction ids generalizing state with
+  | nil => exact hv
+  | cons id rest ih =>
+      simp only [List.foldl_cons]
+      exact ih _ (mem_addViolation _ _ v hv)
+
+theorem linearDropped_mem_foldl (ids : List Nat) (handlerName : String)
+    (state : HandlerCheck) (id : Nat) (hid : id ∈ ids) :
+    Violation.linearDropped handlerName id ∈
+      (ids.foldl (fun state id => addViolation state (.linearDropped handlerName id)) state).violations := by
+  induction ids generalizing state with
+  | nil => simp at hid
+  | cons a rest ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hid with rfl | hmem
+      · exact foldl_addViolation_preserves_violations rest handlerName _
+          _ (by simp [addViolation])
+      · exact ih _ hmem
+
 end CanvasCore

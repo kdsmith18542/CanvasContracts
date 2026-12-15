@@ -253,8 +253,11 @@ signatures never satisfy `--trusted-signers`.
   total); `checkStmt`/`checkStmts` are total well-founded definitions with
   handler-body effect violation lemmas (`checkStmt_putStorage_*`,
   `checkStmt_setState_undeclared`, `checkStmt_emit_missing_effect`,
-  `foldl_useOperand_preserves_violations`). Full handler-body/linear checker
-  soundness remains future work.
+  `foldl_useOperand_preserves_violations`). Violation-preservation soundness
+  is proved for `checkExpr`, `checkStmt`/`checkStmts`, `checkSend` and their
+  fold helpers, with `foldl_addViolation_preserves_violations` and
+  `linearDropped_mem_foldl` covering linear-drop violation accumulation. Full
+  checker soundness/completeness remains future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls
