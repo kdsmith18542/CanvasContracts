@@ -722,11 +722,22 @@ impl BaalsNodeManager {
             let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
         }
 
+        // baalsd takes `node start`; without the subcommand it prints usage
+        // and exits. It runs inside its own data directory because, without
+        // BAALS_CONFIG, it loads `config.toml`/`baals.toml` from its working
+        // directory, which would otherwise be this project's own config.toml.
+        // Its health endpoint port is configured separately
+        // (BAALS_HEALTH_PORT, default 18080), so pin it to the API port to
+        // avoid colliding with another node on 18080.
         match std::process::Command::new(&baals_binary)
+            .current_dir(&data_dir)
+            .arg("node")
+            .arg("start")
             .arg("--port")
             .arg(port.to_string())
             .arg("--data-dir")
             .arg(&data_dir)
+            .env("BAALS_HEALTH_PORT", port.to_string())
             .spawn()
         {
             Ok(child) => {

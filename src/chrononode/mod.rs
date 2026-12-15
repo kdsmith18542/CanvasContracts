@@ -117,6 +117,63 @@ pub fn resolve_archive_chrononode_url(
     Ok(url.to_string())
 }
 
+/// Downloads an archived artifact from
+/// `{chrononode_url}/v1/artifacts/{content_hash}/bytes` and checks that the
+/// bytes hash to `content_hash`.
+///
+/// The hash is the artifact's address, so the download is checked against
+/// the hash the caller asked for, never against anything the server reports.
+/// At most `max_bytes` are read; a larger body is refused.
+pub fn fetch_artifact_bytes(
+    chrononode_url: &str,
+    content_hash: &str,
+    max_bytes: u64,
+) -> CanvasResult<Vec<u8>> {
+    use std::io::Read;
+
+    validate_content_hash_format(content_hash)?;
+    let url = format!(
+        "{}/v1/artifacts/{}/bytes",
+        chrononode_url.trim_end_matches('/'),
+        content_hash.replace(':', "%3A")
+    );
+    let response = crate::tls::blocking_client()
+        .get(&url)
+        .send()
+        .map_err(|e| CanvasError::Network(format!("ChronoNode archive download failed: {}", e)))?;
+    if !response.status().is_success() {
+        return Err(CanvasError::Network(format!(
+            "ChronoNode archive download returned status {}",
+            response.status()
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(CanvasError::Validation(format!(
+            "Archived artifact is larger than {max_bytes} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CanvasError::Network(format!("ChronoNode archive download failed: {}", e)))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CanvasError::Validation(format!(
+            "Archived artifact is larger than {max_bytes} bytes"
+        )));
+    }
+    let actual = crate::artifact::hash::hash_bytes_prefixed(&bytes);
+    if !actual.eq_ignore_ascii_case(content_hash) {
+        return Err(CanvasError::Validation(format!(
+            "Downloaded artifact hash mismatch: requested={content_hash}, actual={actual}"
+        )));
+    }
+    Ok(bytes)
+}
+
 pub fn validate_content_hash_format(content_hash: &str) -> CanvasResult<()> {
     if !content_hash.starts_with("sha256:") {
         return Err(CanvasError::Validation(format!(
@@ -186,6 +243,35 @@ mod tests {
             String::from_utf8_lossy(&buffer).to_string()
         });
         (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn fetch_artifact_bytes_checks_hash_and_size() {
+        const BODY: &str = "archived-bundle-bytes";
+        let good = crate::artifact::hash::hash_bytes_prefixed(BODY.as_bytes());
+
+        let (url, handle) = one_shot_server(BODY);
+        let bytes = fetch_artifact_bytes(&url, &good, 1024).unwrap();
+        assert_eq!(bytes, BODY.as_bytes());
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with(&format!(
+                "GET /v1/artifacts/{}/bytes",
+                good.replace(':', "%3A")
+            )),
+            "{request}"
+        );
+
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        let (url, handle) = one_shot_server(BODY);
+        let error = fetch_artifact_bytes(&url, &wrong, 1024).unwrap_err();
+        handle.join().unwrap();
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
+
+        let (url, handle) = one_shot_server(BODY);
+        let error = fetch_artifact_bytes(&url, &good, 4).unwrap_err();
+        handle.join().unwrap();
+        assert!(error.to_string().contains("larger than"), "{error}");
     }
 
     const SUBMIT_RESPONSE: &str = r#"{"storage_pointer":"local_fs:test-bundle","content_hash":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","checkpoint_id":"cp-1"}"#;

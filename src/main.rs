@@ -127,9 +127,15 @@ enum Commands {
         #[arg(short, long)]
         args: Option<String>,
 
-        /// Private key file
+        /// Private key file (must be mode 600). Key sources, in order:
+        /// --key, --key-env, CANVAS_PRIVATE_KEY, then a no-echo prompt when
+        /// run from a terminal
         #[arg(short, long)]
-        key: String,
+        key: Option<String>,
+
+        /// Name of an environment variable holding the private key
+        #[arg(long = "key-env")]
+        key_env: Option<String>,
 
         /// Trusted signers file; when given (or CANVAS_TRUSTED_SIGNERS is set),
         /// the bundle must carry a valid Ed25519 + ML-DSA-65 signature from one
@@ -353,6 +359,15 @@ enum ArtifactCommands {
         #[arg(long)]
         out_dir: String,
     },
+    /// Pack a bundle directory into one deterministic .canvasbundle.tar.zst
+    Pack {
+        /// Bundle directory (holds canvas.contract.json)
+        #[arg(short, long)]
+        dir: String,
+        /// Output file; defaults to <dir>.canvasbundle.tar.zst next to the directory
+        #[arg(short, long)]
+        out: Option<String>,
+    },
     /// Print artifact manifest details
     Inspect {
         /// Path to canvas.contract.json
@@ -450,11 +465,21 @@ enum ArchiveCommands {
         #[arg(short, long)]
         manifest: Option<String>,
     },
-    /// Verify archive content-hash format
+    /// Check an archive content hash; with --fetch, download it from
+    /// ChronoNode, check its bytes against the hash and verify the bundle
     Verify {
         /// Content hash in sha256:<hex> format
         #[arg(short, long)]
         content_hash: String,
+        /// Download the artifact from ChronoNode and verify it
+        #[arg(long, default_value_t = false)]
+        fetch: bool,
+        /// ChronoNode base URL for --fetch (defaults to CANVAS_CHRONONODE_URL or chrononode.api_url)
+        #[arg(short = 'u', long, requires = "fetch")]
+        chrononode_url: Option<String>,
+        /// Local .canvasbundle.tar.zst that must be byte-identical to the archived copy
+        #[arg(short, long, requires = "fetch")]
+        bundle: Option<String>,
     },
 }
 
@@ -522,12 +547,14 @@ fn main() -> CanvasResult<()> {
             manifest,
             args,
             key,
+            key_env,
             trusted_signers,
         }) => deploy_contract(
             contract.as_deref(),
             manifest.as_deref(),
             args.as_deref(),
-            key,
+            key.as_deref(),
+            key_env.as_deref(),
             trusted_signers.as_deref(),
             &config_manager,
         )?,
@@ -572,6 +599,9 @@ fn main() -> CanvasResult<()> {
             ArtifactCommands::Keygen { name, out_dir } => {
                 keygen_artifact(name, out_dir)?;
             }
+            ArtifactCommands::Pack { dir, out } => {
+                artifact_pack(dir, out.as_deref())?;
+            }
             ArtifactCommands::Inspect { manifest, json } => {
                 inspect_artifact(manifest, *json)?;
             }
@@ -612,8 +642,19 @@ fn main() -> CanvasResult<()> {
                     config_manager.config(),
                 )?;
             }
-            ArchiveCommands::Verify { content_hash } => {
-                archive_verify(content_hash)?;
+            ArchiveCommands::Verify {
+                content_hash,
+                fetch,
+                chrononode_url,
+                bundle,
+            } => {
+                archive_verify(
+                    content_hash,
+                    *fetch,
+                    chrononode_url.as_deref(),
+                    bundle.as_deref(),
+                    config_manager.config(),
+                )?;
             }
         },
 
@@ -1386,9 +1427,92 @@ fn archive_submit(
     Ok(())
 }
 
-fn archive_verify(content_hash: &str) -> CanvasResult<()> {
+fn archive_verify(
+    content_hash: &str,
+    fetch: bool,
+    chrononode_url: Option<&str>,
+    bundle: Option<&str>,
+    config: &Config,
+) -> CanvasResult<()> {
+    use canvas_contracts::artifact::bundle::{
+        unpack_artifact_bundle_bytes, MAX_BUNDLE_UNPACKED_BYTES,
+    };
+
     validate_content_hash_format(content_hash)?;
     info!("Archive content hash format is valid: {}", content_hash);
+    if !fetch {
+        return Ok(());
+    }
+
+    let env_url = std::env::var("CANVAS_CHRONONODE_URL").ok();
+    let chrononode_url = resolve_archive_chrononode_url(
+        chrononode_url,
+        config.chrononode.api_url.as_deref(),
+        env_url.as_deref(),
+    )?;
+    // A packed bundle is compressed, so its size is well under the unpacked cap.
+    let bytes = canvas_contracts::chrononode::fetch_artifact_bytes(
+        &chrononode_url,
+        content_hash,
+        MAX_BUNDLE_UNPACKED_BYTES,
+    )?;
+    info!(
+        "Downloaded {} bytes from ChronoNode; they hash to the requested content hash",
+        bytes.len()
+    );
+
+    if let Some(local) = bundle {
+        let local_hash = hash_bytes_prefixed(&std::fs::read(local).map_err(CanvasError::Io)?);
+        if !local_hash.eq_ignore_ascii_case(content_hash) {
+            return Err(CanvasError::Validation(format!(
+                "Local bundle `{local}` does not match the archived copy: local={local_hash}, archived={content_hash}"
+            )));
+        }
+        info!(
+            "Local bundle {} is byte-identical to the archived copy",
+            local
+        );
+    }
+
+    let unpacked = tempfile::tempdir().map_err(CanvasError::Io)?;
+    unpack_artifact_bundle_bytes(&bytes, unpacked.path())?;
+    let verified =
+        canvas_contracts::verify_artifact_manifest(&unpacked.path().join("canvas.contract.json"))?;
+    info!("Archived bundle verified: status {}", verified.status);
+    report_signature_check(&verified.signatures);
+    Ok(())
+}
+
+fn artifact_pack(dir: &str, out: Option<&str>) -> CanvasResult<()> {
+    let dir_path = std::path::Path::new(dir);
+    let out_path = match out {
+        Some(out) => std::path::PathBuf::from(out),
+        None => {
+            let name = std::fs::canonicalize(dir_path)
+                .map_err(CanvasError::Io)?
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    CanvasError::Config("Cannot name the bundle; pass --out".to_string())
+                })?;
+            let parent = std::fs::canonicalize(dir_path)
+                .map_err(CanvasError::Io)?
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| {
+                    CanvasError::Config("Cannot place the bundle; pass --out".to_string())
+                })?;
+            parent.join(format!(
+                "{name}{}",
+                canvas_contracts::artifact::bundle::BUNDLE_EXTENSION
+            ))
+        }
+    };
+    let content_hash =
+        canvas_contracts::artifact::bundle::pack_artifact_bundle(dir_path, &out_path)?;
+    info!("Packed bundle: {}", out_path.display());
+    info!("Content hash: {}", content_hash);
     Ok(())
 }
 
@@ -1820,7 +1944,8 @@ fn deploy_contract(
     contract: Option<&str>,
     manifest: Option<&str>,
     args: Option<&str>,
-    key: &str,
+    key: Option<&str>,
+    key_env: Option<&str>,
     trusted_signers: Option<&str>,
     config_manager: &ConfigManager,
 ) -> CanvasResult<()> {
@@ -1828,8 +1953,8 @@ fn deploy_contract(
     let (wasm_bytes, manifest_path) = resolve_deploy_wasm(contract, manifest, trust.as_ref())?;
     info!("Deploying contract artifact ({} bytes)", wasm_bytes.len());
 
-    // Load private key with basic filesystem permission hardening.
-    let private_key = read_private_key_file(key)?;
+    // Zeroized when dropped, including on every early return below.
+    let private_key = resolve_deploy_private_key(key, key_env)?;
 
     // Parse constructor arguments
     let constructor_args = if let Some(args_str) = args {
@@ -1900,6 +2025,12 @@ fn resolve_deploy_wasm(
         }
         (None, Some(manifest_path)) => {
             let manifest_path = std::path::PathBuf::from(manifest_path);
+            if canvas_contracts::artifact::bundle::is_bundle_archive(&manifest_path) {
+                return Err(CanvasError::Config(
+                    "Deploy from the bundle directory's canvas.contract.json, not a packed .tar.zst: the deployment receipt is written into the manifest"
+                        .to_string(),
+                ));
+            }
             let verified = verify_artifact_manifest_with_trust(&manifest_path, trust)?;
             report_signature_check(&verified.signatures);
             report_safety_report_signature_check(&verified.safety_report_signatures);
@@ -1911,6 +2042,57 @@ fn resolve_deploy_wasm(
             Ok((wasm_bytes, Some(manifest_path)))
         }
     }
+}
+
+/// Environment variable read for the deploy key when neither `--key` nor
+/// `--key-env` is given.
+const DEPLOY_KEY_ENV: &str = "CANVAS_PRIVATE_KEY";
+
+/// Resolves the deploy key: `--key` file (mode 600), `--key-env VAR`,
+/// `CANVAS_PRIVATE_KEY`, then a no-echo prompt, but only when stdin is a
+/// terminal so scripts fail fast instead of hanging. The key is returned in a
+/// buffer that is wiped when dropped.
+fn resolve_deploy_private_key(
+    key_file: Option<&str>,
+    key_env: Option<&str>,
+) -> CanvasResult<zeroize::Zeroizing<String>> {
+    use std::io::IsTerminal;
+
+    let explicit = resolve_signing_key_hex(
+        &SigningKeySource {
+            env: key_env,
+            file: key_file,
+        },
+        "--key or --key-env",
+    )?
+    .map(zeroize::Zeroizing::new);
+    let key = match explicit {
+        Some(key) => key,
+        None => match std::env::var(DEPLOY_KEY_ENV) {
+            Ok(value) => {
+                let value = zeroize::Zeroizing::new(value);
+                zeroize::Zeroizing::new(value.trim().to_string())
+            }
+            Err(_) if std::io::stdin().is_terminal() => {
+                let value = zeroize::Zeroizing::new(
+                    rpassword::prompt_password("Private key for deployment: ")
+                        .map_err(CanvasError::Io)?,
+                );
+                zeroize::Zeroizing::new(value.trim().to_string())
+            }
+            Err(_) => {
+                return Err(CanvasError::Config(format!(
+                    "No deploy key: pass --key <file>, --key-env <VAR>, or set {DEPLOY_KEY_ENV}"
+                )))
+            }
+        },
+    };
+    if key.is_empty() {
+        return Err(CanvasError::Config(
+            "Deploy private key must not be empty".to_string(),
+        ));
+    }
+    Ok(key)
 }
 
 fn read_private_key_file(path: &str) -> CanvasResult<String> {
@@ -2014,8 +2196,38 @@ fn validate_graph(input: &str, config_manager: &ConfigManager) -> CanvasResult<(
 mod tests {
     use super::{
         encode_simulate_arg, load_simulate_storage, parse_simulate_arg, read_private_key_file,
+        resolve_deploy_private_key,
     };
     use std::fs;
+
+    #[test]
+    fn deploy_key_comes_from_named_env_var_trimmed() {
+        let var = "CANVAS_TEST_DEPLOY_KEY_NAMED_ENV";
+        std::env::set_var(var, "  abcd1234\n");
+        let key = resolve_deploy_private_key(None, Some(var)).unwrap();
+        std::env::remove_var(var);
+        assert_eq!(key.as_str(), "abcd1234");
+    }
+
+    #[test]
+    fn deploy_key_rejects_missing_or_blank_named_env_var() {
+        let var = "CANVAS_TEST_DEPLOY_KEY_UNSET_OR_BLANK";
+        std::env::remove_var(var);
+        let error = resolve_deploy_private_key(None, Some(var)).unwrap_err();
+        assert!(error.to_string().contains("is not set"), "{error}");
+
+        std::env::set_var(var, "   ");
+        let error = resolve_deploy_private_key(None, Some(var)).unwrap_err();
+        std::env::remove_var(var);
+        assert!(error.to_string().contains("must not be empty"), "{error}");
+    }
+
+    #[test]
+    fn deploy_key_rejects_both_file_and_env() {
+        let error =
+            resolve_deploy_private_key(Some("/nonexistent/key"), Some("ANY_VAR")).unwrap_err();
+        assert!(error.to_string().contains("Use only one of"), "{error}");
+    }
 
     #[test]
     fn simulate_arg_json_encodes_canonical_handler_bytes() {

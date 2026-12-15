@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod hash;
 pub mod manifest;
 pub mod signing;
@@ -536,7 +537,26 @@ pub fn verify_artifact_manifest(manifest_path: &Path) -> CanvasResult<ArtifactVe
 
 /// Like [`verify_artifact_manifest`], and with `trust` also requires a valid
 /// Ed25519 + ML-DSA-65 signature from one of the trusted signers.
+///
+/// `manifest_path` may also be a packed `*.canvasbundle.tar.zst`: it is
+/// unpacked with [`bundle::unpack_artifact_bundle`] into a temporary
+/// directory and verified there in full.
 pub fn verify_artifact_manifest_with_trust(
+    manifest_path: &Path,
+    trust: Option<&TrustedSigners>,
+) -> CanvasResult<ArtifactVerifyOutput> {
+    if bundle::is_bundle_archive(manifest_path) {
+        let unpacked = tempfile::tempdir().map_err(CanvasError::Io)?;
+        bundle::unpack_artifact_bundle(manifest_path, unpacked.path())?;
+        let mut output =
+            verify_artifact_directory(&unpacked.path().join("canvas.contract.json"), trust)?;
+        output.manifest_path = manifest_path.to_path_buf();
+        return Ok(output);
+    }
+    verify_artifact_directory(manifest_path, trust)
+}
+
+fn verify_artifact_directory(
     manifest_path: &Path,
     trust: Option<&TrustedSigners>,
 ) -> CanvasResult<ArtifactVerifyOutput> {

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6162dc88e4f69b7a855d47a620e29481bef781bb360e5957a9ba6bff73296cf9 # shrinks to graph = VisualGraph { schema_version: "canvas.graph.v1", id: 0d693c30-5618-4f02-a5b4-93c325ce344d, name: "a", description: None, nodes: [VisualNode { id: eca4699c-eef6-4d2e-beec-04e22a54cee3, node_type: "a", position: Position { x: 0.0, y: -940.9031982421875 }, size: Size { width: 120.0, height: 80.0 }, inputs: [], outputs: [], properties: {}, metadata: {} }], connections: [], metadata: {} }
+cc 1be167d4bb5d917bade34fac8e0db76346cba652703fdd0dcdeb0f8fbdc3bba3 # shrinks to graph = VisualGraph { schema_version: "canvas.graph.v1", id: 339b0720-baae-44ff-89e1-4bed8e685dec, name: "a", description: None, nodes: [VisualNode { id: 453bdacd-6585-4ae6-b219-9ee85713d506, node_type: "a", position: Position { x: 213.36929321289063, y: 0.0 }, size: Size { width: 120.0, height: 80.0 }, inputs: [], outputs: [], properties: {}, metadata: {} }], connections: [], metadata: {} }
