@@ -35,7 +35,7 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         | Expr::Compare { left, right, .. }
         | Expr::And { left, right }
         | Expr::Or { left, right } => first_identifier(left).or_else(|| first_identifier(right)),
-        Expr::Not(inner) | Expr::Sha256(inner) => first_identifier(inner),
+        Expr::Not(inner) | Expr::Sha256(inner) | Expr::Old(inner) => first_identifier(inner),
         Expr::UInt(_)
         | Expr::Int(_)
         | Expr::Unit
@@ -46,6 +46,65 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         | Expr::ContractId
         | Expr::BlockHeight
         | Expr::Now => None,
+    }
+}
+
+fn contains_old(expr: &Expr) -> bool {
+    match expr {
+        Expr::Old(_) => true,
+        Expr::Call { args, .. } => args.iter().any(contains_old),
+        Expr::Binary { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And { left, right }
+        | Expr::Or { left, right } => contains_old(left) || contains_old(right),
+        Expr::Not(inner) | Expr::Sha256(inner) => contains_old(inner),
+        _ => false,
+    }
+}
+
+fn rewrite_old(expr: &Expr, old_exprs: &mut Vec<Expr>) -> Result<Expr, CclError> {
+    match expr {
+        Expr::Old(inner) => {
+            if contains_old(inner) {
+                return semantic("nested `old(...)` is not supported");
+            }
+            let placeholder = format!("\0old_{}", old_exprs.len());
+            old_exprs.push((**inner).clone());
+            Ok(Expr::Ident(placeholder))
+        }
+        Expr::Call {
+            target,
+            method,
+            args,
+        } => Ok(Expr::Call {
+            target: target.clone(),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_old(arg, old_exprs))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        Expr::Binary { op, left, right } => Ok(Expr::Binary {
+            op: *op,
+            left: Box::new(rewrite_old(left, old_exprs)?),
+            right: Box::new(rewrite_old(right, old_exprs)?),
+        }),
+        Expr::Compare { op, left, right } => Ok(Expr::Compare {
+            op: *op,
+            left: Box::new(rewrite_old(left, old_exprs)?),
+            right: Box::new(rewrite_old(right, old_exprs)?),
+        }),
+        Expr::And { left, right } => Ok(Expr::And {
+            left: Box::new(rewrite_old(left, old_exprs)?),
+            right: Box::new(rewrite_old(right, old_exprs)?),
+        }),
+        Expr::Or { left, right } => Ok(Expr::Or {
+            left: Box::new(rewrite_old(left, old_exprs)?),
+            right: Box::new(rewrite_old(right, old_exprs)?),
+        }),
+        Expr::Not(inner) => Ok(Expr::Not(Box::new(rewrite_old(inner, old_exprs)?))),
+        Expr::Sha256(inner) => Ok(Expr::Sha256(Box::new(rewrite_old(inner, old_exprs)?))),
+        other => Ok(other.clone()),
     }
 }
 
@@ -1015,6 +1074,10 @@ impl LowerCtx<'_> {
                 let id = self.bind(false, ExprKind::HashSha256 { input });
                 Ok(Operand::Var(id))
             }
+            Expr::Old(_) => self.error(format!(
+                "handler `{}`: `old(...)` is only allowed inside `ensures` postconditions",
+                self.handler.name
+            )),
             Expr::Call {
                 target,
                 method,
@@ -1307,6 +1370,12 @@ fn lower_handler(
         }
     }
 
+    let mut old_exprs = Vec::new();
+    let mut rewritten_ensures = Vec::with_capacity(handler.ensures.len());
+    for guarantee in &handler.ensures {
+        rewritten_ensures.push(rewrite_old(guarantee, &mut old_exprs)?);
+    }
+
     let capabilities = match &by {
         CallerSpec::Role(role) => vec![role.clone()],
         _ => Vec::new(),
@@ -1338,6 +1407,10 @@ fn lower_handler(
     for (limit, hidden_map) in handler.limits.iter().zip(limit_maps.iter()) {
         ctx.lower_limit(limit, hidden_map.as_deref())?;
     }
+    for (index, old_expr) in old_exprs.iter().enumerate() {
+        let operand = ctx.lower_spec_operand(old_expr, "old")?;
+        ctx.locals.insert(format!("\0old_{index}"), operand);
+    }
     for stmt in &handler.body {
         ctx.lower_stmt(stmt)?;
     }
@@ -1347,7 +1420,7 @@ fn lower_handler(
             handler.name, entry.name
         ));
     }
-    for guarantee in &handler.ensures {
+    for guarantee in &rewritten_ensures {
         ctx.lower_guard_check(guarantee, "ensures", ENSURES_REASON)?;
     }
     for invariant in invariants {

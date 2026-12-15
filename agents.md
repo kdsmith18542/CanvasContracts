@@ -359,8 +359,12 @@ signatures never satisfy `--trusted-signers`.
   bound` via checked add and stores `value` in the day bucket on success;
   failures revert with `Reverted("limit exceeded")` atomically. Limits reject
   signed int literals and static constant violations, and are non-linear.
-  `payment`, SMT proving, `old(...)`, and general value-flow analysis remain
-  unsupported.
+  `ensures` supports pre-handler `old(<expr>)` snapshots: lowering rewrites
+  each occurrence to a pre-body `Expr` snapshot lowered after pre-body checks
+  and before the body, stores it under an internal placeholder local, and uses
+  it in the postcondition; nested `old`, `old` outside `ensures`, body locals
+  in `old`, linear values, and undeclared effects are refused. `payment`, SMT
+  proving, and general value-flow analysis remain unsupported.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

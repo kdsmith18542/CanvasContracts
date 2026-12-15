@@ -102,7 +102,16 @@ contract <Name> {
   non-linear (linear values cannot be consumed or referenced), and must
   declare any `uses` effect they rely on (`now`, storage reads). They are
   enforced at run time as equivalent `if !cond { revert ... } else { }` CoreIR
-  checks; SMT proving/report status and `old(...)` are not implemented yet.
+  checks. `old(<expr>)` is allowed inside `ensures`: each occurrence is
+  evaluated and bound before the handler body (after pre-body `when`/
+  `requires`/`limit` checks) so postconditions can compare post-state values
+  with pre-handler storage/environment/parameter values even after body writes.
+  `old(...)` may combine literals, parameters, declared storage reads and
+  environment reads, must satisfy the same `uses` effects and non-linearity
+  rules, cannot see body locals, and cannot be nested; `old(...)` anywhere
+  other than `ensures` is refused. `core_to_text` expands the snapshot as a
+  pre-body `let` binding/check and round-trips to the same CoreIR. SMT
+  proving/report status is not implemented yet.
 - **Limits**: repeatable `limit <expr> <= <bound> per call|day` clauses
   (printed canonically after `ensures`) are checked before the body, after
   `when`/`requires`. A `per call` limit evaluates the expression and bound and
@@ -190,7 +199,9 @@ contract <Name> {
   - `Asset.merge(a, b)` — checked merge of two amounts, linear result;
   - `sha256(expr)` — built-in SHA-256 returning the 32-byte digest as `bytes`;
     accepts `bytes` (raw bytes) or `text` (UTF-8 bytes) and aborts at run time
-    with `type_mismatch` (`expected: "bytes or text"`) on other values.
+    with `type_mismatch` (`expected: "bytes or text"`) on other values;
+  - `old(expr)` — pre-handler snapshot expression, valid only inside
+    `ensures` postconditions (see Specs above).
 
 ## Rules enforced while lowering
 
@@ -224,15 +235,15 @@ checker over the canonical CBOR (`core_cli check`, see
 
 ## Not in CoreIR v1 yet
 
-The design document's sketches include `payment` (incoming value), `old(...)`
-in postconditions, and scalar storage fields with actor names (`by buyer`
-without `actor`). These are not part of CoreIR v1 and are reported as
-unsupported, not silently ignored. `when` guards, `requires`/`ensures`
-pre/postconditions, contract-level storage `invariant` clauses and
+The design document's sketches include `payment` (incoming value) and scalar
+storage fields with actor names (`by buyer` without `actor`). These are not
+part of CoreIR v1 and are reported as unsupported, not silently ignored.
+`when` guards, `requires`/`ensures` pre/postconditions (with `old(...)`
+pre-state snapshots), contract-level storage `invariant` clauses and
 `limit ... per call|day` clauses lower to runtime checks/counters (see
-above); specs are not sent to an SMT solver yet, `old(...)` and general
-value-flow analysis are not implemented, and handler-level `invariant` is
-refused with a message to declare it at contract level.
+above); specs are not sent to an SMT solver yet, general value-flow analysis
+is not implemented, and handler-level `invariant` is refused with a message
+to declare it at contract level.
 
 ## Printing CoreIR back to text
 
@@ -320,7 +331,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (27 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (28 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -378,4 +389,6 @@ nested-linear rejection), and `limit` clauses (per-call checks, generated
 per-day counters with day rollover and atomic failure rollback, `uses now`
 requirement, canonical/CoreIR/CCL round-trips, hidden-map collision avoidance,
 static constant/signed-literal validation, linearity and malformed clause
-errors).
+errors), and `old(...)` postconditions (pre-body snapshot binding ordering,
+interpreter updates across calls, old-state failure rollback, CoreIR/CCL
+round-trip, nested/outside-ensures/linear/effect refusals).

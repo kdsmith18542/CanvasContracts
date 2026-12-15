@@ -2705,6 +2705,136 @@ contract DayLimit {
 }
 
 #[test]
+fn old_postconditions_snapshot_pre_body_state_and_roundtrip() {
+    let source = r#"
+contract OldSpec {
+  storage {
+    balances: Map<text, u128>
+  }
+
+  handler add(amount: u128)
+    by anyone
+    uses write(balances), read(balances)
+    ensures balances.get("total") == old(balances.get("total")) + amount
+  {
+    balances.put("total", amount)
+  }
+
+  handler burn(amount: u128)
+    by anyone
+    uses write(balances)
+    ensures balances.get("total") == old(balances.get("total"))
+  {
+    balances.put("total", amount)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains(
+            "    ensures balances.get(\"total\") == old(balances.get(\"total\")) + amount\n"
+        ),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let add_body = &core.handler("add").unwrap().body;
+    assert!(
+        matches!(
+            &add_body[0],
+            Stmt::Bind {
+                result: ValueId(0),
+                linear: false,
+                expr: ExprKind::StorageGet { map, key }
+            } if map == "balances"
+                && *key == Operand::Lit(Literal::Text("total".to_string()))
+        ),
+        "old snapshot must be bound before the body: {add_body:?}"
+    );
+    assert!(
+        matches!(
+            &add_body[1],
+            Stmt::PutStorage { map, key, .. } if map == "balances"
+                && *key == Operand::Lit(Literal::Text("total".to_string()))
+        ),
+        "body follows the old snapshot: {add_body:?}"
+    );
+
+    let printed = core_to_text(&core).unwrap();
+    assert!(printed.contains("revert \"ensures failed\""), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("old_postconditions", &core);
+
+    let mut interpreter = Interpreter::new(core.clone());
+    interpreter
+        .call("add", &[Value::UInt(5)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value("balances", &Value::Text("total".to_string()))
+            .unwrap(),
+        Value::UInt(5)
+    );
+    interpreter
+        .call("add", &[Value::UInt(7)], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value("balances", &Value::Text("total".to_string()))
+            .unwrap(),
+        Value::UInt(12)
+    );
+    let error = interpreter
+        .call("burn", &[Value::UInt(1)], &Caller::anyone())
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("ensures failed".to_string()));
+    assert_eq!(
+        interpreter
+            .storage_value("balances", &Value::Text("total".to_string()))
+            .unwrap(),
+        Value::UInt(12),
+        "failed old-state postcondition rolls back the body"
+    );
+
+    // `old(...)` is only allowed in ensures, nested old is rejected, and old
+    // snapshots are still non-linear and require their declared effects.
+    let outside = parse_contract(
+        "contract OldOutside {\n  handler h(amount: u128)\n    by anyone\n    uses\n    requires old(amount) > 0\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = outside.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("`old(...)` is only allowed inside `ensures` postconditions"),
+        "{error}"
+    );
+    let nested = parse_contract(
+        "contract NestedOld {\n  handler h(amount: u128)\n    by anyone\n    uses\n    ensures old(old(amount)) == 0\n  {\n  }\n}\n",
+    )
+    .unwrap();
+    let error = nested.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("nested `old(...)` is not supported"),
+        "{error}"
+    );
+    let linear_old = parse_contract(
+        "contract LinearOld {\n  asset Coin: u128\n  storage {\n    balances: Map<text, Coin>\n  }\n  handler h()\n    by anyone\n    uses write(balances)\n    ensures balances.get(\"total\") == old(balances.take(\"total\", 1)) + 1\n  {\n    balances.put(\"total\", balances.take(\"total\", 1))\n  }\n}\n",
+    )
+    .unwrap();
+    let error = linear_old.to_core().unwrap_err().to_string();
+    assert!(error.contains("`old` cannot use linear value"), "{error}");
+    let missing_effect = parse_contract(
+        "contract OldMissingEffect {\n  storage {\n    balances: Map<text, u128>\n  }\n  handler h(amount: u128)\n    by anyone\n    uses\n    ensures balances.get(\"total\") == old(balances.get(\"total\")) + amount\n  {\n    let local = amount\n  }\n}\n",
+    )
+    .unwrap();
+    let error = missing_effect.to_core().unwrap_err().to_string();
+    assert!(
+        error.contains("handler `h` must declare `read(balances)` or `write(balances)` in `uses`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn take_all_desugars_to_get_and_take_and_conserves_linear_assets() {
     let source = r#"
 contract Vault {

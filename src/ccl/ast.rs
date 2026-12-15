@@ -188,6 +188,8 @@ pub enum Expr {
     Not(Box<Expr>),
     /// Built-in `sha256(<expr>)` digest (bytes).
     Sha256(Box<Expr>),
+    /// Pre-handler snapshot `old(<expr>)`, valid only inside `ensures`.
+    Old(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
