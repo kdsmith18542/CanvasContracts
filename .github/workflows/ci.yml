@@ -9,6 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Lean-backed tests fail instead of skipping when core_cli is missing.
+  CANVAS_REQUIRE_LEAN: "1"
 
 jobs:
   # Rust backend tests and builds
@@ -55,6 +57,17 @@ jobs:
     - name: Install wasmtime
       # The installer is a bash script; dash (sh on Ubuntu) can't parse it.
       run: curl https://wasmtime.dev/install.sh -sSf | bash
+
+    # The Lean CoreIR checker (core_cli) is required to build and verify
+    # lowerable artifacts; cargo finds it at lean/.lake/build/bin/core_cli.
+    - name: Build Lean CoreIR checker
+      uses: leanprover/lean-action@v1
+      with:
+        lake-package-directory: lean
+        auto-config: "false"
+        build: "true"
+        test: "false"
+        lint: "false"
 
     - name: Check Rust code formatting
       run: cargo fmt --all -- --check
@@ -185,6 +198,17 @@ jobs:
         key: ${{ runner.os }}-cargo-cross-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-cargo-cross-
+
+    # The Lean CoreIR checker (core_cli) is required to build and verify
+    # lowerable artifacts; cargo finds it at lean/.lake/build/bin/core_cli.
+    - name: Build Lean CoreIR checker
+      uses: leanprover/lean-action@v1
+      with:
+        lake-package-directory: lean
+        auto-config: "false"
+        build: "true"
+        test: "false"
+        lint: "false"
 
     # Keep these smoke checks lightweight; full clippy/test matrix stays on Linux.
     - name: Run cargo check
