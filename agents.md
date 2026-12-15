@@ -284,8 +284,11 @@ signatures never satisfy `--trusted-signers`.
   handler/storage-name checking is proved complete and sound
   (`duplicateNames_mem_of_occurs_twice`, `duplicateNames_sound`,
   `checkContract_rejects_duplicate_handler_names`/`_storage_field_names`, and
-  acceptance uniqueness theorems). Remaining checker polish: standalone
-  completeness lemmas for some expression-level operand violations.
+  acceptance uniqueness theorems). Expression/operand completeness covers
+  param range, missing values and assetMint/Burn/Merge undeclared-asset and
+  capability violations (`useOperand_param_out_of_range`,
+  `useOperand_missing_value*`, `checkExpr_assetMint_*`,
+  `checkExpr_assetMerge_undeclared_asset`, `checkExpr_assetBurn_*`).
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

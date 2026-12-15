@@ -313,11 +313,14 @@ covered: `duplicateNames_mem_of_occurs_twice` and `duplicateNames_sound`
 `checkContract_rejects_duplicate_handler_names`/`_storage_field_names`, and
 acceptance uniqueness `checkContract_accepts_no_duplicate_handler_names`/
 `_storage_names` plus `checkContract_accepts_handler_names_distinct`/
-`_storage_names_distinct`. `CanvasCore.Semantics` proves the arithmetic and
-contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). Remaining checker
-polish: standalone completeness lemmas for some expression-level operand
-violations (e.g. `paramOutOfRange`, `capabilityNotGranted`).
+`_storage_names_distinct`. Expression/operand completeness is covered by
+`useOperand_param_out_of_range`, `useOperand_missing_value`/`_linear`,
+`checkExpr_param_out_of_range`,
+`checkExpr_assetMint_undeclared_asset`/`_capability_not_granted`,
+`checkExpr_assetMerge_undeclared_asset` and the matching
+`checkExpr_assetBurn_*` lemmas. `CanvasCore.Semantics` proves the arithmetic
+and contract facts (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`).
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

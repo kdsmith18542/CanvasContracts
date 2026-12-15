@@ -140,6 +140,8 @@ truncated CBOR is refused before checking.
   `checkContract_accepts_handler_invariants`); and duplicate-name
   completeness/soundness for handlers and storage fields
   (`duplicateNames_mem_of_occurs_twice`, `duplicateNames_sound`, reject and
-  acceptance-uniqueness lemmas).
+  acceptance-uniqueness lemmas); and expression/operand completeness
+  (param range, missing value, assetMint/Burn/Merge asset and capability
+  violations).
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.

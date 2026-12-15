@@ -3071,4 +3071,91 @@ theorem checkContract_accepts_storage_names_distinct (contract : CoreContract)
   rw [h] at hv
   exact absurd hv (by simp)
 
+/-! ## Expression/operand checker completeness -/
+
+theorem useOperand_param_out_of_range (state : HandlerCheck) (index : Nat)
+    (h : ¬ index < state.handler.params.length) :
+    Violation.paramOutOfRange state.handler.name index ∈
+      (useOperand state (.param index)).violations := by
+  simp [useOperand, h, addViolation]
+
+theorem useOperand_missing_value (state : HandlerCheck) (id : Nat)
+    (hfind : state.bound.find? (fun entry => entry.1 == id) = none) :
+    Violation.missingValue state.handler.name id ∈
+      (useOperand state (.var id)).violations := by
+  simp [useOperand, hfind, addViolation]
+
+theorem useOperand_missing_value_linear (state : HandlerCheck) (id bid : Nat)
+    (hfind : state.bound.find? (fun entry => entry.1 == id) = some (bid, true))
+    (hnotlive : id ∉ state.linearLive) (hnotcons : id ∉ state.linearConsumed) :
+    Violation.missingValue state.handler.name id ∈
+      (useOperand state (.var id)).violations := by
+  simp [useOperand, hfind, hnotlive, hnotcons, addViolation]
+
+theorem checkExpr_param_out_of_range (state : HandlerCheck) (index : Nat)
+    (h : ¬ index < state.handler.params.length) :
+    Violation.paramOutOfRange state.handler.name index ∈
+      (checkExpr state (.param index)).violations := by
+  simp [checkExpr, h, addViolation]
+
+theorem checkExpr_assetMint_undeclared_asset (state : HandlerCheck)
+    (asset cap : String) (amount : Operand)
+    (hdecl : isDeclaredAsset state.contract asset = false) :
+    Violation.undeclaredAsset state.handler.name asset ∈
+      (checkExpr state (.assetMint asset cap amount)).violations := by
+  simp only [checkExpr]
+  apply useOperand_preserves_violations
+  by_cases hcap : cap ∈ state.capabilities <;>
+    simp [hcap, hdecl, addViolation]
+
+theorem checkExpr_assetMint_capability_not_granted (state : HandlerCheck)
+    (asset cap : String) (amount : Operand)
+    (hcap : state.capabilities.contains cap = false) :
+    Violation.capabilityNotGranted state.handler.name cap ∈
+      (checkExpr state (.assetMint asset cap amount)).violations := by
+  have hcapNot : ¬ cap ∈ state.capabilities := by
+    intro hm
+    have hcont : state.capabilities.contains cap = true := List.contains_iff_mem.mpr hm
+    rw [hcap] at hcont
+    cases hcont
+  simp only [checkExpr]
+  apply useOperand_preserves_violations
+  by_cases hasset : isDeclaredAsset state.contract asset = true <;>
+    simp [hasset, hcapNot, addViolation]
+
+theorem checkExpr_assetMerge_undeclared_asset (state : HandlerCheck)
+    (asset : String) (left right : Operand)
+    (hdecl : isDeclaredAsset state.contract asset = false) :
+    Violation.undeclaredAsset state.handler.name asset ∈
+      (checkExpr state (.assetMerge asset left right)).violations := by
+  simp only [checkExpr]
+  apply useOperand_preserves_violations
+  apply useOperand_preserves_violations
+  simp [hdecl, addViolation]
+
+theorem checkExpr_assetBurn_undeclared_asset (state : HandlerCheck)
+    (asset cap : String) (value : Operand)
+    (hdecl : isDeclaredAsset state.contract asset = false) :
+    Violation.undeclaredAsset state.handler.name asset ∈
+      (checkExpr state (.assetBurn asset cap value)).violations := by
+  simp only [checkExpr]
+  apply useOperand_preserves_violations
+  by_cases hcap : cap ∈ state.capabilities <;>
+    simp [hcap, hdecl, addViolation]
+
+theorem checkExpr_assetBurn_capability_not_granted (state : HandlerCheck)
+    (asset cap : String) (value : Operand)
+    (hcap : state.capabilities.contains cap = false) :
+    Violation.capabilityNotGranted state.handler.name cap ∈
+      (checkExpr state (.assetBurn asset cap value)).violations := by
+  have hcapNot : ¬ cap ∈ state.capabilities := by
+    intro hm
+    have hcont : state.capabilities.contains cap = true := List.contains_iff_mem.mpr hm
+    rw [hcap] at hcont
+    cases hcont
+  simp only [checkExpr]
+  apply useOperand_preserves_violations
+  by_cases hasset : isDeclaredAsset state.contract asset = true <;>
+    simp [hasset, hcapNot, addViolation]
+
 end CanvasCore

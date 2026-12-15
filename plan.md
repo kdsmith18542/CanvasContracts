@@ -1540,6 +1540,28 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
       (107 checked, 0 bad) and `git diff --check` clean.
 
+77. **Lean checker completeness: expression/operand violation rules** - done:
+    - Added `lean/CanvasCore/Proofs.lean` lemmas
+      `useOperand_param_out_of_range`, `useOperand_missing_value` and
+      `useOperand_missing_value_linear`, plus
+      `checkExpr_param_out_of_range`.
+    - Added asset/capability expression completeness:
+      `checkExpr_assetMint_undeclared_asset`,
+      `checkExpr_assetMint_capability_not_granted`,
+      `checkExpr_assetMerge_undeclared_asset`,
+      `checkExpr_assetBurn_undeclared_asset` and
+      `checkExpr_assetBurn_capability_not_granted`.
+    - Updated `docs/reference/core-ir.md`, `lean/README.md`, `agents.md` and
+      `plan.md`. Remaining plan gaps: SMT proving,
+      ChronoNode/Resurgence/dynamic `DecodeProof` lowering, CLI/Tauri
+      deployment and monitoring wiring.
+    - Verified with `lake build` (27 jobs, 0 warnings) and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **483 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.
