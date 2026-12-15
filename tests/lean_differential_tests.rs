@@ -1818,6 +1818,111 @@ fn toolbox_scenario() -> Scenario {
     }
 }
 
+/// Bounded storage maps (`Map<text, u128, 2>` and `Map<text, text, 1>`):
+/// inserts up to capacity, `map_full` aborts on new keys, existing-key updates
+/// still work, and `take` removing a key frees capacity.
+fn bounded_maps_scenario() -> Scenario {
+    let map_field = |name: &str, value: CoreType, max_entries: Option<u32>| StorageField {
+        name: name.to_string(),
+        ty: CoreType::Map {
+            key: Box::new(CoreType::Text),
+            value: Box::new(value),
+            max_entries,
+        },
+    };
+    let contract = CoreContract::new("BoundedMaps")
+        .with_storage(vec![
+            map_field("amounts", uint_ty(), Some(2)),
+            map_field("labels", CoreType::Text, Some(1)),
+        ])
+        .with_handler(Handler {
+            name: "put_amount".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("amounts".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("amount", uint_ty())],
+            body: vec![Stmt::PutStorage {
+                map: "amounts".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "take_amount".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Read("amounts".to_string()),
+                Effect::Emit("Taken".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("amount", uint_ty())],
+            body: vec![
+                bind(
+                    0,
+                    true,
+                    ExprKind::StorageTake {
+                        map: "amounts".to_string(),
+                        key: param_op(0),
+                        amount: param_op(1),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Taken".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "put_label".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("labels".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![param("key", CoreType::Text), param("value", CoreType::Text)],
+            body: vec![Stmt::PutStorage {
+                map: "labels".to_string(),
+                key: param_op(0),
+                value: param_op(1),
+            }],
+            sends: vec![],
+        });
+    let anyone = || caller(None, &[], &[]);
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("put_amount", vec![text("a"), Value::UInt(1)], anyone()),
+            call("put_amount", vec![text("b"), Value::UInt(2)], anyone()),
+            call("put_amount", vec![text("c"), Value::UInt(3)], anyone()),
+            call("put_amount", vec![text("a"), Value::UInt(4)], anyone()),
+            call("take_amount", vec![text("a"), Value::UInt(5)], anyone()),
+            call("put_amount", vec![text("c"), Value::UInt(6)], anyone()),
+            call("put_label", vec![text("x"), text("one")], anyone()),
+            call("put_label", vec![text("y"), text("two")], anyone()),
+            call("put_label", vec![text("x"), text("updated")], anyone()),
+        ],
+    }
+}
+
+#[test]
+fn bounded_maps_scenario_agrees_between_rust_and_lean() {
+    let scenario = bounded_maps_scenario();
+    let outcome = run_scenario(&scenario).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(abort_kind(&outcome, 2).as_deref(), Some("map_full"));
+    assert!(outcome.results[3].ok);
+    assert!(outcome.results[4].ok);
+    assert!(outcome.results[5].ok);
+    assert!(outcome.results[6].ok);
+    assert_eq!(abort_kind(&outcome, 7).as_deref(), Some("map_full"));
+    assert!(outcome.results[8].ok);
+    assert_matches_lean("bounded_maps", &scenario);
+}
+
 #[test]
 fn token_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("token", &token_scenario());

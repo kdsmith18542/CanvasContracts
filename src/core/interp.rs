@@ -170,6 +170,8 @@ pub enum AbortReason {
     InvalidStorageKey(u32),
     #[error("storage map '{0}' is not declared in the contract")]
     UnknownStorageMap(String),
+    #[error("storage map '{map}' is full (max {max} entries)")]
+    MapFull { map: String, max: u32 },
     #[error("state '{0}' is not declared in the contract")]
     UnknownState(String),
     #[error("parameter index {0} is out of range")]
@@ -184,6 +186,17 @@ pub enum AbortReason {
 /// to 0, `put` adds with overflow checks and `take` subtracts.
 fn is_amount_type(ty: &CoreType) -> bool {
     matches!(ty, CoreType::UInt { .. } | CoreType::Asset(_))
+}
+
+fn map_max_entries(contract: &CoreContract, map: &str) -> Option<u32> {
+    contract
+        .storage
+        .iter()
+        .find(|field| field.name == map)
+        .and_then(|field| match &field.ty {
+            CoreType::Map { max_entries, .. } => *max_entries,
+            _ => None,
+        })
 }
 
 fn storage_type_name(ty: &CoreType) -> &'static str {
@@ -523,6 +536,7 @@ impl Frame<'_> {
                 let key_bytes =
                     storage_key_bytes(&key_value).ok_or(AbortReason::InvalidStorageKey(0))?;
                 let value = self.operand(value)?;
+                let max_entries = map_max_entries(self.contract, map);
                 if is_amount_type(&value_type) {
                     let Value::UInt(amount) = value else {
                         return Err(AbortReason::TypeMismatch {
@@ -531,6 +545,16 @@ impl Frame<'_> {
                         });
                     };
                     let entries = self.storage.entry(map.clone()).or_default();
+                    if !entries.contains_key(&key_bytes) {
+                        if let Some(max) = max_entries {
+                            if entries.len() >= max as usize {
+                                return Err(AbortReason::MapFull {
+                                    map: map.clone(),
+                                    max,
+                                });
+                            }
+                        }
+                    }
                     let current = match entries.get(&key_bytes) {
                         Some(Value::UInt(current)) => *current,
                         Some(other) => {
@@ -550,10 +574,18 @@ impl Frame<'_> {
                             found: value.type_name(),
                         });
                     }
-                    self.storage
-                        .entry(map.clone())
-                        .or_default()
-                        .insert(key_bytes, value);
+                    let entries = self.storage.entry(map.clone()).or_default();
+                    if !entries.contains_key(&key_bytes) {
+                        if let Some(max) = max_entries {
+                            if entries.len() >= max as usize {
+                                return Err(AbortReason::MapFull {
+                                    map: map.clone(),
+                                    max,
+                                });
+                            }
+                        }
+                    }
+                    entries.insert(key_bytes, value);
                 }
                 Ok(())
             }
@@ -1313,6 +1345,101 @@ mod tests {
             }
         );
         assert_eq!(interpreter.state(), Some("Released"));
+    }
+
+    #[test]
+    fn bounded_maps_reject_new_keys_when_full_and_allow_updates() {
+        let map_field = |name: &str, value: CoreType, max_entries: Option<u32>| StorageField {
+            name: name.to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(value),
+                max_entries,
+            },
+        };
+        let contract = CoreContract::new("Bounded")
+            .with_storage(vec![
+                map_field("amounts", CoreType::UInt { bits: 128 }, Some(2)),
+                map_field("labels", CoreType::Text, Some(1)),
+            ])
+            .with_handler(Handler {
+                name: "put_amount".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![Effect::Write("amounts".to_string())],
+                in_state: None,
+                next_state: None,
+                params: vec![text_param("key"), amount_param("amount")],
+                body: vec![Stmt::PutStorage {
+                    map: "amounts".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(1),
+                }],
+                sends: vec![],
+            })
+            .with_handler(Handler {
+                name: "put_label".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![Effect::Write("labels".to_string())],
+                in_state: None,
+                next_state: None,
+                params: vec![text_param("key"), text_param("value")],
+                body: vec![Stmt::PutStorage {
+                    map: "labels".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(1),
+                }],
+                sends: vec![],
+            });
+        let mut interpreter = Interpreter::new(contract);
+        let anyone = Caller::anyone();
+        interpreter
+            .call("put_amount", &[text("a"), Value::UInt(1)], &anyone)
+            .unwrap();
+        interpreter
+            .call("put_amount", &[text("b"), Value::UInt(2)], &anyone)
+            .unwrap();
+        assert_eq!(
+            interpreter
+                .call("put_amount", &[text("c"), Value::UInt(3)], &anyone)
+                .unwrap_err(),
+            AbortReason::MapFull {
+                map: "amounts".to_string(),
+                max: 2
+            }
+        );
+        assert_eq!(interpreter.balance("amounts", &text("a")).unwrap(), 1);
+        // Updating an existing key is allowed at capacity.
+        interpreter
+            .call("put_amount", &[text("a"), Value::UInt(4)], &anyone)
+            .unwrap();
+        assert_eq!(interpreter.balance("amounts", &text("a")).unwrap(), 5);
+
+        interpreter
+            .call("put_label", &[text("x"), text("one")], &anyone)
+            .unwrap();
+        assert_eq!(
+            interpreter
+                .call("put_label", &[text("y"), text("two")], &anyone)
+                .unwrap_err(),
+            AbortReason::MapFull {
+                map: "labels".to_string(),
+                max: 1
+            }
+        );
+        interpreter
+            .call("put_label", &[text("x"), text("updated")], &anyone)
+            .unwrap();
+        assert_eq!(
+            interpreter.storage_value("labels", &text("x")).unwrap(),
+            Value::Text("updated".to_string())
+        );
+    }
+
+    fn text_param(name: &str) -> Param {
+        Param {
+            name: name.to_string(),
+            ty: CoreType::Text,
+        }
     }
 
     #[test]

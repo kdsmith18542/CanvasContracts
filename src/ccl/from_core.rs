@@ -125,17 +125,16 @@ fn type_expr(ty: &CoreType) -> Result<TypeExpr, CoreToTextError> {
             value,
             max_entries,
         } => {
+            let mut args = vec![
+                TypeArg::Type(type_expr(key)?),
+                TypeArg::Type(type_expr(value)?),
+            ];
             if let Some(max) = max_entries {
-                return unsupported(format!(
-                    "Map max_entries {max} cannot be represented in CCL text yet (Map<K, V> has no capacity argument)"
-                ));
+                args.push(TypeArg::Nat(*max));
             }
             TypeExpr::Generic {
                 name: "Map".to_string(),
-                args: vec![
-                    TypeArg::Type(type_expr(key)?),
-                    TypeArg::Type(type_expr(value)?),
-                ],
+                args,
             }
         }
         CoreType::BoundedVec { element, max_len } => TypeExpr::Generic {

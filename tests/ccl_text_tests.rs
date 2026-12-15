@@ -1771,8 +1771,15 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
             max_entries: Some(4),
         },
     }]);
-    let error = core_to_text(&capped_map).unwrap_err().to_string();
-    assert!(error.contains("max_entries"), "{error}");
+    let capped_text = core_to_text(&capped_map).unwrap();
+    assert!(
+        capped_text.contains("m: Map<text, u128, 4>"),
+        "{capped_text}"
+    );
+    assert_eq!(
+        parse_contract(&capped_text).unwrap().to_core().unwrap(),
+        capped_map
+    );
 
     let bad_name = CoreContract::new("Bad Name");
     let error = core_to_text(&bad_name).unwrap_err().to_string();

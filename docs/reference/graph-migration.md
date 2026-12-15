@@ -262,7 +262,8 @@ identifier sanitization, and the `ccl migrate`/`ccl format` CLI commands.
   by both `lower_graph` and `graph_to_ccl` with reasons. Constant
   `DecodeProof` graphs now lower to CoreIR `Const` binds. The CoreIR WASM back
   end supports linear amount operations (`StorageTake` and `AssetMerge` with
-  linear binds) but still refuses parameters, `AssetMint`, `SetState`,
-  typestate, multiple handlers, non-`anyone` guards and sends. CLI `compile`
-  uses the CoreIR back end for lowerable graphs and keeps the legacy path for
-  the rest.
+  linear binds), typestate handlers (`in_state`/`next_state`/`SetState`) and
+  non-text storage keys (`u128`/`bytes`/`bool`), but still refuses parameters,
+  `AssetMint`, multiple handlers, non-`anyone` guards, sends, `max_entries`,
+  int keys/values and unit/int literals. CLI `compile` uses the CoreIR back
+  end for lowerable graphs and keeps the legacy path for the rest.

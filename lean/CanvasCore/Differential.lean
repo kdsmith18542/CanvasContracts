@@ -499,6 +499,8 @@ def abortToJson : AbortReason → Json
       Json.mkObj [("kind", toJson "invalid_storage_key"), ("id", toJson id)]
   | .unknownStorageMap map =>
       Json.mkObj [("kind", toJson "unknown_storage_map"), ("map", toJson map)]
+  | .mapFull map max =>
+      Json.mkObj [("kind", toJson "map_full"), ("map", toJson map), ("max", toJson max)]
   | .unknownState state =>
       Json.mkObj [("kind", toJson "unknown_state"), ("state", toJson state)]
   | .paramOutOfRange index =>

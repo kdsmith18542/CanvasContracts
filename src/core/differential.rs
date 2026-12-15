@@ -188,6 +188,10 @@ pub enum AbortJson {
     UnknownStorageMap {
         map: String,
     },
+    MapFull {
+        map: String,
+        max: u32,
+    },
     UnknownState {
         state: String,
     },
@@ -254,6 +258,10 @@ impl From<&AbortReason> for AbortJson {
             AbortReason::UnknownStorageMap(map) => {
                 AbortJson::UnknownStorageMap { map: map.clone() }
             }
+            AbortReason::MapFull { map, max } => AbortJson::MapFull {
+                map: map.clone(),
+                max: *max,
+            },
             AbortReason::UnknownState(state) => AbortJson::UnknownState {
                 state: state.clone(),
             },

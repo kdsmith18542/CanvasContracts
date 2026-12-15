@@ -63,6 +63,7 @@ inductive AbortReason where
   | duplicateValue (id : Nat)
   | invalidStorageKey (id : Nat)
   | unknownStorageMap (map : String)
+  | mapFull (map : String) (max : Nat)
   | unknownState (state : String)
   | paramOutOfRange (index : Nat)
   | missingEnv (name : String)
@@ -282,6 +283,24 @@ def mapValueType (contract : CoreContract) (map : String) : Option CoreType :=
   match contract.storage.find? (fun field => field.name == map) with
   | some field => match field.ty with | .map _ value _ => some value | _ => none
   | none => none
+
+def mapMaxEntries (contract : CoreContract) (map : String) : Option Nat :=
+  match contract.storage.find? (fun field => field.name == map) with
+  | some field => match field.ty with | .map _ _ maxEntries => maxEntries | _ => none
+  | none => none
+
+def checkMapCapacity (contract : CoreContract) (map : String) (entries : StorageEntries)
+    (key : List UInt8) : Run Unit :=
+  if (getStored entries key).isSome then
+    .ok ()
+  else
+    match mapMaxEntries contract map with
+    | some max =>
+        if entries.length >= max then
+          .error (.mapFull map max)
+        else
+          .ok ()
+    | none => .ok ()
 
 /-- `uint` and `asset` maps are amounts: missing keys read 0, `put` adds with
 overflow checks and `take` subtracts. Other scalar maps overwrite on `put` and
@@ -636,12 +655,14 @@ partial def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
             let entries := getMapEntries frame2.storage map
             let current := storedAmount entries keyBytes
             let next ← checkedAddU current amount
+            checkMapCapacity frame2.contract map entries keyBytes
             let entries' := putStored entries keyBytes (.uint next)
             pure { frame2 with storage := setMapEntries frame2.storage map entries' }
         | other => .error (.typeMismatch "uint" other.typeName)
       else
         if storageValueMatches valueType valueValue then
           let entries := getMapEntries frame2.storage map
+          checkMapCapacity frame2.contract map entries keyBytes
           let entries' := putStored entries keyBytes valueValue
           pure { frame2 with storage := setMapEntries frame2.storage map entries' }
         else

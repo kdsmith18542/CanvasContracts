@@ -71,7 +71,8 @@ contract <Name> {
 
 - **Types**: `u8`/`u16`/`u32`/`u64`/`u128`/`u256`, `i8`..`i256`, `bool`,
   `bytes`, `text`, `unit`, `Address`, `Address@<chain>`, declared asset names,
-  `Map<K, V>`, `Vault<T>`, `Cap<Role>`, `BoundedVec<T, N>`, `Option<T>`,
+  `Map<K, V>`, bounded `Map<K, V, N>` (third numeric argument = CoreIR
+  `max_entries`), `Vault<T>`, `Cap<Role>`, `BoundedVec<T, N>`, `Option<T>`,
   `Result<T, E>`, `Decimal<D>`. An `asset` unit must be `u128` in CoreIR v1.
 - **Effects**: `read(map)`, `write(map)`, `send(route)`, `emit(Event)`, `now`.
   Effect-free handlers may write `uses` with no effects (canonical) before the
@@ -79,10 +80,12 @@ contract <Name> {
 - **Statements**:
   - `let <name> = <expr>` — binds a local; linear values cannot be copied with
     `let`;
-  - `<map>.put(<key>, <value>)` — writes to a storage map: `uint`/`asset`
+  - `<map>.put(<key>, <value>)` - writes to a storage map: `uint`/`asset`
     amount maps add with overflow checks, while scalar maps (`text`, `bool`,
     `bytes`, `int`, ...) overwrite the entry and `get` returns a typed default
-    (`0`, `false`, empty text/bytes) when missing;
+    (`0`, `false`, empty text/bytes) when missing; inserting a **new** key into
+    a bounded `Map<K, V, N>` at capacity aborts with `map_full` (updates to an
+    existing key and inserts after a `take` frees an entry succeed);
   - `emit <Event>(<arg>, ...)`;
   - `revert "<reason>"` — aborts the handler call atomically with a constant
     string reason (`Stmt::Revert`); no statement may follow a `revert` in the
@@ -139,6 +142,8 @@ rule:
 - storage operations need matching `uses` effects: `get`/`take` require
   `read(map)` or `write(map)`, `put` requires `write(map)`, `emit` requires
   `emit(Event)`, `send` requires `send(route)`;
+- bounded maps (`Map<K, V, N>`) enforce `max_entries = N` at run time in both
+  the Rust and Lean interpreters, aborting new-key inserts with `map_full`;
 - `send ... <- <expr>` needs a linear asset value; `send ... asset
   Asset(<amount>)` needs a declared asset and a non-linear `u128` amount;
   value-less sends only need the `send(route)` effect;
@@ -168,7 +173,8 @@ syntax tree and prints one canonical text; it self-checks that
 `parse(text).to_core() == core`, so it refuses rather than silently changing a
 contract whose CoreIR hash would move. It prints every contract currently
 produced by the CCL front end and graph lowering (Token, Escrow, `AllTypes`,
-`StorageValues` with `Map<text, text>` / `Map<text, bool>`, `Branch`, the
+`StorageValues` with `Map<text, text>` / `Map<text, bool>`, bounded
+`Map<text, u128, 4>`, `Branch`, the
 `Messaging` contract with value-less and inline-asset sends, `Logic` with
 `&&`/`||`/`!`, `System` with `contract_id`/`block_height`/`now`, `Halt` with
 `revert`, `Hash` with `sha256`, pure handlers with empty `uses`, and the
@@ -178,10 +184,10 @@ fixtures).
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
 `in State -> NextState` on the handler instead), `Bind` of a constant or
-parameter (CCL inlines those into operands), asset kind `vault`, `Map`
-`max_entries`, `unit` literals, non-negative `int` literals, send recipients
-that are neither bindings/parameters nor text literals, sends declaring an
-undeclared asset, and names that are not CCL identifiers.
+parameter (CCL inlines those into operands), asset kind `vault`, `unit`
+literals, non-negative `int` literals, send recipients that are neither
+bindings/parameters nor text literals, sends declaring an undeclared asset,
+and names that are not CCL identifiers.
 
 ## Graph → CCL migration
 

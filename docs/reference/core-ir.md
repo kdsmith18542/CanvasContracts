@@ -25,8 +25,8 @@ it, and every back end translates it. The Rust implementation lives in
 > checker (see below), and emits `contract.wasm` through the CoreIR WASM back
 > end (`src/core/wasm_backend.rs`, `baals-wasm-v1`). Still to come: converting
 > the remaining graph node types, extending the WASM back end to the rest of
-> CoreIR (parameters, linear assets, sends, typestate), and retiring
-> the legacy graph → AST → WASM fallback for non-lowerable graphs.
+> CoreIR (parameters, sends, bounded-map `max_entries`, `AssetMint`), and
+> retiring the legacy graph → AST → WASM fallback for non-lowerable graphs.
 
 ## Data model
 
@@ -111,6 +111,13 @@ rules that the Lean semantics will define:
   (`text`, `bool`, `bytes`, `int`, `unit`, `address`) overwrite on
   `PutStorage`, return typed defaults when missing (`false`, `""`, empty
   bytes, `0`) and abort with a type mismatch on wrong-typed puts or `take`.
+  A map with `max_entries: Some(max)` enforces capacity when `PutStorage`
+  inserts a **new** key (aborting with `MapFull { map, max }` / JSON
+  `map_full` when the map already holds `max` entries); updates to an existing
+  key are allowed at capacity, and `StorageTake` freeing an entry makes room
+  again. CCL spells bounded maps `Map<K, V, N>`. Rust and Lean interpreters
+  enforce this in lockstep; the WASM back end refuses `max_entries` because
+  the BaaLS host exposes no map-size primitive.
 - **Conditionals:** `Stmt::If { condition, then_body, else_body }` evaluates a
   boolean operand and executes one branch with the same frame (storage,
   typestate, events, env); a non-boolean condition aborts with `type_mismatch`.
@@ -179,8 +186,11 @@ JSON for:
 - **toolbox** — every `CoreType` variant, every expression form, abort reasons,
   `u128`/`i128` edge cases, truncated signed division and key encodings for
   bytes/text/bool/int keys (31 calls).
-- **typed_storage** — `Map<text, text>` and `Map<text, bool>` defaults,
+- **typed_storage** - `Map<text, text>` and `Map<text, bool>` defaults,
   overwrites, wrong-type put/take aborts and atomic failure (12 calls).
+- **bounded_maps** - `Map<text, u128, 2>` and `Map<text, text, 1>` fill to
+  capacity, reject new keys with `map_full`, allow existing-key updates, and
+  free capacity when `take` removes an entry (9 calls).
 - **conditional** — `Stmt::If` true/false branch execution with branch-local
   binds/events/storage, non-boolean condition abort (4 calls).
 - **messages** — value-less outgoing calls, `Native` asset transfers with
@@ -196,7 +206,7 @@ JSON for:
   an `If` branch and the non-reverting branch (5 calls).
 - **hash** — `HashSha256` over text, empty bytes, a parameter bytes value and
   a 64-byte multi-block message matching Rust `sha2`, plus the non-hashable
-  operand `type_mismatch` abort (5 calls; 90 total across all scenarios).
+  operand `type_mismatch` abort (5 calls; 99 total across all scenarios).
 
 The tests skip with a printed line when no Lean runner is built; set
 `CANVAS_REQUIRE_LEAN=1` to make a missing runner fail.
@@ -247,10 +257,14 @@ Lean program re-checks the core form before a build is accepted.
 deterministic WASM bytes (generated WAT lowered with `wat::parse_str`). The
 supported subset is the shape graph lowering emits today:
 
-- one handler, no parameters, a `by anyone` guard, no typestate and no queued
-  sends;
-- `Map<text, u128 | asset | text | address | bool | bytes>` storage maps
-  without `max_entries`;
+- one handler, no parameters, a `by anyone` guard and no queued sends;
+- storage maps with key types `text`/`address` (UTF-8), `bytes` (raw),
+  `u128` (16-byte little-endian) or `bool` (one byte), values `u128`/asset,
+  `text`/address, `bool` or `bytes`, and no `max_entries` (refused: BaaLS has
+  no map-size host function);
+- handler typestate: `states`/`initial_state`, `in_state` guards, `next_state`
+  and `SetState` transitions persisted under the reserved key
+  `\0canvas.typestate` (UTF-8 state names); wrong or undeclared states trap;
 - `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `CheckedBinOp`, `Compare`
   (equality across supported types; ordering on matching `uint`/`text`),
   `And`/`Or`/`Not`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`,
@@ -262,7 +276,10 @@ Values live in 24-byte slots in linear memory (16-byte payload plus tag:
 `1` bool, `2` uint, `4` text, `5` bytes). u128 values use two little-endian
 i64 limbs; checked arithmetic traps on overflow, underflow, division by zero
 and type mismatches. Storage uses the `env.baals_storage_*` host functions with
-keys `<map name> 0x00 <UTF-8 key>`. Amount maps read-modify-write with checked
+keys `<map name> 0x00 <encoded key>` (text/address UTF-8, bytes raw, uint
+16-byte little-endian, bool one byte). Typestate uses `$state_check` and
+`$state_set` over the reserved `\0canvas.typestate` key. Amount maps
+read-modify-write with checked
 addition; `StorageTake` subtracts with checked underflow, deletes the key with
 `env.baals_storage_remove` when the remaining balance is zero, and yields the
 taken amount; scalar maps overwrite and return typed defaults when missing. Values
@@ -276,13 +293,13 @@ so the runtime observes the recorded reason instead of a trap.
 or bool low limb (otherwise `0`) as an 8-byte little-endian i64 at offset 0 and
 returns `8`. Address reads (`CallerAddress`/`ContractId`) hex-encode the 32
 bytes written by the host into 64-character text. Unsupported CoreIR forms
-(parameters, `AssetMint`, `SetState`, multiple handlers, non-`anyone` guards,
-typestate, sends, non-text map keys, `max_entries`, unit/int literals) are
-refused with reasons. The
-module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
+(parameters, `AssetMint`, multiple handlers, non-`anyone` guards, sends,
+`max_entries`, `int` keys/values, unit/int literals) are refused with reasons.
+The module uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1`
 memory cap. Unit tests run compiled modules through wasmtime for arithmetic,
-typed storage (including linear `StorageTake`/`AssetMerge`), branches, logic,
-environment reads, hashing, events, revert and refusal cases.
+typed storage (including linear `StorageTake`/`AssetMerge` and typed map keys),
+typestate guards/transitions, branches, logic, environment reads, hashing,
+events, revert and refusal cases.
 
 ### Artifact build integration
 
@@ -313,17 +330,28 @@ environment reads, hashing, events, revert and refusal cases.
   binding, while `core_ir` is deterministic (the checker binary's SHA-256 is
   recorded in `core-check.json` instead of copying the large executable into
   each bundle).
-- `artifact verify` re-derives the graph's canonical CoreIR, requires
-  `core.cbor` to match byte for byte and the safety-report hash, and when
-  `manifest.validation.core_check_hash` is present validates the sidecar hash,
-  schema, matching `core_ir_hash`, a well-formed `checker_sha256`, and
-  accepted/empty-violations status. `ArtifactVerifyOutput` exposes
-  `core_ir_hash` and `core_check_hash`.
+- `artifact verify` checks that `graph.canonical.json` is the canonical form
+  of `graph.json`, re-derives the graph's canonical CoreIR, requires
+  `core.cbor`, `core_ir` notes/size and `core_ir_hash` to match byte for byte,
+  and requires a lowered bundle to bind `manifest.validation.core_check_hash`
+  with a valid `core-check.json` (schema, matching `core_ir_hash`, well-formed
+  `checker_sha256`, accepted/empty violations). A `not_lowerable` report is
+  accepted only when lowering actually fails and its `reason` matches the
+  lowering error, with no lowered metadata, notes or stray `core.cbor`.
+- `artifact verify` also performs a deterministic rebuild: it compiles the
+  canonical graph through the CoreIR/legacy selection and requires
+  `contract.wasm` to match byte for byte, re-derives `abi.json`'s canonical
+  hash and the gas estimate, checks `node-pack.lock` still matches the graph's
+  node packs, and cross-checks safety-report/manifest status (`pass`),
+  warnings/errors, target profile, runtime limits, WASM size/imports/exports/
+  memory pages, forbidden features and graph summary counts.
+  `ArtifactVerifyOutput` exposes `core_ir_hash` and `core_check_hash`.
 
-`tests/artifact_coreir_tests.rs` covers the emitted CoreIR, the checker
-sidecar/hash binding and checker binary hash, `not_lowerable` reporting,
-tamper/missing/foreign-hash rejections, built WASM execution and the CLI
-build/verify flow.
+`tests/artifact_coreir_tests.rs` (17 tests) covers the emitted CoreIR, the
+checker sidecar/hash binding and checker binary hash, `not_lowerable`
+reporting/reason binding, reproducible WASM/ABI/graph rebuild rejections,
+safety-report status checks, tamper/missing/foreign-hash rejections, built WASM
+execution and the CLI build/verify flow.
 
 ### CLI compile integration
 

@@ -203,7 +203,12 @@ signatures never satisfy `--trusted-signers`.
   Keep Rust `src/core/interp.rs`, Lean `CanvasCore/Semantics.lean` and
   differential snapshots (`EntrySnapshot { key_hex, value }`) in lockstep.
   Graph lowering picks one `storage: Map<text, V>` value type per graph
-  (`u128`/`text`/`bool`) and refuses mixed types.
+  (`u128`/`text`/`bool`) and refuses mixed types. A map with `max_entries:
+  Some(N)` aborts `PutStorage` of a new key with `MapFull { map, max }` / JSON
+  `map_full` once it holds `N` entries; existing-key updates and inserts after
+  `StorageTake` frees a key still work. CCL spells bounded maps
+  `Map<K, V, N>`; Rust and Lean interpreters enforce capacity in lockstep and
+  the WASM back end still refuses `max_entries`.
 - **Conditionals**: `Stmt::If { condition, then_body, else_body }` evaluates a
   bool operand (non-bool aborts `type_mismatch`); branch-local binds/names are
   scoped to the branch and value IDs stay sequential across then/else in both
@@ -275,19 +280,25 @@ signatures never satisfy `--trusted-signers`.
   handlers; `core_to_text` round-trips all variants.
 - **CoreIR WASM back end**: `src/core/wasm_backend.rs` compiles the lowerable
   single-handler CoreIR subset to deterministic `baals-wasm-v1` WASM (WAT via
-  `wat::parse_str`): no params, `by anyone`, no typestate, no sends;
-  `Map<text, u128 | asset | text | address | bool | bytes>` storage (no
-  `max_entries`); constants, checked u128 binops, `Compare` (equality across
-  supported types, ordering on matching uint/text), `And`/`Or`/`Not`,
-  `CallerAddress`/`ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`,
-  `StorageTake`, `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`,
-  run-time `If`. Values are 24-byte slots
-  (16-byte payload + tag) in linear memory with a bump allocator and 16-page
-  cap. Storage keys are `<map name> 0x00 <UTF-8 key>`; amount maps
-  read-modify-write with checked add, `StorageTake` subtracts with checked
-  underflow and removes zero balances with `env.baals_storage_remove`, scalars
-  overwrite/default; values encode
-  as 16-byte LE u128, 1-byte bool, or raw text/bytes. Events use the UTF-8 name
+  `wat::parse_str`): no params, `by anyone`, no sends; storage maps with
+  `text`/`address` (UTF-8), `bytes` (raw), `u128` (16-byte LE) or `bool` (one
+  byte) keys and `u128 | asset | text | address | bool | bytes` values (no
+  `max_entries`); handler typestate (`states`/`initial_state`/`in_state`/
+  `next_state`/`SetState`) persisted under the reserved NUL-prefixed key
+  `b"\0canvas.typestate"` with wrong/undeclared states trapping; constants,
+  checked u128 binops, `Compare` (equality across supported types, ordering on
+  matching uint/text), `And`/`Or`/`Not`, `CallerAddress`/`ContractId`/
+  `BlockHeight`/`Now`, `HashSha256`, `StorageGet`, `StorageTake`, `AssetMerge`
+  and linear binds, `PutStorage`, `Emit`, `Revert`, run-time `If`. Values are
+  24-byte slots (16-byte payload + tag) in linear memory with a bump allocator
+  and 16-page cap. Storage keys are `<map name> 0x00 <encoded key>`
+  (`$build_key` for text, `$build_key_typed` emitted only when non-text keys
+  are used); amount maps read-modify-write with checked add, `StorageTake`
+  subtracts with checked underflow and removes zero balances with
+  `env.baals_storage_remove`, scalars overwrite/default; values encode as
+  16-byte LE u128, 1-byte bool, or raw text/bytes. `WasmRuntime::
+  simulate_with_storage` seeds storage for multi-call typestate tests. Events
+  use the UTF-8 name
   as topic and tag-prefixed operands as data (`tag`, 16-byte uint, 1-byte bool,
   or 4-byte LE length + raw bytes). `Revert` calls `env.baals_revert` then
   returns (do not trap, or the runtime loses the reason). `main` writes the last
@@ -313,7 +324,13 @@ signatures never satisfy `--trusted-signers`.
   `manifest.validation.core_check_hash`; it stays outside the reproducible
   safety report. Never put checker availability in the safety report;
   `artifact verify` re-derives `core.cbor` and validates the bound sidecar
-  (including a well-formed `checker_sha256`).
+  (including a well-formed `checker_sha256`). Verification also requires
+  `graph.canonical.json` to match `graph.json`, recompiles `contract.wasm` and
+  the ABI deterministically from the graph, checks `node-pack.lock` against
+  the graph, cross-checks safety-report/manifest status (`pass`), warnings/
+  errors, WASM metrics and graph counts, requires `core_check_hash` for
+  lowered bundles, and accepts `not_lowerable` only when lowering fails with
+  the recorded `reason` and no lowered metadata/notes/`core.cbor` remain.
 - **Frontend hooks**: keep route-level components separate when they use
   different hook sets (React hook-order rule). `EditorApp` and `RegistryLayout`
   in `App.tsx` are separate for this reason.
@@ -356,7 +373,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   keeps the legacy graph → AST → WASM path for non-lowerable graphs
   (`DormancyOracle`). Graphs that lower only to CoreIR forms the WASM back end
   refuses (e.g. `CallContract`/`TransferValue` queued sends, since
-  `baals-wasm-v1` has no send/transfer host function) fail artifact build with
+  `baals-wasm-v1` has no send/transfer host function; handler parameters,
+  `AssetMint`, multiple handlers, non-`anyone` guards, `max_entries`, int
+  keys/values and unit/int literals are also refused) fail artifact build with
   a back-end reason. `core_cli` is not embedded in the artifact bundle or the
   `canvas-contracts` binary; release archives must ship `core_cli(.exe)`
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy

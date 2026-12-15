@@ -36,6 +36,17 @@ impl HostState {
             reverted: None,
         }
     }
+
+    fn with_storage(initial: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self {
+            events: Vec::new(),
+            env_storage: initial
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            reverted: None,
+        }
+    }
 }
 
 /// Simulated sender / contract id handed to contracts by the `env` host
@@ -398,15 +409,33 @@ impl WasmRuntime {
     pub fn simulate(
         &self,
         wasm_bytes: &[u8],
+        input_data: serde_json::Value,
+        gas_limit: Gas,
+    ) -> CanvasResult<SimulationResult> {
+        self.simulate_with_storage(
+            wasm_bytes,
+            input_data,
+            gas_limit,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Like [`WasmRuntime::simulate`], with pre-seeded contract storage so
+    /// multi-call flows (for example typestate transitions) can be simulated.
+    pub fn simulate_with_storage(
+        &self,
+        wasm_bytes: &[u8],
         _input_data: serde_json::Value,
         gas_limit: Gas,
+        initial_storage: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> CanvasResult<SimulationResult> {
         let start_time = std::time::Instant::now();
 
         let module = wasmtime::Module::new(&self.engine, wasm_bytes)
             .map_err(|e| CanvasError::Wasm(format!("Failed to compile WASM module: {}", e)))?;
 
-        let mut store = wasmtime::Store::new(&self.engine, HostState::new());
+        let mut store =
+            wasmtime::Store::new(&self.engine, HostState::with_storage(initial_storage));
         store
             .set_fuel(gas_limit)
             .map_err(|e| CanvasError::Wasm(format!("Failed to set fuel: {}", e)))?;

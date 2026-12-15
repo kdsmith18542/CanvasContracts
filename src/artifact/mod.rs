@@ -33,8 +33,8 @@ use crate::{
 
 use self::{
     hash::{
-        canonical_graph_hash, canonical_graph_json, canonicalize_json_value, hash_bytes_prefixed,
-        hash_value_prefixed, GRAPH_CANONICALIZATION,
+        canonical_graph_hash, canonical_graph_json, canonical_graph_value, canonicalize_json_value,
+        hash_bytes_prefixed, hash_value_prefixed, GRAPH_CANONICALIZATION,
     },
     manifest::{
         default_compiler_section, AbiSection, ArchiveSection, ArtifactSection, ContractManifest,
@@ -52,6 +52,8 @@ const CORE_CBOR_FILE: &str = "core.cbor";
 /// Sidecar report written when the Lean per-build checker runs.
 const CORE_CHECK_FILE: &str = "core-check.json";
 pub const CORE_CHECK_SCHEMA: &str = "canvas.core-check.v1";
+const COREIR_BACKEND_NOTE: &str =
+    "contract.wasm was emitted by the CoreIR WASM back end (baals-wasm-v1)";
 
 const DEFAULT_WIT_FILES: &[(&str, &str)] = &[
     ("package.wit", "package baals:contract@1.0.0;\n"),
@@ -283,9 +285,7 @@ pub fn build_artifact_bundle(
             })?;
             let check = run_build_core_check(&bytes, &core_ir_hash)?;
             let mut notes = lowered.notes.clone();
-            notes.push(
-                "contract.wasm was emitted by the CoreIR WASM back end (baals-wasm-v1)".to_string(),
-            );
+            notes.push(COREIR_BACKEND_NOTE.to_string());
             (
                 CoreIrReport {
                     status: "lowered".to_string(),
@@ -541,6 +541,7 @@ pub fn verify_artifact_manifest_with_trust(
         CanvasError::Validation("Manifest path must have a parent directory".to_string())
     })?;
 
+    let graph_source_path = base_dir.join("graph.json");
     let graph_canonical_path = base_dir.join("graph.canonical.json");
     let wasm_path = base_dir.join("contract.wasm");
     let abi_path = base_dir.join("abi.json");
@@ -548,11 +549,22 @@ pub fn verify_artifact_manifest_with_trust(
     let node_pack_lock_path = base_dir.join("node-pack.lock");
     let wit_dir = base_dir.join("wit");
 
+    let graph_source_value: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&graph_source_path).map_err(CanvasError::Io)?,
+    )
+    .map_err(CanvasError::Serialization)?;
+    let graph: VisualGraph =
+        serde_json::from_value(graph_source_value).map_err(CanvasError::Serialization)?;
     let graph_value: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&graph_canonical_path).map_err(CanvasError::Io)?,
     )
     .map_err(CanvasError::Serialization)?;
     let graph_hash = hash_value_prefixed(&canonicalize_json_value(&graph_value))?;
+    if canonicalize_json_value(&graph_value) != canonical_graph_value(&graph)? {
+        return Err(CanvasError::Validation(
+            "graph.canonical.json does not match the canonical form of graph.json".to_string(),
+        ));
+    }
 
     let wasm_bytes = std::fs::read(&wasm_path).map_err(CanvasError::Io)?;
     let wasm_hash = hash_bytes_prefixed(&wasm_bytes);
@@ -625,6 +637,8 @@ pub fn verify_artifact_manifest_with_trust(
     let safety_report: SafetyReport =
         serde_json::from_value(safety_value.clone()).map_err(CanvasError::Serialization)?;
 
+    let lowered_result = lower_graph(&graph);
+
     let core_ir_hash = if safety_report.core_ir.status == "lowered" {
         let expected_hash = safety_report
             .core_ir
@@ -650,9 +664,7 @@ pub fn verify_artifact_manifest_with_trust(
                 expected_hash, actual_hash
             )));
         }
-        let graph: VisualGraph =
-            serde_json::from_value(graph_value.clone()).map_err(CanvasError::Serialization)?;
-        let lowered = lower_graph(&graph).map_err(|error| {
+        let lowered = lowered_result.as_ref().map_err(|error| {
             CanvasError::Validation(format!(
                 "Safety report marks CoreIR as lowered but graph lowering failed: {error}"
             ))
@@ -663,6 +675,20 @@ pub fn verify_artifact_manifest_with_trust(
         if core_bytes != expected_bytes {
             return Err(CanvasError::Validation(
                 "CoreIR file does not match the graph's canonical CoreIR".to_string(),
+            ));
+        }
+        if safety_report.core_ir.cbor_size_bytes != Some(core_bytes.len()) {
+            return Err(CanvasError::Validation(format!(
+                "CoreIR report cbor_size_bytes mismatch: report={:?}, actual={}",
+                safety_report.core_ir.cbor_size_bytes,
+                core_bytes.len()
+            )));
+        }
+        let mut expected_notes = lowered.notes.clone();
+        expected_notes.push(COREIR_BACKEND_NOTE.to_string());
+        if safety_report.core_ir.notes != expected_notes {
+            return Err(CanvasError::Validation(
+                "CoreIR report notes do not match the graph's lowering notes".to_string(),
             ));
         }
         if let Some(contract) = &safety_report.core_ir.contract {
@@ -681,6 +707,12 @@ pub fn verify_artifact_manifest_with_trust(
                 )));
             }
         }
+        if manifest.validation.core_check_hash.is_none() {
+            return Err(CanvasError::Validation(
+                "Manifest has no validation.core_check_hash for a lowered CoreIR bundle; the Lean checker report is required"
+                    .to_string(),
+            ));
+        }
         Some(expected_hash)
     } else if safety_report.core_ir.status == "not_lowerable" {
         if let Some(check_hash) = &manifest.validation.core_check_hash {
@@ -688,6 +720,44 @@ pub fn verify_artifact_manifest_with_trust(
                 "Manifest binds CoreIR check {} but the safety report has no lowered CoreIR",
                 check_hash
             )));
+        }
+        match &lowered_result {
+            Ok(_) => {
+                return Err(CanvasError::Validation(
+                    "Safety report marks CoreIR as not_lowerable but the graph lowers to CoreIR; lowered graphs must include core.cbor and the Lean checker report"
+                        .to_string(),
+                ));
+            }
+            Err(error) => {
+                let actual_reason = error.message.as_str();
+                let reported_reason = safety_report.core_ir.reason.as_deref();
+                if reported_reason != Some(actual_reason) {
+                    return Err(CanvasError::Validation(format!(
+                        "CoreIR not_lowerable reason does not match graph lowering: report={:?}, actual={:?}",
+                        reported_reason, actual_reason
+                    )));
+                }
+            }
+        }
+        if safety_report.core_ir.contract.is_some()
+            || safety_report.core_ir.handler.is_some()
+            || safety_report.core_ir.core_ir_hash.is_some()
+            || safety_report.core_ir.cbor_size_bytes.is_some()
+        {
+            return Err(CanvasError::Validation(
+                "Safety report marks CoreIR as not_lowerable but carries lowered CoreIR metadata"
+                    .to_string(),
+            ));
+        }
+        if !safety_report.core_ir.notes.is_empty() {
+            return Err(CanvasError::Validation(
+                "Safety report marks CoreIR as not_lowerable but carries CoreIR notes".to_string(),
+            ));
+        }
+        if base_dir.join(CORE_CBOR_FILE).exists() {
+            return Err(CanvasError::Validation(
+                "Safety report marks CoreIR as not_lowerable but core.cbor is present".to_string(),
+            ));
         }
         None
     } else {
@@ -761,6 +831,128 @@ pub fn verify_artifact_manifest_with_trust(
         return Err(CanvasError::Validation(format!(
             "WASM runtime profile validation failed: {}",
             wasm_validation.errors.join("; ")
+        )));
+    }
+
+    if safety_report.status != "pass" {
+        return Err(CanvasError::Validation(format!(
+            "Safety report status is '{}'; only 'pass' bundles can verify",
+            safety_report.status
+        )));
+    }
+    if !safety_report.wasm.valid || !safety_report.errors.is_empty() {
+        return Err(CanvasError::Validation(
+            "Safety report records runtime validation failures".to_string(),
+        ));
+    }
+    if manifest.validation.status != "pass" {
+        return Err(CanvasError::Validation(format!(
+            "Manifest validation status is '{}'; only 'pass' bundles can verify",
+            manifest.validation.status
+        )));
+    }
+    if !manifest.validation.errors.is_empty()
+        || manifest.validation.errors != safety_report.errors
+        || manifest.validation.warnings != safety_report.warnings
+    {
+        return Err(CanvasError::Validation(
+            "Manifest validation warnings/errors do not match the safety report".to_string(),
+        ));
+    }
+    if safety_report.target_profile != TARGET_PROFILE_BAALS_WASM_V1
+        || manifest.runtime.profile != TARGET_PROFILE_BAALS_WASM_V1
+    {
+        return Err(CanvasError::Validation(format!(
+            "Target profile mismatch: report='{}', manifest='{}', expected='{}'",
+            safety_report.target_profile, manifest.runtime.profile, TARGET_PROFILE_BAALS_WASM_V1
+        )));
+    }
+    if manifest.runtime.max_memory_pages != MAX_MEMORY_PAGES || !manifest.runtime.deterministic {
+        return Err(CanvasError::Validation(
+            "Manifest runtime limits do not match the deterministic baals-wasm-v1 profile"
+                .to_string(),
+        ));
+    }
+
+    let inspection = &wasm_validation.inspection;
+    if safety_report.wasm.size_bytes != wasm_bytes.len()
+        || manifest.artifact.wasm_size_bytes != wasm_bytes.len()
+    {
+        return Err(CanvasError::Validation(format!(
+            "WASM size mismatch: file={}, report={}, manifest={}",
+            wasm_bytes.len(),
+            safety_report.wasm.size_bytes,
+            manifest.artifact.wasm_size_bytes
+        )));
+    }
+    if safety_report.wasm.imports != inspection.imports
+        || manifest.artifact.imports != inspection.imports
+    {
+        return Err(CanvasError::Validation(
+            "WASM imports do not match the safety report/manifest".to_string(),
+        ));
+    }
+    if safety_report.wasm.exports != inspection.exports
+        || manifest.artifact.exports != inspection.exports
+    {
+        return Err(CanvasError::Validation(
+            "WASM exports do not match the safety report/manifest".to_string(),
+        ));
+    }
+    if safety_report.wasm.memory_pages != inspection.memory_pages {
+        return Err(CanvasError::Validation(format!(
+            "WASM memory pages mismatch: report={}, actual={}",
+            safety_report.wasm.memory_pages, inspection.memory_pages
+        )));
+    }
+    if !safety_report.wasm.forbidden_features.is_empty() {
+        return Err(CanvasError::Validation(format!(
+            "Safety report lists forbidden WASM features: {}",
+            safety_report.wasm.forbidden_features.join(", ")
+        )));
+    }
+
+    let expected_storage_writes = count_graph_nodes(&graph, "WriteStorage");
+    let expected_auth_guards = count_graph_nodes(&graph, "VerifySignature");
+    if safety_report.graph.nodes != graph.nodes.len()
+        || safety_report.graph.connections != graph.connections.len()
+        || safety_report.graph.cycles != 0
+        || safety_report.graph.unreachable_nodes != 0
+        || safety_report.graph.storage_writes != expected_storage_writes
+        || safety_report.graph.auth_guards != expected_auth_guards
+    {
+        return Err(CanvasError::Validation(
+            "Safety report graph summary does not match the canonical graph".to_string(),
+        ));
+    }
+
+    let expected_lock = resolve_lock_for_graph(&graph)?;
+    if canonicalize_json_value(&node_pack_value) != expected_lock.canonical_value()? {
+        return Err(CanvasError::Validation(
+            "Node-pack lock does not match the graph's node packs".to_string(),
+        ));
+    }
+
+    let compiler = Compiler::new(&Config::default())?;
+    let rebuilt = compiler.compile_with_coreir(&graph)?;
+    if rebuilt.wasm_bytes != wasm_bytes {
+        return Err(CanvasError::Validation(
+            "WASM bytecode does not match the deterministic rebuild from the graph".to_string(),
+        ));
+    }
+    let rebuilt_abi_value =
+        serde_json::to_value(&rebuilt.abi).map_err(CanvasError::Serialization)?;
+    let rebuilt_abi_hash = hash_value_prefixed(&canonicalize_json_value(&rebuilt_abi_value))?;
+    if rebuilt_abi_hash != manifest.abi.json_abi_hash {
+        return Err(CanvasError::Validation(format!(
+            "ABI does not match the deterministic rebuild from the graph: manifest={}, rebuilt={}",
+            manifest.abi.json_abi_hash, rebuilt_abi_hash
+        )));
+    }
+    if rebuilt.gas_estimate != safety_report.gas.estimate {
+        return Err(CanvasError::Validation(format!(
+            "Safety report gas estimate does not match the deterministic rebuild: report={}, rebuilt={}",
+            safety_report.gas.estimate, rebuilt.gas_estimate
         )));
     }
 

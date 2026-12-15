@@ -155,13 +155,21 @@ fn resolve_type(ty: &TypeExpr, assets: &[String], roles: &[String]) -> Result<Co
         }
         TypeExpr::Generic { name, args } => match name.as_str() {
             "Map" => {
-                let [TypeArg::Type(key), TypeArg::Type(value)] = args.as_slice() else {
-                    return semantic("`Map` expects two type arguments: `Map<Key, Value>`");
+                let (key, value, max_entries) = match args.as_slice() {
+                    [TypeArg::Type(key), TypeArg::Type(value)] => (key, value, None),
+                    [TypeArg::Type(key), TypeArg::Type(value), TypeArg::Nat(max)] => {
+                        (key, value, Some(*max))
+                    }
+                    _ => {
+                        return semantic(
+                            "`Map` expects `Map<Key, Value>` or `Map<Key, Value, MaxEntries>`",
+                        );
+                    }
                 };
                 Ok(CoreType::Map {
                     key: Box::new(resolve_type(key, assets, roles)?),
                     value: Box::new(resolve_type(value, assets, roles)?),
-                    max_entries: None,
+                    max_entries,
                 })
             }
             "Vault" => {

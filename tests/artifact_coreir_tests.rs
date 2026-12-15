@@ -379,6 +379,196 @@ fn verify_rejects_core_check_hash_bound_to_non_lowerable_graph() {
 }
 
 #[test]
+fn verify_rejects_lowerable_graph_relabelled_not_lowerable() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let report_path = &output.safety_report_path;
+    let mut report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
+    report["core_ir"] = serde_json::json!({
+        "status": "not_lowerable",
+        "reason": "pretend this graph cannot lower",
+        "notes": []
+    });
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.validation.core_check_hash = None;
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    std::fs::remove_file(output.core_path.as_ref().unwrap()).unwrap();
+    std::fs::remove_file(output.core_check_path.as_ref().unwrap()).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("not_lowerable") && error.contains("lowers to CoreIR"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_requires_lean_checker_binding_for_lowered_coreir() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    assert!(manifest.validation.core_check_hash.is_some());
+    manifest.validation.core_check_hash = None;
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("core_check_hash") && error.contains("Lean checker"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_rejects_tampered_not_lowerable_reason() {
+    let (_tmp, output) = build_fixture("dormancy_oracle");
+    let report_path = &output.safety_report_path;
+    let mut report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
+    report["core_ir"]["reason"] = serde_json::json!("tampered reason");
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("reason does not match"),
+        "unexpected error: {error}"
+    );
+
+    // A not_lowerable bundle must not ship a stray core.cbor either.
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
+    let lowered = lower_graph(&load_fixture("dormancy_oracle"));
+    assert!(lowered.is_err());
+    let mut restored_report = report.clone();
+    restored_report["core_ir"]["reason"] = serde_json::json!(
+        canvas_contracts::core::graph_lowering::lower_graph(&load_fixture("dormancy_oracle"))
+            .unwrap_err()
+            .to_string()
+    );
+    std::fs::write(
+        report_path,
+        serde_json::to_string_pretty(&restored_report).unwrap(),
+    )
+    .unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&restored_report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    std::fs::write(output.output_dir.join("core.cbor"), b"stray").unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("core.cbor is present"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_rejects_wasm_not_matching_reproducible_rebuild() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let mut wasm = std::fs::read(&output.wasm_path).unwrap();
+    let needle = b"stored_value";
+    let pos = wasm
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("storage_rw wasm contains the storage key literal");
+    wasm[pos + needle.len() - 1] ^= 1;
+    std::fs::write(&output.wasm_path, &wasm).unwrap();
+
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.artifact.wasm_hash = hash_bytes_prefixed(&wasm);
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("deterministic rebuild"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_rejects_abi_not_matching_reproducible_rebuild() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let mut abi: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&output.abi_path).unwrap()).unwrap();
+    abi["functions"][0]["name"] = serde_json::json!("Tampered");
+    std::fs::write(
+        &output.abi_path,
+        serde_json::to_string_pretty(&abi).unwrap(),
+    )
+    .unwrap();
+
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.abi.json_abi_hash = hash_value_prefixed(&canonicalize_json_value(&abi)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("ABI does not match the deterministic rebuild"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_rejects_graph_json_that_disagrees_with_canonical_graph() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let graph_path = output.output_dir.join("graph.json");
+    let mut graph: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&graph_path).unwrap()).unwrap();
+    graph["name"] = serde_json::json!("Different Graph");
+    std::fs::write(&graph_path, serde_json::to_string_pretty(&graph).unwrap()).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("graph.canonical.json does not match"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn verify_rejects_failing_safety_report_with_updated_hash() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let report_path = &output.safety_report_path;
+    let mut report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
+    report["status"] = serde_json::json!("fail");
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Safety report status is 'fail'"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn cli_artifact_build_and_verify_report_coreir() {
     let exe = env!("CARGO_BIN_EXE_canvas-contracts");
     let tmp = tempfile::tempdir().unwrap();

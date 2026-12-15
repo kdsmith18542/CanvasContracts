@@ -179,7 +179,8 @@ re-validated against the official registry by `artifact verify`.
 ### `artifact verify`
 
 Verify manifest integrity by recomputing hashes from local artifact files,
-checking the WASM against the BaaLS runtime profile, and checking signatures.
+checking the WASM against the BaaLS runtime profile, re-deriving the
+deterministic build outputs, and checking signatures.
 
 ```bash
 canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
@@ -190,13 +191,23 @@ canvas-contracts artifact verify --manifest <FILE> [--trusted-signers <FILE>]
 | `-m, --manifest <FILE>` | Path to `canvas.contract.json` |
 | `--trusted-signers <FILE>` | Require a valid Ed25519 + ML-DSA-65 signature from a listed signer (also read from `CANVAS_TRUSTED_SIGNERS`) |
 
+Verification first requires `graph.canonical.json` to match the canonical form
+of `graph.json`. It then recompiles the graph through the CoreIR/legacy
+selection and requires `contract.wasm` to match byte for byte, checks the ABI
+hash and gas estimate against the rebuild, verifies `node-pack.lock` still
+matches the graph's node packs, and cross-checks safety-report/manifest status
+(`pass`), warnings/errors, target profile, WASM metrics and graph summary
+counts.
+
 For a `core_ir.status: "lowered"` safety report, verification re-runs graph →
-CoreIR lowering, requires `core.cbor` to match the graph's canonical CoreIR
-byte for byte and the recorded `core_ir_hash`, and checks that any
-`manifest.validation.core_check_hash` matches `core-check.json`, that its
-report is accepted for the same CoreIR hash, and that `checker_sha256` is a
-well-formed `sha256:` digest. Verification prints the CoreIR hash (and checker
-report hash when bound) on success.
+CoreIR lowering, requires `core.cbor`, notes, size and `core_ir_hash` to match
+the graph's canonical CoreIR byte for byte, and requires
+`manifest.validation.core_check_hash` to match an accepted `core-check.json`
+for the same CoreIR hash with a well-formed `checker_sha256`. A
+`not_lowerable` report is accepted only when lowering fails with the recorded
+`reason` and no lowered metadata, notes or `core.cbor` are present.
+Verification prints the CoreIR hash (and checker report hash when bound) on
+success.
 
 Every signature present must verify. Without a trust list, an unsigned or
 signed-but-unpinned bundle passes with a warning, because an embedded public

@@ -83,9 +83,12 @@ the unsupported import; they still execute through `GraphExecutor`.
 
 - `WasmRuntime::new(&Config) -> CanvasResult<WasmRuntime>`
 - `simulate(&self, wasm_bytes, input: serde_json::Value, gas_limit: u64) -> CanvasResult<SimulationResult>`
-  (`output`, `gas_used`, `events`, `execution_time`, `env_storage`) – runs the
+  (`output`, `gas_used`, `events`, `execution_time`, `env_storage`) — runs the
   contract with fuel metering and an in-memory BaaLS `env` host implementation
   (including `env.baals_verify_signature`).
+- `simulate_with_storage(&self, wasm_bytes, input, gas_limit, &BTreeMap<Vec<u8>, Vec<u8>>)`
+  — same, with pre-seeded contract storage for multi-call flows such as
+  typestate transitions.
 - `validate_module(&self, wasm_bytes)` — structural + wasmtime validation.
 - `execute_function(&self, wasm_bytes, name, args)` — call an exported function
   directly in tests/tools.

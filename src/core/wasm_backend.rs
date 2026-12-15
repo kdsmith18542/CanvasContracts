@@ -4,10 +4,13 @@
 //! (and equivalent hand-written contracts) into deterministic WASM for the
 //! BaaLS node. The supported subset is:
 //!
-//! - one handler with no parameters, a `by anyone` guard, no typestate and no
-//!   queued sends (graph lowering produces this shape);
-//! - storage maps with `text` keys and value types `u128`/asset, `text`/
-//!   address, `bool` or `bytes`;
+//! - one handler with no parameters, a `by anyone` guard and no queued sends
+//!   (graph lowering produces this shape);
+//! - storage maps keyed by `text`, `address`, `bytes`, `u128` or `bool` with
+//!   value types `u128`/asset, `text`/address, `bool` or `bytes`;
+//! - handler typestate (`states`, `initial_state`, `in_state`, `next_state`
+//!   and `SetState`), stored under the reserved NUL-prefixed storage key
+//!   `b"\0canvas.typestate"`;
 //! - `Bind` of `UInt`/`Bool`/`Text`/`Bytes` expressions (`CheckedBinOp`,
 //!   `Compare`, `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
 //!   `BlockHeight`, `Now`, `HashSha256`, `StorageGet`, `StorageTake`,
@@ -21,12 +24,15 @@
 //! overflow, underflow, division by zero or type mismatches.
 //!
 //! Storage uses the BaaLS `env.baals_storage_*` host functions with
-//! deterministic keys (`<map name> 0x00 <UTF-8 key>`) and value encodings
-//! (16-byte little-endian u128 limbs, one byte for bool, raw bytes for
-//! text/bytes). Amount maps read-modify-write with checked addition;
-//! `StorageTake` subtracts with checked underflow, removes entries that reach
-//! zero through `env.baals_storage_remove` and yields the taken amount; scalar
-//! maps overwrite and return typed defaults when missing.
+//! deterministic keys (`<map name> 0x00 <encoded key>`; text/address keys are
+//! UTF-8, bytes keys raw, uint keys 16 little-endian bytes, bool keys one byte)
+//! and value encodings (16-byte little-endian u128 limbs, one byte for bool,
+//! raw bytes for text/bytes). Amount maps read-modify-write with checked
+//! addition; `StorageTake` subtracts with checked underflow, removes entries
+//! that reach zero through `env.baals_storage_remove` and yields the taken
+//! amount; scalar maps overwrite and return typed defaults when missing.
+//! Typestate guards and transitions use `$state_check`/`$state_set` against
+//! the reserved state key; a wrong or undeclared state traps.
 //!
 //! Events are emitted through `env.baals_emit_event` with the UTF-8 event name
 //! as topic and a compact tagged encoding of the event operands as data:
@@ -61,6 +67,15 @@ const TAG_BOOL: i32 = 1;
 const TAG_UINT: i32 = 2;
 const TAG_TEXT: i32 = 4;
 const TAG_BYTES: i32 = 5;
+
+const KEY_TEXT: i32 = 0;
+const KEY_BYTES: i32 = 1;
+const KEY_UINT: i32 = 2;
+const KEY_BOOL: i32 = 3;
+
+/// Reserved storage key holding the contract's current typestate (UTF-8 state
+/// name). It starts with NUL, while ordinary map keys are `<map name> 0x00 ...`.
+const TYPESTATE_KEY: &[u8] = b"\0canvas.typestate";
 
 /// Compiled CoreIR WASM module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +149,7 @@ impl HostFn {
 #[derive(Debug, Clone)]
 struct StorageInfo {
     ty_code: i32,
+    key_code: i32,
     is_amount: bool,
     name_ptr: u32,
     name_len: u32,
@@ -159,9 +175,6 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
             "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
         );
     }
-    if handler.in_state.is_some() || handler.next_state.is_some() {
-        return Err("CoreIR WASM back end does not support typestate handlers yet".to_string());
-    }
     if !handler.sends.is_empty() {
         return Err(
             "CoreIR WASM back end does not support queued outgoing sends yet (baals-wasm-v1 has no send host function)"
@@ -186,8 +199,15 @@ struct Backend<'a> {
     storage: BTreeMap<String, StorageInfo>,
     hosts: BTreeSet<HostFn>,
     storage_used: bool,
+    typed_keys_used: bool,
     compare_used: bool,
     take_used: bool,
+    typestate_used: bool,
+    state_key_ptr: u32,
+    state_key_len: u32,
+    initial_state: Option<String>,
+    initial_state_ptr: u32,
+    initial_state_len: u32,
 }
 
 impl<'a> Backend<'a> {
@@ -204,8 +224,15 @@ impl<'a> Backend<'a> {
             storage: BTreeMap::new(),
             hosts: BTreeSet::new(),
             storage_used: false,
+            typed_keys_used: false,
             compare_used: false,
             take_used: false,
+            typestate_used: false,
+            state_key_ptr: 0,
+            state_key_len: 0,
+            initial_state: None,
+            initial_state_ptr: 0,
+            initial_state_len: 0,
         }
     }
 
@@ -334,11 +361,20 @@ impl<'a> Backend<'a> {
                     field.name
                 ));
             }
-            if !matches!(key.as_ref(), CoreType::Text) {
-                return self.error(format!(
-                    "CoreIR WASM back end only supports text-keyed storage maps (field `{}`)",
+            let key_code = match key.as_ref() {
+                CoreType::Text | CoreType::Address { .. } => KEY_TEXT,
+                CoreType::Bytes => KEY_BYTES,
+                CoreType::UInt { .. } => KEY_UINT,
+                CoreType::Bool => KEY_BOOL,
+                other => {
+                    return self.error(format!(
+                    "CoreIR WASM back end does not support storage key type {other:?} (field `{}`)",
                     field.name
-                ));
+                ))
+                }
+            };
+            if key_code != KEY_TEXT {
+                self.typed_keys_used = true;
             }
             let (ty_code, is_amount) = match value.as_ref() {
                 CoreType::UInt { .. } | CoreType::Asset(_) => (TAG_UINT, true),
@@ -358,15 +394,52 @@ impl<'a> Backend<'a> {
                 field.name,
                 StorageInfo {
                     ty_code,
+                    key_code,
                     is_amount,
                     name_ptr,
                     name_len,
                 },
             );
         }
+        if self.handler.in_state.is_some() || self.handler.next_state.is_some() {
+            self.typestate_used = true;
+            self.hosts.insert(HostFn::StorageRead);
+            self.hosts.insert(HostFn::StorageWrite);
+        }
         let body = self.handler.body.clone();
         for stmt in &body {
             self.scan_stmt(stmt)?;
+        }
+        if self.typestate_used {
+            let state_key_ptr = self.intern_blob(TYPESTATE_KEY)?;
+            self.state_key_ptr = state_key_ptr;
+            self.state_key_len = TYPESTATE_KEY.len() as u32;
+            let initial = self
+                .contract
+                .initial_state
+                .clone()
+                .or_else(|| self.contract.states.first().cloned());
+            let mut names: Vec<String> = Vec::new();
+            names.extend(self.contract.states.iter().cloned());
+            if let Some(expected) = &self.handler.in_state {
+                names.push(expected.clone());
+            }
+            if let Some(next) = &self.handler.next_state {
+                names.push(next.clone());
+            }
+            if let Some(init) = &initial {
+                names.push(init.clone());
+            }
+            names.sort();
+            names.dedup();
+            for name in names {
+                self.intern_blob(name.as_bytes())?;
+            }
+            if let Some(init) = &initial {
+                self.initial_state_ptr = self.blob_ptr(init.as_bytes());
+                self.initial_state_len = init.len() as u32;
+            }
+            self.initial_state = initial;
         }
         Ok(())
     }
@@ -428,8 +501,14 @@ impl<'a> Backend<'a> {
                 }
                 Ok(())
             }
-            Stmt::SetState { .. } => {
-                self.error("CoreIR WASM back end does not support SetState statements yet")
+            Stmt::SetState { state } => {
+                self.typestate_used = true;
+                self.hosts.insert(HostFn::StorageRead);
+                self.hosts.insert(HostFn::StorageWrite);
+                if self.contract.states.iter().any(|known| known == state) {
+                    self.intern_blob(state.as_bytes())?;
+                }
+                Ok(())
             }
         }
     }
@@ -601,8 +680,12 @@ impl<'a> Backend<'a> {
         }
         wat.push_str(&wat_helpers(
             self.storage_used,
+            self.typed_keys_used,
             self.compare_used,
             self.take_used,
+            self.typestate_used,
+            self.state_key_ptr,
+            self.state_key_len,
         ));
         wat.push_str(&self.wat_main()?);
         wat.push_str(")\n");
@@ -620,8 +703,30 @@ impl<'a> Backend<'a> {
         let mut out = String::new();
         out.push_str("  (func $main_impl (result i64)\n");
         out.push_str("    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32)\n");
+        if let Some(expected) = &self.handler.in_state {
+            let expected_ptr = self.blob_ptr(expected.as_bytes());
+            let expected_len = expected.len() as u32;
+            match &self.initial_state {
+                Some(_) => out.push_str(&format!(
+                    "    i32.const {expected_ptr}\n    i32.const {expected_len}\n    i32.const {}\n    i32.const {}\n    call $state_check\n",
+                    self.initial_state_ptr, self.initial_state_len
+                )),
+                None => out.push_str("    unreachable\n"),
+            }
+        }
         for stmt in &self.handler.body {
             self.emit_stmt(&mut out, stmt, 4)?;
+        }
+        if let Some(next) = &self.handler.next_state {
+            if self.contract.states.iter().any(|known| known == next) {
+                let ptr = self.blob_ptr(next.as_bytes());
+                let len = next.len() as u32;
+                out.push_str(&format!(
+                    "    i32.const {ptr}\n    i32.const {len}\n    call $state_set\n"
+                ));
+            } else {
+                out.push_str("    unreachable\n");
+            }
         }
         // Return the last top-level GraphResult operand when it is a uint or bool.
         let result_operand = self.handler.body.iter().rev().find_map(|stmt| match stmt {
@@ -647,6 +752,20 @@ impl<'a> Backend<'a> {
         Ok(out)
     }
 
+    fn key_build_wat(&self, pad: &str, info: &StorageInfo, key_addr: u32) -> String {
+        if info.key_code == KEY_TEXT {
+            format!(
+                "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {key_addr}\n{pad}call $build_key\n",
+                info.name_ptr, info.name_len
+            )
+        } else {
+            format!(
+                "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {key_addr}\n{pad}i32.const {}\n{pad}call $build_key_typed\n",
+                info.name_ptr, info.name_len, info.key_code
+            )
+        }
+    }
+
     fn emit_stmt(&self, out: &mut String, stmt: &Stmt, indent: usize) -> Result<(), String> {
         let pad = " ".repeat(indent);
         match stmt {
@@ -664,13 +783,9 @@ impl<'a> Backend<'a> {
                     .ok_or_else(|| format!("PutStorage targets undeclared map `{map}`"))?;
                 let key_addr = self.operand_addr(key)?;
                 let value_addr = self.operand_addr(value)?;
+                let key_build = self.key_build_wat(&pad, info, key_addr);
                 out.push_str(&format!(
-                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $storage_put\n",
-                    info.name_ptr,
-                    info.name_len,
-                    key_addr,
-                    KEY_BUF,
-                    value_addr,
+                    "{key_build}{pad}local.set $t0\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {value_addr}\n{pad}i32.const {}\n{pad}call $storage_put\n",
                     info.ty_code
                 ));
             }
@@ -733,8 +848,16 @@ impl<'a> Backend<'a> {
                 }
                 out.push_str(&format!("{pad}end\n"));
             }
-            Stmt::SetState { .. } => {
-                return Err("CoreIR WASM back end does not support SetState".to_string())
+            Stmt::SetState { state } => {
+                if self.contract.states.iter().any(|known| known == state) {
+                    let ptr = self.blob_ptr(state.as_bytes());
+                    let len = state.len() as u32;
+                    out.push_str(&format!(
+                        "{pad}i32.const {ptr}\n{pad}i32.const {len}\n{pad}call $state_set\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{pad}unreachable\n"));
+                }
             }
         }
         Ok(())
@@ -836,12 +959,9 @@ impl<'a> Backend<'a> {
                     .get(map)
                     .ok_or_else(|| format!("StorageGet targets undeclared map `{map}`"))?;
                 let key_addr = self.operand_addr(key)?;
+                let key_build = self.key_build_wat(&pad, info, key_addr);
                 out.push_str(&format!(
-                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}call $storage_get\n",
-                    info.name_ptr,
-                    info.name_len,
-                    key_addr,
-                    KEY_BUF,
+                    "{key_build}{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}call $storage_get\n",
                     info.ty_code
                 ));
             }
@@ -871,9 +991,9 @@ impl<'a> Backend<'a> {
                     .ok_or_else(|| format!("StorageTake targets undeclared map `{map}`"))?;
                 let key_addr = self.operand_addr(key)?;
                 let amount_addr = self.operand_addr(amount)?;
+                let key_build = self.key_build_wat(&pad, info, key_addr);
                 out.push_str(&format!(
-                    "{pad}i32.const {}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $build_key\n{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {}\n{pad}local.get $t0\n{pad}i32.const {}\n{pad}call $storage_take\n",
-                    info.name_ptr, info.name_len, key_addr, KEY_BUF, amount_addr
+                    "{key_build}{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {amount_addr}\n{pad}call $storage_take\n"
                 ));
             }
             ExprKind::AssetMerge { left, right, .. } => {
@@ -895,7 +1015,15 @@ fn align_up(value: u32, align: u32) -> u32 {
     (value + align - 1) & !(align - 1)
 }
 
-fn wat_helpers(storage: bool, compare: bool, take: bool) -> String {
+fn wat_helpers(
+    storage: bool,
+    typed_keys: bool,
+    compare: bool,
+    take: bool,
+    typestate: bool,
+    state_key_ptr: u32,
+    state_key_len: u32,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         r#"  (func $alloc (param $len i32) (result i32)
@@ -1982,6 +2110,172 @@ fn wat_helpers(storage: bool, compare: bool, take: bool) -> String {
 "#
         ));
     }
+    if typed_keys {
+        out.push_str(&format!(
+            r#"  (func $build_key_typed (param $map_ptr i32) (param $map_len i32) (param $key_slot i32) (param $kind i32) (result i32)
+    (local $kptr i32) (local $klen i32) (local $total i32)
+    local.get $kind
+    i32.const {KEY_UINT}
+    i32.eq
+    if
+      local.get $key_slot
+      i32.load offset=16
+      i32.const {TAG_UINT}
+      i32.ne
+      if
+        unreachable
+      end
+      local.get $key_slot
+      local.set $kptr
+      i32.const 16
+      local.set $klen
+    else
+      local.get $kind
+      i32.const {KEY_BOOL}
+      i32.eq
+      if
+        local.get $key_slot
+        i32.load offset=16
+        i32.const {TAG_BOOL}
+        i32.ne
+        if
+          unreachable
+        end
+        local.get $key_slot
+        local.set $kptr
+        i32.const 1
+        local.set $klen
+      else
+        local.get $kind
+        i32.const {KEY_BYTES}
+        i32.eq
+        if
+          local.get $key_slot
+          i32.load offset=16
+          i32.const {TAG_BYTES}
+          i32.ne
+          if
+            unreachable
+          end
+          local.get $key_slot
+          i32.load
+          local.set $kptr
+          local.get $key_slot
+          i32.load offset=4
+          local.set $klen
+        else
+          unreachable
+        end
+      end
+    end
+    local.get $map_len
+    i32.const 1
+    i32.add
+    local.get $klen
+    i32.add
+    local.tee $total
+    i32.const {KEY_BUF_CAP}
+    i32.gt_u
+    if
+      unreachable
+    end
+    i32.const {KEY_BUF}
+    local.get $map_ptr
+    local.get $map_len
+    call $copy
+    i32.const {KEY_BUF}
+    local.get $map_len
+    i32.add
+    i32.const 0
+    i32.store8
+    i32.const {KEY_BUF}
+    local.get $map_len
+    i32.add
+    i32.const 1
+    i32.add
+    local.get $kptr
+    local.get $klen
+    call $copy
+    local.get $total
+  )
+"#
+        ));
+    }
+    if typestate {
+        out.push_str(&format!(
+            r#"  (func $state_check (param $expected_ptr i32) (param $expected_len i32) (param $initial_ptr i32) (param $initial_len i32)
+    (local $ret i32) (local $ptr i32) (local $len i32) (local $i i32)
+    i32.const {state_key_ptr}
+    i32.const {state_key_len}
+    i32.const {READ_BUF}
+    i32.const {READ_BUF_CAP}
+    call $storage_read
+    local.tee $ret
+    i32.const 0
+    i32.lt_s
+    if
+      unreachable
+    end
+    local.get $ret
+    i32.eqz
+    if
+      local.get $initial_ptr
+      local.set $ptr
+      local.get $initial_len
+      local.set $len
+    else
+      i32.const {READ_BUF}
+      local.set $ptr
+      local.get $ret
+      local.set $len
+    end
+    local.get $len
+    local.get $expected_len
+    i32.ne
+    if
+      unreachable
+    end
+    i32.const 0
+    local.set $i
+    block $done
+      loop $loop
+        local.get $i
+        local.get $len
+        i32.ge_u
+        br_if $done
+        local.get $ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        local.get $expected_ptr
+        local.get $i
+        i32.add
+        i32.load8_u
+        i32.ne
+        if
+          unreachable
+        end
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+  )
+  (func $state_set (param $ptr i32) (param $len i32)
+    i32.const {state_key_ptr}
+    i32.const {state_key_len}
+    local.get $ptr
+    local.get $len
+    call $storage_write
+    if
+      unreachable
+    end
+  )
+"#
+        ));
+    }
     if take {
         out.push_str(&format!(
             r#"  (func $storage_take (param $dst i32) (param $key_ptr i32) (param $key_len i32) (param $amount_slot i32)
@@ -2050,6 +2344,13 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     fn simulate(contract: &CoreContract) -> Result<crate::wasm::SimulationResult, String> {
+        simulate_with_storage(contract, &BTreeMap::new())
+    }
+
+    fn simulate_with_storage(
+        contract: &CoreContract,
+        initial_storage: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<crate::wasm::SimulationResult, String> {
         let module = compile_core_contract(contract)?;
         let validation = crate::validation::validate_wasm_against_profile(
             &module.wasm_bytes,
@@ -2059,7 +2360,12 @@ mod tests {
         assert_eq!(validation.status, "pass", "{:?}", validation.errors);
         let runtime = WasmRuntime::new(&Config::default()).map_err(|error| error.to_string())?;
         runtime
-            .simulate(&module.wasm_bytes, serde_json::json!({}), 1_000_000)
+            .simulate_with_storage(
+                &module.wasm_bytes,
+                serde_json::json!({}),
+                1_000_000,
+                initial_storage,
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -2414,6 +2720,232 @@ mod tests {
         expected.extend_from_slice(&3u32.to_le_bytes());
         expected.extend_from_slice(&[0, 1, 255]);
         assert_eq!(event_data(&result, 0), expected);
+    }
+
+    #[test]
+    fn typestate_guard_and_next_state_persist_through_storage() {
+        let mut contract = CoreContract::new("Machine")
+            .with_states(&["Open", "Released"])
+            .with_handler(Handler {
+                name: "main".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![],
+                in_state: Some("Open".to_string()),
+                next_state: Some("Released".to_string()),
+                params: vec![],
+                body: vec![Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![Operand::Lit(Literal::UInt(7))],
+                }],
+                sends: vec![],
+            });
+        assert_eq!(
+            compile_core_contract(&contract).unwrap().imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string(),
+                "env.baals_emit_event".to_string(),
+            ]
+        );
+
+        let first = simulate(&contract).unwrap();
+        assert_eq!(first.output["result"].as_i64(), Some(7));
+        assert_eq!(
+            first.env_storage.get(TYPESTATE_KEY).map(Vec::as_slice),
+            Some(b"Released".as_slice())
+        );
+
+        // A second call sees the persisted Released state and fails the Open guard.
+        assert!(simulate_with_storage(&contract, &first.env_storage).is_err());
+
+        // Changing the initial state to Released makes the first call fail too.
+        contract.initial_state = Some("Released".to_string());
+        assert!(simulate(&contract).is_err());
+
+        // Undeclared initial/next transitions trap instead of persisting bad state.
+        let mut undeclared_next = contract.clone();
+        undeclared_next.initial_state = None;
+        undeclared_next.handlers[0].next_state = Some("Missing".to_string());
+        assert!(simulate(&undeclared_next).is_err());
+
+        let undeclared_in = CoreContract::new("Machine")
+            .with_states(&[])
+            .with_handler(Handler {
+                name: "main".to_string(),
+                by: CallerSpec::Anyone,
+                uses: vec![],
+                in_state: Some("Open".to_string()),
+                next_state: None,
+                params: vec![],
+                body: vec![],
+                sends: vec![],
+            });
+        assert!(simulate(&undeclared_in).is_err());
+    }
+
+    #[test]
+    fn set_state_updates_persisted_state_and_refuses_unknown_states() {
+        let contract = CoreContract::new("Machine")
+            .with_states(&["Open", "Closed"])
+            .with_handler(handler(vec![Stmt::SetState {
+                state: "Closed".to_string(),
+            }]));
+        let result = simulate(&contract).unwrap();
+        assert_eq!(
+            result.env_storage.get(TYPESTATE_KEY).map(Vec::as_slice),
+            Some(b"Closed".as_slice())
+        );
+
+        let unknown = CoreContract::new("Machine")
+            .with_states(&["Open", "Closed"])
+            .with_handler(handler(vec![Stmt::SetState {
+                state: "Missing".to_string(),
+            }]));
+        assert!(simulate(&unknown).is_err());
+
+        // Declared SetState followed by an undeclared next_state traps and
+        // does not report success.
+        let mut override_next = contract.clone();
+        override_next.handlers[0].next_state = Some("Missing".to_string());
+        assert!(simulate(&override_next).is_err());
+    }
+
+    #[test]
+    fn typed_storage_map_keys_roundtrip_uint_bool_and_bytes() {
+        let uint128 = || CoreType::UInt { bits: 128 };
+        let contract = CoreContract::new("Test")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_storage(vec![
+                StorageField {
+                    name: "balances".to_string(),
+                    ty: CoreType::Map {
+                        key: Box::new(uint128()),
+                        value: Box::new(CoreType::Asset("Coin".to_string())),
+                        max_entries: None,
+                    },
+                },
+                StorageField {
+                    name: "flags".to_string(),
+                    ty: CoreType::Map {
+                        key: Box::new(CoreType::Bool),
+                        value: Box::new(CoreType::Bool),
+                        max_entries: None,
+                    },
+                },
+                StorageField {
+                    name: "blobs".to_string(),
+                    ty: CoreType::Map {
+                        key: Box::new(CoreType::Bytes),
+                        value: Box::new(CoreType::Bytes),
+                        max_entries: None,
+                    },
+                },
+            ])
+            .with_handler(handler(vec![
+                constant(0, Literal::UInt(10)),
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: Operand::Lit(Literal::UInt(42)),
+                    value: var(0),
+                },
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: Operand::Lit(Literal::UInt(42)),
+                        amount: Operand::Lit(Literal::UInt(4)),
+                    },
+                },
+                Stmt::PutStorage {
+                    map: "flags".to_string(),
+                    key: Operand::Lit(Literal::Bool(true)),
+                    value: Operand::Lit(Literal::Bool(true)),
+                },
+                Stmt::Bind {
+                    result: ValueId(2),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "flags".to_string(),
+                        key: Operand::Lit(Literal::Bool(true)),
+                    },
+                },
+                Stmt::PutStorage {
+                    map: "blobs".to_string(),
+                    key: Operand::Lit(Literal::Bytes(vec![0xde, 0xad])),
+                    value: Operand::Lit(Literal::Bytes(vec![1, 2, 3])),
+                },
+                Stmt::Bind {
+                    result: ValueId(3),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "blobs".to_string(),
+                        key: Operand::Lit(Literal::Bytes(vec![0xde, 0xad])),
+                    },
+                },
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(1), var(2), var(3)],
+                },
+            ]));
+        let module = compile_core_contract(&contract).unwrap();
+        assert_eq!(
+            module.imports,
+            vec![
+                "env.baals_storage_read".to_string(),
+                "env.baals_storage_write".to_string(),
+                "env.baals_storage_remove".to_string(),
+                "env.baals_emit_event".to_string(),
+            ]
+        );
+        let result = simulate(&contract).unwrap();
+        let mut balances_key = b"balances\0".to_vec();
+        balances_key.extend_from_slice(&42u128.to_le_bytes());
+        assert_eq!(
+            result.env_storage.get(&balances_key).map(Vec::as_slice),
+            Some(&6u128.to_le_bytes()[..])
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"flags\0\x01".as_slice())
+                .map(Vec::as_slice),
+            Some(&[1u8][..])
+        );
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"blobs\0\xde\xad".as_slice())
+                .map(Vec::as_slice),
+            Some(&[1u8, 2, 3][..])
+        );
+        let data = event_data(&result, 0);
+        assert_eq!(data[0], TAG_UINT as u8);
+        assert_eq!(u128::from_le_bytes(data[1..17].try_into().unwrap()), 4u128);
+        assert_eq!(&data[17..19], &[TAG_BOOL as u8, 1]);
+        assert_eq!(data[19], TAG_BYTES as u8);
+        assert_eq!(&data[20..24], &3u32.to_le_bytes());
+        assert_eq!(&data[24..27], &[1u8, 2, 3]);
+
+        let mismatch = contract_with(
+            vec![StorageField {
+                name: "nums".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(uint128()),
+                    value: Box::new(uint128()),
+                    max_entries: None,
+                },
+            }],
+            vec![Stmt::PutStorage {
+                map: "nums".to_string(),
+                key: Operand::Lit(Literal::Text("not-a-uint".to_string())),
+                value: Operand::Lit(Literal::UInt(1)),
+            }],
+        );
+        assert!(simulate(&mismatch).is_err());
     }
 
     #[test]
@@ -3093,12 +3625,6 @@ mod tests {
             .unwrap_err()
             .contains("only supports handler guards"));
 
-        let mut stateful = base();
-        stateful.handlers[0].in_state = Some("Open".to_string());
-        assert!(compile_core_contract(&stateful)
-            .unwrap_err()
-            .contains("typestate"));
-
         let mut sending = base();
         sending.handlers[0].sends.push(SendMessage {
             route: "ping".to_string(),
@@ -3111,13 +3637,6 @@ mod tests {
         assert!(compile_core_contract(&sending)
             .unwrap_err()
             .contains("queued outgoing sends"));
-
-        let set_state = CoreContract::new("Test").with_handler(handler(vec![Stmt::SetState {
-            state: "Closed".to_string(),
-        }]));
-        assert!(compile_core_contract(&set_state)
-            .unwrap_err()
-            .contains("SetState"));
 
         let mint = contract_with(
             vec![],
@@ -3144,19 +3663,19 @@ mod tests {
                 .contains(needle));
         }
 
-        let non_text_key = CoreContract::new("Test")
+        let unsupported_key = CoreContract::new("Test")
             .with_storage(vec![StorageField {
                 name: "storage".to_string(),
                 ty: CoreType::Map {
-                    key: Box::new(CoreType::UInt { bits: 128 }),
+                    key: Box::new(CoreType::Int { bits: 128 }),
                     value: Box::new(CoreType::UInt { bits: 128 }),
                     max_entries: None,
                 },
             }])
             .with_handler(handler(vec![]));
-        assert!(compile_core_contract(&non_text_key)
+        assert!(compile_core_contract(&unsupported_key)
             .unwrap_err()
-            .contains("text-keyed storage maps"));
+            .contains("does not support storage key type"));
 
         let bounded = CoreContract::new("Test")
             .with_storage(vec![StorageField {
