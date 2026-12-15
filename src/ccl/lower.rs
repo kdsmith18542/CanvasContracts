@@ -428,6 +428,39 @@ impl LowerCtx<'_> {
                         self.handler.name
                     ));
                 }
+                let simple_bind = match expr {
+                    Expr::UInt(value) => Some(ExprKind::Const {
+                        value: Literal::UInt(*value),
+                    }),
+                    Expr::Int(value) => Some(ExprKind::Const {
+                        value: Literal::Int(*value),
+                    }),
+                    Expr::Bool(value) => Some(ExprKind::Const {
+                        value: Literal::Bool(*value),
+                    }),
+                    Expr::Text(value) => Some(ExprKind::Const {
+                        value: Literal::Text(value.clone()),
+                    }),
+                    Expr::Bytes(value) => Some(ExprKind::Const {
+                        value: Literal::Bytes(value.clone()),
+                    }),
+                    Expr::Ident(name) => self
+                        .params
+                        .get(name)
+                        .copied()
+                        .map(|index| ExprKind::Param { index }),
+                    _ => None,
+                };
+                if let Some(expr_kind) = simple_bind {
+                    let id = self.fresh();
+                    self.statements.push(CoreStmt::Bind {
+                        result: id,
+                        linear: false,
+                        expr: expr_kind,
+                    });
+                    self.locals.insert(name.clone(), Operand::Var(id));
+                    return Ok(());
+                }
                 let live_before: BTreeSet<ValueId> = self.linear_live.keys().copied().collect();
                 let operand = self.lower_expr(expr)?;
                 if let Operand::Var(id) = &operand {
@@ -817,6 +850,41 @@ impl LowerCtx<'_> {
                     id,
                     LinearEntry {
                         name: format!("{target}.take(...)"),
+                        asset,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            "take_all" => {
+                let asset = self.map_asset(target)?;
+                self.require_read_or_write(target)?;
+                if args.len() != 1 {
+                    return self.error(format!(
+                        "handler `{}`: `{target}.take_all` expects 1 argument (key)",
+                        self.handler.name
+                    ));
+                }
+                let key = self.lower_expr(&args[0])?;
+                self.consume(&key)?;
+                let current = self.bind(
+                    false,
+                    ExprKind::StorageGet {
+                        map: target.to_string(),
+                        key: key.clone(),
+                    },
+                );
+                let id = self.bind(
+                    true,
+                    ExprKind::StorageTake {
+                        map: target.to_string(),
+                        key,
+                        amount: Operand::Var(current),
+                    },
+                );
+                self.linear_live.insert(
+                    id,
+                    LinearEntry {
+                        name: format!("{target}.take_all(...)"),
                         asset,
                     },
                 );

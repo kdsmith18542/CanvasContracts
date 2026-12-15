@@ -127,6 +127,7 @@ canvas-contracts nodepack lock --input tests/fixtures/storage_rw.json
 canvas-contracts ccl migrate --input tests/fixtures/storage_rw.json --out storage_rw.ccl
 canvas-contracts ccl format --input storage_rw.ccl
 canvas-contracts ccl compile --input storage_rw.ccl --out storage_rw.wasm --check --json
+canvas-contracts simulate --contract storage_rw.wasm --method main --arg '"key"' --json
 canvas-contracts release manifest --version 0.1.0 --out dist/release.json --file dist/canvas-contracts --file dist/README.md
 canvas-contracts release sign --manifest dist/release.json --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
 canvas-contracts release verify --manifest dist/release.json --trusted-signers keys/signer.json
@@ -282,20 +283,24 @@ signatures never satisfy `--trusted-signers`.
 - **CoreIR WASM back end**: `src/core/wasm_backend.rs` compiles the lowerable
   CoreIR subset to deterministic `baals-wasm-v1` WASM (WAT via `wat::parse_str`):
   one or more uniquely named handlers (`memory` reserved), `by anyone`, no
-  sends; handler params `uint`/`bool`/`text`/`address`/`bytes`; storage maps
-  with `text`/`address` (UTF-8), `bytes` (raw), `u128` (16-byte LE) or `bool`
-  (one byte) keys and `u128 | asset | text | address | bool | bytes` values (no
-  `max_entries`); handler typestate (`states`/`initial_state`/`in_state`/
+  sends; handler params `uint`/`int`/`bool`/`text`/`address`/`bytes`; storage
+  maps with `text`/`address` (UTF-8), `bytes` (raw), `u128`/`int` (16-byte LE;
+  `int` keys two's complement) or `bool` (one byte) keys and `u128 | asset |
+  int | text | address | bool | bytes | unit` values (no `max_entries`);
+  signed `int` helpers (`$i128_add`/`sub`/`mul`/`divrem`/`cmp`) check i128
+  overflow/underflow/div-by-zero/`MIN op -1`; unit values have tag 0 and only
+  support equality; handler typestate (`states`/`initial_state`/`in_state`/
   `next_state`/`SetState`) persisted under the reserved NUL-prefixed key
   `b"\0canvas.typestate"` with wrong/undeclared states trapping; constants,
-  `Param` binds, checked u128 binops, `Compare` (equality across supported
-  types, ordering on matching uint/text), `And`/`Or`/`Not`, `CallerAddress`/
+  `Param` binds, checked u128 and signed i128 binops, `Compare` (equality
+  across supported types, ordering on matching uint/int/text, unit equality),
+  `And`/`Or`/`Not`, `CallerAddress`/
   `ContractId`/`BlockHeight`/`Now`, `HashSha256`, `StorageGet`, `StorageTake`,
   `AssetMerge` and linear binds, `PutStorage`, `Emit`, `Revert`, run-time `If`.
   Each handler is exported under its CoreIR name with BaaLS's
   `(args_ptr, args_len) -> i32` ABI; arguments are bincode `Vec<Vec<u8>>`
   (u64 LE count, then u64 LE length + raw bytes per arg) with canonical per-param
-  bytes: 16-byte LE uint, 1-byte bool (0/1), raw UTF-8 text/address, raw bytes.
+  bytes: 16-byte LE uint/int, 1-byte bool (0/1), raw UTF-8 text/address, raw bytes.
   The decoder traps on wrong arity, wrong width, non-0/1 bools, trailing bytes,
   overflow or args overlapping static data, and copies text/bytes payloads out
   of the argument buffer before the handler runs. A single parameterless `main`
@@ -318,6 +323,11 @@ signatures never satisfy `--trusted-signers`.
   address reads hex-encode the 32 host bytes to 64 chars. Unsupported forms are
   refused with reasons; artifact build does not fall back to legacy WASM once
   CoreIR lowering succeeds.
+- **CCL binds and `take_all`**: `let` of a literal or parameter lowers to an
+  explicit CoreIR `Bind` (`Const`/`Param`) and `core_to_text` round-trips it
+  (negative `int` literals included); `map.take_all(key)` is sugar lowering to
+  `StorageGet` + linear `StorageTake` (prints back as the equivalent
+  `get`+`take`, so CoreIR round-trips exactly).
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`
@@ -396,11 +406,13 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   (`DormancyOracle`). Graphs that lower only to CoreIR forms the WASM back end
   refuses (e.g. `CallContract`/`TransferValue` queued sends, since
   `baals-wasm-v1` has no send/transfer host function; `AssetMint`,
-  non-`anyone` guards, `max_entries`, unsupported parameter types, int
-  keys/values and unit/int literals are also refused) fail artifact build with
-  a back-end reason. Handler parameters and multiple handlers are supported by
-  the CoreIR WASM backend and `ccl compile`. `core_cli` is not embedded in the artifact bundle or the
-  `canvas-contracts` binary; release archives must ship `core_cli(.exe)`
+  non-`anyone` guards, `max_entries`, unsupported parameter types and
+  decimal keys/values are also refused) fail artifact build with a back-end
+  reason. Handler parameters and multiple handlers are supported by the CoreIR
+  WASM backend and `ccl compile`; `int`/`unit` values, literals, keys,
+  parameters and signed arithmetic are supported too. `core_cli` is not
+  embedded in the artifact bundle or the `canvas-contracts` binary; release
+  archives must ship `core_cli(.exe)`
   alongside `canvas-contracts` (or set `CANVAS_LEAN_CORE_CLI`). Legacy
   `GraphExecutor` still refuses `CallContract`/`TransferValue` locally and
   falls back for environment nodes.

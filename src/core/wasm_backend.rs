@@ -78,8 +78,10 @@ const SLOT_BASE: u32 = 0x1A800;
 const SLOT_SIZE: u32 = 24;
 const MAX_MEMORY_BYTES: u32 = 16 * 65_536;
 
+const TAG_UNIT: i32 = 0;
 const TAG_BOOL: i32 = 1;
 const TAG_UINT: i32 = 2;
+const TAG_INT: i32 = 3;
 const TAG_TEXT: i32 = 4;
 const TAG_BYTES: i32 = 5;
 
@@ -87,6 +89,13 @@ const KEY_TEXT: i32 = 0;
 const KEY_BYTES: i32 = 1;
 const KEY_UINT: i32 = 2;
 const KEY_BOOL: i32 = 3;
+const KEY_INT: i32 = 4;
+
+/// Fixed scratch slots used by the signed i128 helpers (below the fixed
+/// read/key/event buffers and above the host/temp slots).
+const I128_TMP_A: u32 = 0x280;
+const I128_TMP_B: u32 = 0x298;
+const I128_TMP_R: u32 = 0x2B0;
 
 /// Reserved storage key holding the contract's current typestate (UTF-8 state
 /// name). It starts with NUL, while ordinary map keys are `<map name> 0x00 ...`.
@@ -213,6 +222,7 @@ fn param_type_supported(ty: &CoreType) -> bool {
     matches!(
         ty,
         CoreType::UInt { .. }
+            | CoreType::Int { .. }
             | CoreType::Bool
             | CoreType::Text
             | CoreType::Bytes
@@ -236,6 +246,8 @@ struct Backend<'a> {
     typed_keys_used: bool,
     compare_used: bool,
     take_used: bool,
+    int_used: bool,
+    unit_used: bool,
     typestate_used: bool,
     state_key_ptr: u32,
     state_key_len: u32,
@@ -262,6 +274,8 @@ impl<'a> Backend<'a> {
             typed_keys_used: false,
             compare_used: false,
             take_used: false,
+            int_used: false,
+            unit_used: false,
             typestate_used: false,
             state_key_ptr: 0,
             state_key_len: 0,
@@ -348,11 +362,11 @@ impl<'a> Backend<'a> {
                 bytes[16..20].copy_from_slice(&TAG_BYTES.to_le_bytes());
             }
             Literal::Unit => {
-                return self.error("CoreIR WASM back end does not support unit literals yet")
+                bytes[16..20].copy_from_slice(&TAG_UNIT.to_le_bytes());
             }
-            Literal::Int(_) => {
-                return self
-                    .error("CoreIR WASM back end does not support signed integer literals yet")
+            Literal::Int(value) => {
+                bytes[0..16].copy_from_slice(&value.to_le_bytes());
+                bytes[16..20].copy_from_slice(&TAG_INT.to_le_bytes());
             }
         }
         let addr = self.alloc_static(SLOT_SIZE, 8)?;
@@ -410,6 +424,10 @@ impl<'a> Backend<'a> {
                 CoreType::Bytes => KEY_BYTES,
                 CoreType::UInt { .. } => KEY_UINT,
                 CoreType::Bool => KEY_BOOL,
+                CoreType::Int { .. } => {
+                    self.int_used = true;
+                    KEY_INT
+                }
                 other => {
                     return self.error(format!(
                     "CoreIR WASM back end does not support storage key type {other:?} (field `{}`)",
@@ -422,9 +440,17 @@ impl<'a> Backend<'a> {
             }
             let (ty_code, is_amount) = match value.as_ref() {
                 CoreType::UInt { .. } | CoreType::Asset(_) => (TAG_UINT, true),
+                CoreType::Int { .. } => {
+                    self.int_used = true;
+                    (TAG_INT, false)
+                }
                 CoreType::Text | CoreType::Address { .. } => (TAG_TEXT, false),
                 CoreType::Bool => (TAG_BOOL, false),
                 CoreType::Bytes => (TAG_BYTES, false),
+                CoreType::Unit => {
+                    self.unit_used = true;
+                    (TAG_UNIT, false)
+                }
                 other => {
                     return self.error(format!(
                         "CoreIR WASM back end does not support storage value type {other:?} (field `{}`)",
@@ -457,6 +483,9 @@ impl<'a> Backend<'a> {
                         "CoreIR WASM back end does not support handler parameter type {:?} (parameter `{}`)",
                         param.ty, param.name
                     ));
+                }
+                if matches!(param.ty, CoreType::Int { .. }) {
+                    self.int_used = true;
                 }
                 param_slots.push(self.alloc_static(SLOT_SIZE, 8)?);
             }
@@ -580,6 +609,12 @@ impl<'a> Backend<'a> {
     fn scan_expr(&mut self, expr: &ExprKind) -> Result<(), String> {
         match expr {
             ExprKind::Const { value } => {
+                if matches!(value, Literal::Int(_)) {
+                    self.int_used = true;
+                }
+                if matches!(value, Literal::Unit) {
+                    self.unit_used = true;
+                }
                 self.intern_literal(value)?;
                 Ok(())
             }
@@ -745,6 +780,8 @@ impl<'a> Backend<'a> {
             self.typed_keys_used,
             self.compare_used,
             self.take_used,
+            self.int_used,
+            self.unit_used,
             self.typestate_used,
             self.state_key_ptr,
             self.state_key_len,
@@ -875,10 +912,16 @@ impl<'a> Backend<'a> {
         });
         if let Some(operand) = result_operand {
             let addr = self.operand_addr(&operand)?;
-            out.push_str(&format!(
-                "    (if (result i64)\n      (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n      (then (i64.load (i32.const {})))\n      (else\n        (if (result i64)\n          (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n          (then (i64.load (i32.const {})))\n          (else (i64.const 0)))))\n",
-                addr, TAG_UINT, addr, addr, TAG_BOOL, addr
-            ));
+            if self.int_used {
+                out.push_str(&format!(
+                    "    (if (result i64)\n      (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_UINT}))\n      (then (i64.load (i32.const {addr})))\n      (else\n        (if (result i64)\n          (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_BOOL}))\n          (then (i64.load (i32.const {addr})))\n          (else\n            (if (result i64)\n              (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_INT}))\n              (then (i64.load (i32.const {addr})))\n              (else (i64.const 0)))))))\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    (if (result i64)\n      (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n      (then (i64.load (i32.const {})))\n      (else\n        (if (result i64)\n          (i32.eq (i32.load offset=16 (i32.const {})) (i32.const {}))\n          (then (i64.load (i32.const {})))\n          (else (i64.const 0)))))\n",
+                    addr, TAG_UINT, addr, addr, TAG_BOOL, addr
+                ));
+            }
         } else {
             out.push_str("    i64.const 0\n");
         }
@@ -905,9 +948,14 @@ impl<'a> Backend<'a> {
                 "{pad}local.get $arg_ptr\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.get $args_end\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}i32.load offset=4\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}i32.load\n{pad}local.set $arg_len\n{pad}local.get $arg_ptr\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.set $t1\n{pad}local.get $t1\n{pad}local.get $arg_len\n{pad}i32.add\n{pad}local.tee $arg_ptr\n{pad}local.get $t1\n{pad}i32.lt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}local.get $arg_ptr\n{pad}local.get $args_end\n{pad}i32.gt_u\n{pad}if\n{pad}  unreachable\n{pad}end\n"
             ));
             match &param.ty {
-                CoreType::UInt { .. } => {
+                CoreType::UInt { .. } | CoreType::Int { .. } => {
+                    let tag = if matches!(&param.ty, CoreType::Int { .. }) {
+                        TAG_INT
+                    } else {
+                        TAG_UINT
+                    };
                     out.push_str(&format!(
-                        "{pad}local.get $arg_len\n{pad}i32.const 16\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {slot}\n{pad}local.get $t1\n{pad}i32.const 16\n{pad}call $copy\n{pad}i32.const {slot}\n{pad}i32.const {TAG_UINT}\n{pad}i32.store offset=16\n"
+                        "{pad}local.get $arg_len\n{pad}i32.const 16\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n{pad}i32.const {slot}\n{pad}local.get $t1\n{pad}i32.const 16\n{pad}call $copy\n{pad}i32.const {slot}\n{pad}i32.const {tag}\n{pad}i32.store offset=16\n"
                     ));
                 }
                 CoreType::Bool => {
@@ -1091,14 +1139,39 @@ impl<'a> Backend<'a> {
                     super::BinaryOp::Div => "$u128_divrem",
                     super::BinaryOp::Rem => "$u128_divrem",
                 };
-                out.push_str(&format!(
-                    "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n"
-                ));
-                if matches!(op, super::BinaryOp::Div | super::BinaryOp::Rem) {
-                    let want_rem = i32::from(matches!(op, super::BinaryOp::Rem));
-                    out.push_str(&format!("{pad}i32.const {want_rem}\n"));
+                let int_helper = match op {
+                    super::BinaryOp::Add => "$i128_add",
+                    super::BinaryOp::Sub => "$i128_sub",
+                    super::BinaryOp::Mul => "$i128_mul",
+                    super::BinaryOp::Div => "$i128_divrem",
+                    super::BinaryOp::Rem => "$i128_divrem",
+                };
+                if self.int_used {
+                    out.push_str(&format!(
+                        "{pad}i32.const {a}\n{pad}i32.load offset=16\n{pad}i32.const {TAG_INT}\n{pad}i32.eq\n{pad}if\n{pad}  i32.const {dest}\n{pad}  i32.const {a}\n{pad}  i32.const {b}\n"
+                    ));
+                    if matches!(op, super::BinaryOp::Div | super::BinaryOp::Rem) {
+                        let want_rem = i32::from(matches!(op, super::BinaryOp::Rem));
+                        out.push_str(&format!("{pad}  i32.const {want_rem}\n"));
+                    }
+                    out.push_str(&format!(
+                        "{pad}  call {int_helper}\n{pad}else\n{pad}  i32.const {dest}\n{pad}  i32.const {a}\n{pad}  i32.const {b}\n"
+                    ));
+                    if matches!(op, super::BinaryOp::Div | super::BinaryOp::Rem) {
+                        let want_rem = i32::from(matches!(op, super::BinaryOp::Rem));
+                        out.push_str(&format!("{pad}  i32.const {want_rem}\n"));
+                    }
+                    out.push_str(&format!("{pad}  call {helper}\n{pad}end\n"));
+                } else {
+                    out.push_str(&format!(
+                        "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n"
+                    ));
+                    if matches!(op, super::BinaryOp::Div | super::BinaryOp::Rem) {
+                        let want_rem = i32::from(matches!(op, super::BinaryOp::Rem));
+                        out.push_str(&format!("{pad}i32.const {want_rem}\n"));
+                    }
+                    out.push_str(&format!("{pad}call {helper}\n"));
                 }
-                out.push_str(&format!("{pad}call {helper}\n"));
             }
             ExprKind::And { left, right } | ExprKind::Or { left, right } => {
                 let a = self.operand_addr(left)?;
@@ -1218,11 +1291,14 @@ fn align_up(value: u32, align: u32) -> u32 {
     (value + align - 1) & !(align - 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wat_helpers(
     storage: bool,
     typed_keys: bool,
     compare: bool,
     take: bool,
+    int_used: bool,
+    unit_used: bool,
     typestate: bool,
     state_key_ptr: u32,
     state_key_len: u32,
@@ -1375,6 +1451,418 @@ fn wat_helpers(
   )
 "#
     ));
+    if int_used {
+        out.push_str(&format!(
+            r#"  (func $check_int (param $p i32)
+    local.get $p
+    i32.load offset=16
+    i32.const {TAG_INT}
+    i32.ne
+    if
+      unreachable
+    end
+  )
+  (func $i128_cmp (param $a i32) (param $b i32) (result i32)
+    local.get $a
+    i64.load offset=8
+    local.get $b
+    i64.load offset=8
+    i64.gt_s
+    if
+      i32.const 1
+      return
+    end
+    local.get $a
+    i64.load offset=8
+    local.get $b
+    i64.load offset=8
+    i64.lt_s
+    if
+      i32.const -1
+      return
+    end
+    local.get $a
+    i64.load
+    local.get $b
+    i64.load
+    i64.gt_u
+    if
+      i32.const 1
+      return
+    end
+    local.get $a
+    i64.load
+    local.get $b
+    i64.load
+    i64.lt_u
+    if
+      i32.const -1
+      return
+    end
+    i32.const 0
+  )
+  (func $i128_to_mag (param $dst i32) (param $src i32) (param $neg i32)
+    (local $lo i64) (local $hi i64) (local $borrow i32)
+    local.get $src
+    call $check_int
+    local.get $src
+    i64.load
+    local.set $lo
+    local.get $src
+    i64.load offset=8
+    local.set $hi
+    local.get $neg
+    if
+      local.get $lo
+      i64.eqz
+      i32.eqz
+      local.set $borrow
+      i64.const 0
+      local.get $lo
+      i64.sub
+      local.set $lo
+      i64.const 0
+      local.get $hi
+      i64.sub
+      local.get $borrow
+      i64.extend_i32_u
+      i64.sub
+      local.set $hi
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const {TAG_UINT}
+    i32.store offset=16
+  )
+  (func $i128_fits_mag (param $mag i32) (param $neg i32)
+    (local $lo i64) (local $hi i64)
+    local.get $mag
+    i64.load
+    local.set $lo
+    local.get $mag
+    i64.load offset=8
+    local.set $hi
+    local.get $neg
+    if
+      local.get $hi
+      i64.const -9223372036854775808
+      i64.gt_u
+      if
+        unreachable
+      end
+      local.get $hi
+      i64.const -9223372036854775808
+      i64.eq
+      local.get $lo
+      i64.const 0
+      i64.ne
+      i32.and
+      if
+        unreachable
+      end
+    else
+      local.get $hi
+      i64.const 0
+      i64.lt_s
+      if
+        unreachable
+      end
+    end
+  )
+  (func $i128_store (param $dst i32) (param $mag i32) (param $neg i32)
+    (local $lo i64) (local $hi i64) (local $borrow i32)
+    local.get $mag
+    i64.load
+    local.set $lo
+    local.get $mag
+    i64.load offset=8
+    local.set $hi
+    local.get $neg
+    if
+      local.get $lo
+      i64.eqz
+      i32.eqz
+      local.set $borrow
+      i64.const 0
+      local.get $lo
+      i64.sub
+      local.set $lo
+      i64.const 0
+      local.get $hi
+      i64.sub
+      local.get $borrow
+      i64.extend_i32_u
+      i64.sub
+      local.set $hi
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const {TAG_INT}
+    i32.store offset=16
+  )
+  (func $i128_add (param $dst i32) (param $a i32) (param $b i32)
+    (local $alo i64) (local $ahi i64) (local $blo i64) (local $bhi i64)
+    (local $lo i64) (local $hi i64) (local $carry i32)
+    local.get $a
+    call $check_int
+    local.get $b
+    call $check_int
+    local.get $a
+    i64.load
+    local.set $alo
+    local.get $a
+    i64.load offset=8
+    local.set $ahi
+    local.get $b
+    i64.load
+    local.set $blo
+    local.get $b
+    i64.load offset=8
+    local.set $bhi
+    local.get $alo
+    local.get $blo
+    i64.add
+    local.tee $lo
+    local.get $alo
+    i64.lt_u
+    local.set $carry
+    local.get $ahi
+    local.get $bhi
+    i64.add
+    local.get $carry
+    i64.extend_i32_u
+    i64.add
+    local.set $hi
+    local.get $ahi
+    local.get $hi
+    i64.xor
+    local.get $bhi
+    local.get $hi
+    i64.xor
+    i64.and
+    i64.const 0
+    i64.lt_s
+    if
+      unreachable
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const {TAG_INT}
+    i32.store offset=16
+  )
+  (func $i128_sub (param $dst i32) (param $a i32) (param $b i32)
+    (local $alo i64) (local $ahi i64) (local $blo i64) (local $bhi i64)
+    (local $lo i64) (local $hi i64) (local $borrow i32)
+    local.get $a
+    call $check_int
+    local.get $b
+    call $check_int
+    local.get $a
+    i64.load
+    local.set $alo
+    local.get $a
+    i64.load offset=8
+    local.set $ahi
+    local.get $b
+    i64.load
+    local.set $blo
+    local.get $b
+    i64.load offset=8
+    local.set $bhi
+    local.get $alo
+    local.get $blo
+    i64.sub
+    local.set $lo
+    local.get $alo
+    local.get $blo
+    i64.lt_u
+    local.set $borrow
+    local.get $ahi
+    local.get $bhi
+    i64.sub
+    local.get $borrow
+    i64.extend_i32_u
+    i64.sub
+    local.set $hi
+    local.get $ahi
+    local.get $bhi
+    i64.xor
+    local.get $ahi
+    local.get $hi
+    i64.xor
+    i64.and
+    i64.const 0
+    i64.lt_s
+    if
+      unreachable
+    end
+    local.get $dst
+    local.get $lo
+    i64.store
+    local.get $dst
+    local.get $hi
+    i64.store offset=8
+    local.get $dst
+    i32.const {TAG_INT}
+    i32.store offset=16
+  )
+  (func $i128_mul (param $dst i32) (param $a i32) (param $b i32)
+    (local $sa i32) (local $sb i32) (local $neg i32)
+    local.get $a
+    call $check_int
+    local.get $b
+    call $check_int
+    local.get $a
+    i64.load offset=8
+    i64.const 0
+    i64.lt_s
+    local.set $sa
+    local.get $b
+    i64.load offset=8
+    i64.const 0
+    i64.lt_s
+    local.set $sb
+    local.get $sa
+    local.get $sb
+    i32.xor
+    local.set $neg
+    i32.const {I128_TMP_A}
+    local.get $a
+    local.get $sa
+    call $i128_to_mag
+    i32.const {I128_TMP_B}
+    local.get $b
+    local.get $sb
+    call $i128_to_mag
+    i32.const {I128_TMP_R}
+    i32.const {I128_TMP_A}
+    i32.const {I128_TMP_B}
+    call $u128_mul
+    i32.const {I128_TMP_R}
+    local.get $neg
+    call $i128_fits_mag
+    local.get $dst
+    i32.const {I128_TMP_R}
+    local.get $neg
+    call $i128_store
+  )
+  (func $i128_divrem (param $dst i32) (param $a i32) (param $b i32) (param $want_rem i32)
+    (local $sa i32) (local $sb i32) (local $neg i32)
+    local.get $a
+    call $check_int
+    local.get $b
+    call $check_int
+    local.get $b
+    i64.load
+    local.get $b
+    i64.load offset=8
+    i64.or
+    i64.eqz
+    if
+      unreachable
+    end
+    local.get $a
+    i64.load
+    i64.const 0
+    i64.eq
+    local.get $a
+    i64.load offset=8
+    i64.const -9223372036854775808
+    i64.eq
+    i32.and
+    local.get $b
+    i64.load
+    i64.const -1
+    i64.eq
+    i32.and
+    local.get $b
+    i64.load offset=8
+    i64.const -1
+    i64.eq
+    i32.and
+    if
+      unreachable
+    end
+    local.get $a
+    i64.load offset=8
+    i64.const 0
+    i64.lt_s
+    local.set $sa
+    local.get $b
+    i64.load offset=8
+    i64.const 0
+    i64.lt_s
+    local.set $sb
+    local.get $want_rem
+    if
+      local.get $sa
+      local.set $neg
+    else
+      local.get $sa
+      local.get $sb
+      i32.xor
+      local.set $neg
+    end
+    i32.const {I128_TMP_A}
+    local.get $a
+    local.get $sa
+    call $i128_to_mag
+    i32.const {I128_TMP_B}
+    local.get $b
+    local.get $sb
+    call $i128_to_mag
+    i32.const {I128_TMP_R}
+    i32.const {I128_TMP_A}
+    i32.const {I128_TMP_B}
+    local.get $want_rem
+    call $u128_divrem
+    i32.const {I128_TMP_R}
+    local.get $neg
+    call $i128_fits_mag
+    local.get $dst
+    i32.const {I128_TMP_R}
+    local.get $neg
+    call $i128_store
+  )
+"#
+        ));
+    }
+    let value_eq_uint_cond = if int_used {
+        format!(
+            "    local.get $ta\n    i32.const {TAG_UINT}\n    i32.eq\n    local.get $ta\n    i32.const {TAG_INT}\n    i32.eq\n    i32.or"
+        )
+    } else {
+        format!("    local.get $ta\n    i32.const {TAG_UINT}\n    i32.eq")
+    };
+    let value_eq_unit_branch = if unit_used {
+        format!(
+            "    local.get $ta\n    i32.const {TAG_UNIT}\n    i32.eq\n    if\n      i32.const 1\n      return\n    end\n"
+        )
+    } else {
+        String::new()
+    };
+    let value_cmp_int_branch = if int_used {
+        format!(
+            "    local.get $ta\n    i32.const {TAG_INT}\n    i32.eq\n    if\n      local.get $a\n      local.get $b\n      call $i128_cmp\n      return\n    end\n"
+        )
+    } else {
+        String::new()
+    };
     if compare {
         out.push_str(&format!(
             r#"  (func $u128_cmp (param $a i32) (param $b i32) (result i32)
@@ -1541,9 +2029,7 @@ fn wat_helpers(
       i64.eq
       return
     end
-    local.get $ta
-    i32.const {TAG_UINT}
-    i32.eq
+{value_eq_uint_cond}
     if
       local.get $a
       local.get $b
@@ -1570,7 +2056,7 @@ fn wat_helpers(
       call $bytes_eq
       return
     end
-    unreachable
+{value_eq_unit_branch}    unreachable
   )
   (func $value_cmp (param $a i32) (param $b i32) (result i32)
     (local $ta i32)
@@ -1593,7 +2079,7 @@ fn wat_helpers(
       call $u128_cmp
       return
     end
-    local.get $ta
+{value_cmp_int_branch}    local.get $ta
     i32.const {TAG_TEXT}
     i32.eq
     if
@@ -2035,6 +2521,20 @@ fn wat_helpers(
 
     // event_append: append tagged value at $slot to event buffer position $pos,
     // returning the new position.
+    let event_wide_tag_cond = if int_used {
+        format!(
+            "    local.get $tag\n    i32.const {TAG_UINT}\n    i32.eq\n    local.get $tag\n    i32.const {TAG_INT}\n    i32.eq\n    i32.or"
+        )
+    } else {
+        format!("    local.get $tag\n    i32.const {TAG_UINT}\n    i32.eq")
+    };
+    let event_unit_branch = if unit_used {
+        format!(
+            "    local.get $tag\n    i32.const {TAG_UNIT}\n    i32.eq\n    if\n      local.get $pos\n      return\n    end\n"
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
         r#"  (func $event_append (param $slot i32) (param $pos i32) (result i32)
     (local $tag i32) (local $len i32) (local $ptr i32)
@@ -2072,9 +2572,7 @@ fn wat_helpers(
       i32.add
       return
     end
-    local.get $tag
-    i32.const {TAG_UINT}
-    i32.eq
+{event_wide_tag_cond}
     if
       local.get $pos
       i32.const 16
@@ -2129,12 +2627,39 @@ fn wat_helpers(
       local.get $tag
       return
     end
-    unreachable
+{event_unit_branch}    unreachable
   )
 "#,
         EVENT_END = EVENT_BUF + EVENT_BUF_CAP
     ));
 
+    let storage_uint_cond = if int_used {
+        format!(
+            "    local.get $ty\n    i32.const {TAG_UINT}\n    i32.eq\n    local.get $ty\n    i32.const {TAG_INT}\n    i32.eq\n    i32.or"
+        )
+    } else {
+        format!("    local.get $ty\n    i32.const {TAG_UINT}\n    i32.eq")
+    };
+    let storage_fixed_tag = if int_used {
+        "local.get $ty".to_string()
+    } else {
+        format!("i32.const {TAG_UINT}")
+    };
+    let storage_unit_get_check = if unit_used {
+        format!(
+            "        local.get $ty\n        i32.const {TAG_UNIT}\n        i32.eq\n        local.get $ret\n        i32.const 0\n        i32.ne\n        i32.and\n        if\n          unreachable\n        end\n"
+        )
+    } else {
+        String::new()
+    };
+    let storage_put_int_open = if int_used {
+        format!(
+            "      local.get $ty\n      i32.const {TAG_INT}\n      i32.eq\n      if\n        local.get $value_ptr\n        i32.load offset=16\n        i32.const {TAG_INT}\n        i32.ne\n        if\n          unreachable\n        end\n        local.get $key_ptr\n        local.get $key_len\n        local.get $value_ptr\n        i32.const 16\n        call $storage_write\n        if\n          unreachable\n        end\n      else\n"
+        )
+    } else {
+        String::new()
+    };
+    let storage_put_int_close = if int_used { "      end\n" } else { "" };
     if storage {
         out.push_str(&format!(
             r#"  (func $storage_get (param $dst i32) (param $key_ptr i32) (param $key_len i32) (param $ty i32)
@@ -2150,9 +2675,7 @@ fn wat_helpers(
     if
       unreachable
     end
-    local.get $ty
-    i32.const {TAG_UINT}
-    i32.eq
+{storage_uint_cond}
     if
       local.get $ret
       i32.eqz
@@ -2180,7 +2703,7 @@ fn wat_helpers(
         i64.store offset=8
       end
       local.get $dst
-      i32.const {TAG_UINT}
+      {storage_fixed_tag}
       i32.store offset=16
     else
       local.get $ty
@@ -2210,7 +2733,7 @@ fn wat_helpers(
         i32.const {TAG_BOOL}
         i32.store offset=16
       else
-        local.get $ret
+{storage_unit_get_check}        local.get $ret
         i32.eqz
         if
           local.get $dst
@@ -2290,7 +2813,7 @@ fn wat_helpers(
           unreachable
         end
       else
-        local.get $value_ptr
+{storage_put_int_open}        local.get $value_ptr
         i32.load offset=16
         local.get $ty
         i32.ne
@@ -2307,7 +2830,7 @@ fn wat_helpers(
         if
           unreachable
         end
-      end
+{storage_put_int_close}      end
     end
   )
 "#
@@ -2350,24 +2873,41 @@ fn wat_helpers(
         local.set $klen
       else
         local.get $kind
-        i32.const {KEY_BYTES}
+        i32.const {KEY_INT}
         i32.eq
         if
           local.get $key_slot
           i32.load offset=16
-          i32.const {TAG_BYTES}
+          i32.const {TAG_INT}
           i32.ne
           if
             unreachable
           end
           local.get $key_slot
-          i32.load
           local.set $kptr
-          local.get $key_slot
-          i32.load offset=4
+          i32.const 16
           local.set $klen
         else
-          unreachable
+          local.get $kind
+          i32.const {KEY_BYTES}
+          i32.eq
+          if
+            local.get $key_slot
+            i32.load offset=16
+            i32.const {TAG_BYTES}
+            i32.ne
+            if
+              unreachable
+            end
+            local.get $key_slot
+            i32.load
+            local.set $kptr
+            local.get $key_slot
+            i32.load offset=4
+            local.set $klen
+          else
+            unreachable
+          end
         end
       end
     end
@@ -4129,6 +4669,344 @@ mod tests {
     }
 
     #[test]
+    fn signed_int_literals_arithmetic_storage_and_events() {
+        let int128 = || CoreType::Int { bits: 128 };
+        let int_contract = |expr: ExprKind| {
+            contract_with(
+                vec![map("storage", int128())],
+                vec![
+                    bind(0, expr),
+                    put("storage", "out", var(0)),
+                    get(1, "storage", "out"),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(1)],
+                    },
+                ],
+            )
+        };
+        let run = |expr: ExprKind| -> Result<(i128, Option<i64>), String> {
+            let result = simulate(&int_contract(expr))?;
+            let stored = result
+                .env_storage
+                .get(b"storage\0out".as_slice())
+                .ok_or_else(|| "missing stored int".to_string())?;
+            if stored.len() != 16 {
+                return Err(format!("stored int has {} bytes", stored.len()));
+            }
+            let value = i128::from_le_bytes(stored.as_slice().try_into().unwrap());
+            Ok((value, result.output["result"].as_i64()))
+        };
+        let lit = |value: i128| Operand::Lit(Literal::Int(value));
+        let op = |op, a, b| ExprKind::CheckedBinOp {
+            op,
+            left: lit(a),
+            right: lit(b),
+        };
+        for (expr, expected) in [
+            (
+                ExprKind::Const {
+                    value: Literal::Int(-5),
+                },
+                -5,
+            ),
+            (op(BinaryOp::Add, -5, 7), 2),
+            (op(BinaryOp::Sub, 3, 10), -7),
+            (op(BinaryOp::Mul, -6, 7), -42),
+            (op(BinaryOp::Div, -7, 2), -3),
+            (op(BinaryOp::Div, 7, -2), -3),
+            (op(BinaryOp::Div, -7, -2), 3),
+            (op(BinaryOp::Rem, -7, 2), -1),
+            (op(BinaryOp::Rem, 7, -2), 1),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Add,
+                    left: lit(i128::MAX),
+                    right: lit(i128::MIN),
+                },
+                -1,
+            ),
+            (
+                ExprKind::CheckedBinOp {
+                    op: BinaryOp::Mul,
+                    left: lit(i128::MIN),
+                    right: lit(1),
+                },
+                i128::MIN,
+            ),
+        ] {
+            let (value, result) = run(expr).unwrap();
+            assert_eq!(value, expected);
+            if let Ok(expected_i64) = i64::try_from(expected) {
+                assert_eq!(result, Some(expected_i64));
+            }
+        }
+        for expr in [
+            op(BinaryOp::Add, i128::MAX, 1),
+            op(BinaryOp::Sub, i128::MIN, 1),
+            op(BinaryOp::Mul, i128::MAX, 2),
+            op(BinaryOp::Mul, i128::MIN, -1),
+            op(BinaryOp::Div, 1, 0),
+            op(BinaryOp::Rem, 1, 0),
+            op(BinaryOp::Div, i128::MIN, -1),
+            op(BinaryOp::Rem, i128::MIN, -1),
+        ] {
+            assert!(run(expr).is_err(), "expected signed arithmetic trap");
+        }
+    }
+
+    #[test]
+    fn signed_int_params_compare_storage_keys_and_events() {
+        let int128 = || CoreType::Int { bits: 128 };
+        let compare_contract = |op| {
+            let mut compare = named_handler(
+                "cmp",
+                vec![
+                    bind(0, ExprKind::Param { index: 0 }),
+                    bind(1, ExprKind::Param { index: 1 }),
+                    bind(
+                        2,
+                        ExprKind::Compare {
+                            op,
+                            left: var(0),
+                            right: var(1),
+                        },
+                    ),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(2)],
+                    },
+                ],
+            );
+            compare.params = vec![
+                Param {
+                    name: "a".to_string(),
+                    ty: int128(),
+                },
+                Param {
+                    name: "b".to_string(),
+                    ty: int128(),
+                },
+            ];
+            CoreContract::new("Cmp").with_handler(compare)
+        };
+        for (op, a, b, expected) in [
+            (super::super::CompareOp::Eq, -1i128, -1i128, true),
+            (super::super::CompareOp::Eq, -1, 1, false),
+            (super::super::CompareOp::Ne, -1, 1, true),
+            (super::super::CompareOp::Lt, -2, 1, true),
+            (super::super::CompareOp::Lt, 1, -2, false),
+            (super::super::CompareOp::Le, -2, -2, true),
+            (super::super::CompareOp::Gt, i128::MAX, i128::MIN, true),
+            (super::super::CompareOp::Ge, i128::MAX, i128::MAX, true),
+        ] {
+            let contract = compare_contract(op);
+            let result = call(
+                &contract,
+                "cmp",
+                &[a.to_le_bytes().to_vec(), b.to_le_bytes().to_vec()],
+            )
+            .unwrap();
+            assert_eq!(
+                result.output["result"].as_i64(),
+                Some(i64::from(expected)),
+                "{op:?}({a}, {b})"
+            );
+        }
+        let mixed_order = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::Compare {
+                    op: super::super::CompareOp::Lt,
+                    left: Operand::Lit(Literal::Int(-1)),
+                    right: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        assert!(simulate(&mixed_order).is_err());
+        let mixed_eq = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::Compare {
+                    op: super::super::CompareOp::Eq,
+                    left: Operand::Lit(Literal::Int(1)),
+                    right: Operand::Lit(Literal::UInt(1)),
+                },
+            )],
+        );
+        let result = simulate(&mixed_eq).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(0));
+
+        let mut signed = named_handler(
+            "signed",
+            vec![
+                bind(0, ExprKind::Param { index: 0 }),
+                Stmt::PutStorage {
+                    map: "values".to_string(),
+                    key: Operand::Lit(Literal::Text("delta".to_string())),
+                    value: var(0),
+                },
+                Stmt::PutStorage {
+                    map: "by_int".to_string(),
+                    key: Operand::Lit(Literal::Int(-2)),
+                    value: Operand::Lit(Literal::Int(-9)),
+                },
+                bind(
+                    1,
+                    ExprKind::StorageGet {
+                        map: "by_int".to_string(),
+                        key: Operand::Lit(Literal::Int(-2)),
+                    },
+                ),
+                Stmt::PutStorage {
+                    map: "values".to_string(),
+                    key: Operand::Lit(Literal::Text("read".to_string())),
+                    value: var(1),
+                },
+                Stmt::Emit {
+                    event: "Signed".to_string(),
+                    data: vec![var(0), var(1)],
+                },
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(1)],
+                },
+            ],
+        );
+        signed.params = vec![Param {
+            name: "delta".to_string(),
+            ty: int128(),
+        }];
+        let contract = CoreContract::new("Signed")
+            .with_storage(vec![
+                map("values", int128()),
+                StorageField {
+                    name: "by_int".to_string(),
+                    ty: CoreType::Map {
+                        key: Box::new(int128()),
+                        value: Box::new(int128()),
+                        max_entries: None,
+                    },
+                },
+            ])
+            .with_handler(signed);
+        let result = call(&contract, "signed", &[(-42i128).to_le_bytes().to_vec()]).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(-9));
+        assert_eq!(
+            result.env_storage.get(b"values\0delta".as_slice()).unwrap(),
+            &(-42i128).to_le_bytes()
+        );
+        assert_eq!(
+            result.env_storage.get(b"values\0read".as_slice()).unwrap(),
+            &(-9i128).to_le_bytes()
+        );
+        let mut int_key = b"by_int\0".to_vec();
+        int_key.extend_from_slice(&(-2i128).to_le_bytes());
+        assert_eq!(
+            result.env_storage.get(&int_key).unwrap(),
+            &(-9i128).to_le_bytes()
+        );
+        let mut expected_event = vec![TAG_INT as u8];
+        expected_event.extend_from_slice(&(-42i128).to_le_bytes());
+        expected_event.push(TAG_INT as u8);
+        expected_event.extend_from_slice(&(-9i128).to_le_bytes());
+        assert_eq!(
+            result.events[0].name,
+            format!("0x{}", hex::encode(b"Signed"))
+        );
+        assert_eq!(event_data(&result, 0), expected_event);
+
+        assert!(call(&contract, "signed", &[vec![0u8; 15]]).is_err());
+        let wrong_value = contract_with(
+            vec![map("storage", int128())],
+            vec![put("storage", "out", Operand::Lit(Literal::UInt(1)))],
+        );
+        assert!(simulate(&wrong_value).is_err());
+        let wrong_amount = contract_with(
+            vec![map("storage", CoreType::UInt { bits: 128 })],
+            vec![put("storage", "out", Operand::Lit(Literal::Int(-1)))],
+        );
+        assert!(simulate(&wrong_amount).is_err());
+    }
+
+    #[test]
+    fn unit_literals_compare_storage_and_events() {
+        let contract = CoreContract::new("Unit")
+            .with_storage(vec![StorageField {
+                name: "marks".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Text),
+                    value: Box::new(CoreType::Unit),
+                    max_entries: None,
+                },
+            }])
+            .with_handler(handler(vec![
+                constant(0, Literal::Unit),
+                put("marks", "here", var(0)),
+                get(1, "marks", "here"),
+                constant(2, Literal::Unit),
+                bind(
+                    3,
+                    ExprKind::Compare {
+                        op: super::super::CompareOp::Eq,
+                        left: var(1),
+                        right: var(2),
+                    },
+                ),
+                bind(
+                    4,
+                    ExprKind::Compare {
+                        op: super::super::CompareOp::Eq,
+                        left: var(1),
+                        right: Operand::Lit(Literal::Bool(false)),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Marked".to_string(),
+                    data: vec![var(1)],
+                },
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(3)],
+                },
+            ]));
+        let result = simulate(&contract).unwrap();
+        assert_eq!(result.output["result"].as_i64(), Some(1));
+        assert_eq!(
+            result
+                .env_storage
+                .get(b"marks\0here".as_slice())
+                .map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+        assert_eq!(
+            result.events[0].name,
+            format!("0x{}", hex::encode(b"Marked"))
+        );
+        assert_eq!(event_data(&result, 0), vec![TAG_UNIT as u8]);
+
+        let ordered = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::Compare {
+                    op: super::super::CompareOp::Lt,
+                    left: Operand::Lit(Literal::Unit),
+                    right: Operand::Lit(Literal::Unit),
+                },
+            )],
+        );
+        assert!(simulate(&ordered).is_err());
+        let wrong_type = contract_with(
+            vec![map("storage", CoreType::Text)],
+            vec![put("storage", "k", Operand::Lit(Literal::Unit))],
+        );
+        assert!(simulate(&wrong_type).is_err());
+    }
+
+    #[test]
     fn unsupported_coreir_forms_are_refused_with_reasons() {
         let base = || CoreContract::new("Test").with_handler(handler(vec![]));
 
@@ -4150,8 +5028,8 @@ mod tests {
 
         let mut bad_param = base();
         bad_param.handlers[0].params.push(Param {
-            name: "signed".to_string(),
-            ty: CoreType::Int { bits: 128 },
+            name: "price".to_string(),
+            ty: CoreType::Decimal { digits: 18 },
         });
         assert!(compile_core_contract(&bad_param)
             .unwrap_err()
@@ -4191,21 +5069,11 @@ mod tests {
             .unwrap_err()
             .contains("linear asset"));
 
-        for (literal, needle) in [
-            (Literal::Unit, "unit literals"),
-            (Literal::Int(7), "signed integer literals"),
-        ] {
-            let contract = contract_with(vec![], vec![constant(0, literal)]);
-            assert!(compile_core_contract(&contract)
-                .unwrap_err()
-                .contains(needle));
-        }
-
         let unsupported_key = CoreContract::new("Test")
             .with_storage(vec![StorageField {
                 name: "storage".to_string(),
                 ty: CoreType::Map {
-                    key: Box::new(CoreType::Int { bits: 128 }),
+                    key: Box::new(CoreType::Decimal { digits: 18 }),
                     value: Box::new(CoreType::UInt { bits: 128 }),
                     max_entries: None,
                 },
@@ -4239,8 +5107,11 @@ mod tests {
             .unwrap_err()
             .contains("only supports Map storage fields"));
 
-        let int_map = contract_with(vec![map("storage", CoreType::Int { bits: 128 })], vec![]);
-        assert!(compile_core_contract(&int_map)
+        let decimal_map = contract_with(
+            vec![map("storage", CoreType::Decimal { digits: 18 })],
+            vec![],
+        );
+        assert!(compile_core_contract(&decimal_map)
             .unwrap_err()
             .contains("does not support storage value type"));
 

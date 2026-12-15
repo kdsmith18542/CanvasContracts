@@ -725,10 +725,59 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       are prefixed `CoreIR WASM back end failed:`) and never write a partial
       WASM file. An end-to-end test compiles a two-handler typestate CCL
       contract with typed parameters, executes both handlers on the emitted
-      WASM, checks `--check` when Lean is available and a role-guard refusal;
-      409 tests total with `CANVAS_REQUIRE_LEAN=1`. Remaining WASM back-end
-      refusals: `AssetMint`, non-`anyone` guards, queued sends, `max_entries`,
-      unsupported parameter types and int/unit literals.
+      WASM, checks `--check` when Lean is available and a role-guard refusal.
+      Remaining WASM back-end refusals at that point: `AssetMint`,
+      non-`anyone` guards, queued sends, `max_entries`, unsupported parameter
+      types and int/unit literals (int and unit support landed in items 37-38).
+37. **WASM back end signed `int` support** - done:
+    - `CoreIR` `Literal::Int(i128)` and `CoreType::Int` are supported in the
+      WASM back end: 128-bit two's-complement slots (tag `3`, 16-byte LE),
+      signed scalar storage values (overwrite, default 0, type checks), signed
+      map keys (`KEY_INT`, 16-byte LE two's complement), signed handler
+      parameters (`int` canonical args, wrong width traps), signed event
+      payloads (`tag`, 16 bytes) and int `GraphResult` low limb.
+    - `CheckedBinOp` dispatches dynamically to generated `$i128_add`,
+      `$i128_sub`, `$i128_mul`, `$i128_divrem` helpers with i128
+      overflow/underflow/div-by-zero/`MIN op -1` traps (matching the Rust
+      interpreter); `Compare` uses `$i128_cmp` for signed ordering and `$u128_cmp`
+      for equality; mixed signed/unsigned ordering traps and equality is false.
+      Helper/WAT changes are conditional on int/unit use so existing golden WASM
+      hashes stay unchanged. `core::wasm_backend` unit tests (now 25) cover
+      arithmetic edges, params, int keys/values, comparisons, events and errors.
+38. **WASM back end `unit` support** - done:
+    - `Literal::Unit` and `CoreType::Unit` scalar map values use tag `0` with a
+      zero payload; storage stores empty bytes and rejects non-empty values on
+      read; equality compares unit==unit (ordering traps); events encode unit as
+      just the tag byte. `unit` map storage put/get and wrong-type traps tested.
+39. **CCL constant/parameter bind round-trip** - done:
+    - CCL `let` of a literal (including negative `int`) or parameter now lowers
+      to explicit CoreIR `Bind` (`Const`/`Param`) instead of inlining the
+      operand; `from_core` prints them back as `let vN = <literal|param>` so
+      `core_to_text` round-trips those CoreIR forms hash-for-hash.
+    - New CCL test covers bind order, print/parse round-trip, Lean checker
+      acceptance and interpreter execution; `tests/ccl_text_tests.rs` now 21
+      tests. Other existing contracts without such `let`s are unchanged.
+40. **CCL `take_all()`** - done:
+    - `map.take_all(key)` parses/prints as a method call and desugars to
+      `StorageGet` as a non-linear bind followed by a linear `StorageTake` of
+      that value, preserving linear-asset rules (dropping/duplicating errors).
+      `core_to_text` prints the equivalent `get`+`take` CoreIR and round-trips
+      it exactly; interpreter tests cover deposit/sweep, empty vaults and
+      argument/linearity refusals; docs remove `take_all` from "not in CoreIR
+      v1 yet".
+41. **CLI `simulate` named handlers/typed args/storage/JSON** - done:
+    - `simulate --contract` now supports `--method` (BaaLS method dispatch),
+      repeatable `--arg` JSON values encoded to canonical handler parameter
+      bytes (strings/bools/integers plus `{"type":"uint"|"int"|"bool"|"text"|
+      "address"|"bytes","value":...}`), `--storage <file>` seeding storage from
+      a hex key/value JSON object, and `--json` output
+      `{ method, output, gas_used, events, storage }` (hex keys/values).
+      Contract-only options are rejected with `--graph`.
+    - CLI tests drive `ccl compile` -> `simulate` across a two-handler
+      typestate contract, feed emitted storage into a second call, and check
+      typed-arg rejection; unit tests cover all arg encodings and storage
+      parsing. `tests/ccl_migration_tests.rs` now 7 tests; **417 tests total**
+      with `CANVAS_REQUIRE_LEAN=1`.
 
 ## Working Agreements
 

@@ -328,6 +328,168 @@ fn cli_ccl_migrate_and_format_work_end_to_end() {
 }
 
 #[test]
+fn cli_simulate_calls_named_handlers_with_typed_args_storage_and_json() {
+    let exe = env!("CARGO_BIN_EXE_canvas-contracts");
+    let source = r#"contract Counter {
+  states Open | Closed
+
+  storage {
+    counts: Map<text, u128>
+  }
+
+  handler bump(amount: u128, label: text) in Open -> Closed
+    by anyone
+    uses read(counts), write(counts)
+  {
+    let current = counts.get(label)
+    let total = current + amount
+    counts.put(label, total)
+  }
+
+  handler peek(label: text) in Closed
+    by anyone
+    uses read(counts), emit(GraphResult)
+  {
+    let current = counts.get(label)
+    emit GraphResult(current)
+  }
+}
+"#;
+    let ccl_path = temp_path("simulate.ccl");
+    let wasm_path = temp_path("simulate.wasm");
+    let storage_path = temp_path("simulate-storage.json");
+    std::fs::write(&ccl_path, source).unwrap();
+    let compile = Command::new(exe)
+        .args([
+            "ccl",
+            "compile",
+            "--input",
+            ccl_path.to_str().unwrap(),
+            "--out",
+            wasm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "ccl compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let bump = Command::new(exe)
+        .args([
+            "simulate",
+            "--contract",
+            wasm_path.to_str().unwrap(),
+            "--method",
+            "bump",
+            "--arg",
+            "{\"type\":\"uint\",\"value\":\"5\"}",
+            "--arg",
+            "\"alice\"",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bump.status.success(),
+        "simulate bump failed: {}",
+        String::from_utf8_lossy(&bump.stderr)
+    );
+    let bump_report: serde_json::Value =
+        serde_json::from_slice(&bump.stdout).expect("simulate --json reports JSON");
+    assert_eq!(bump_report["method"], "bump");
+    assert!(bump_report["gas_used"].as_u64().unwrap() > 0);
+    let bump_storage = bump_report["storage"].as_object().unwrap();
+    assert_eq!(
+        bump_storage.get("636f756e747300616c696365").unwrap(),
+        "05000000000000000000000000000000"
+    );
+    assert_eq!(
+        bump_storage
+            .get("0063616e7661732e747970657374617465")
+            .unwrap(),
+        "436c6f736564"
+    );
+
+    std::fs::write(
+        &storage_path,
+        serde_json::to_string(&bump_report["storage"]).unwrap(),
+    )
+    .unwrap();
+    let peek = Command::new(exe)
+        .args([
+            "simulate",
+            "--contract",
+            wasm_path.to_str().unwrap(),
+            "--method",
+            "peek",
+            "--arg",
+            "\"alice\"",
+            "--storage",
+            storage_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        peek.status.success(),
+        "simulate peek failed: {}",
+        String::from_utf8_lossy(&peek.stderr)
+    );
+    let peek_report: serde_json::Value =
+        serde_json::from_slice(&peek.stdout).expect("simulate --json reports JSON");
+    assert_eq!(peek_report["method"], "peek");
+    assert_eq!(peek_report["output"]["result"].as_i64(), Some(5));
+    assert_eq!(
+        peek_report["storage"]
+            .as_object()
+            .unwrap()
+            .get("636f756e747300616c696365"),
+        Some(&serde_json::Value::String(
+            "05000000000000000000000000000000".to_string()
+        ))
+    );
+
+    // Wrong parameter width traps in the handler decoder and exits non-zero.
+    let bad = Command::new(exe)
+        .args([
+            "simulate",
+            "--contract",
+            wasm_path.to_str().unwrap(),
+            "--method",
+            "bump",
+            "--arg",
+            "\"not-a-uint\"",
+            "--arg",
+            "\"alice\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!bad.stderr.is_empty());
+
+    // Graph simulation rejects contract-only options instead of ignoring them.
+    let graph_bad = Command::new(exe)
+        .args([
+            "simulate",
+            "--graph",
+            "tests/fixtures/simple_arithmetic.json",
+            "--method",
+            "other",
+        ])
+        .output()
+        .unwrap();
+    assert!(!graph_bad.status.success());
+    let graph_stderr = String::from_utf8_lossy(&graph_bad.stderr);
+    assert!(graph_stderr.contains("--method"), "{graph_stderr}");
+
+    let _ = std::fs::remove_file(&ccl_path);
+    let _ = std::fs::remove_file(&wasm_path);
+    let _ = std::fs::remove_file(&storage_path);
+}
+
+#[test]
 fn cli_ccl_compile_emits_runnable_wasm_for_handlers_params_and_typestate() {
     let exe = env!("CARGO_BIN_EXE_canvas-contracts");
     let source = r#"contract Counter {

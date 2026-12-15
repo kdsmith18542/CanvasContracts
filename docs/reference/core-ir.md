@@ -259,28 +259,36 @@ supported subset is:
 
 - one or more handlers with unique names (`memory` is reserved), each with a
   `by anyone` guard and no queued sends;
-- handler parameters of type `uint`, `bool`, `text`, `address` or `bytes`
-  (other parameter types are refused with reasons);
+- handler parameters of type `uint`, `int`, `bool`, `text`, `address` or
+  `bytes` (other parameter types are refused with reasons);
 - storage maps with key types `text`/`address` (UTF-8), `bytes` (raw),
-  `u128` (16-byte little-endian) or `bool` (one byte), values `u128`/asset,
-  `text`/address, `bool` or `bytes`, and no `max_entries` (refused: BaaLS has
-  no map-size host function);
+  `u128`/`int` (16-byte little-endian; `int` keys are two's complement),
+  or `bool` (one byte), values `u128`/asset, `int`, `text`/address, `bool`,
+  `bytes` or `unit`, and no `max_entries` (refused: BaaLS has no map-size host
+  function);
 - handler typestate: `states`/`initial_state`, `in_state` guards, `next_state`
   and `SetState` transitions persisted under the reserved key
   `\0canvas.typestate` (UTF-8 state names); wrong or undeclared states trap;
-- `Bind` of `Const` (`bool`/`uint`/`text`/`bytes`), `Param`, `CheckedBinOp`,
-  `Compare` (equality across supported types; ordering on matching
-  `uint`/`text`), `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
+- `Bind` of `Const` (`unit`/`bool`/`uint`/`int`/`text`/`bytes`), `Param`,
+  `CheckedBinOp` (checked `u128` or signed `i128` add/sub/mul/div/rem with
+  matching signedness; mixed types trap), `Compare` (equality across supported
+  types; ordering on matching `uint`/`int`/`text`; unit equality only),
+  `And`/`Or`/`Not`, `CallerAddress`, `ContractId`,
   `BlockHeight`, `Now`, `HashSha256`, `StorageGet`, `StorageTake` and
   `AssetMerge` (checked addition for a declared asset), including
   `linear: true` binds, plus `PutStorage`, `Emit`, `Revert` and run-time `If`.
 
 Values live in 24-byte slots in linear memory (16-byte payload plus tag:
-`1` bool, `2` uint, `4` text, `5` bytes). u128 values use two little-endian
-i64 limbs; checked arithmetic traps on overflow, underflow, division by zero
-and type mismatches. Storage uses the `env.baals_storage_*` host functions with
-keys `<map name> 0x00 <encoded key>` (text/address UTF-8, bytes raw, uint
-16-byte little-endian, bool one byte). Typestate uses `$state_check` and
+`0` unit, `1` bool, `2` uint, `3` int, `4` text, `5` bytes). `u128`/`i128`
+values use two little-endian i64 limbs; signed arithmetic uses generated
+`$i128_*` helpers that trap on overflow, underflow, division by zero,
+`MIN / -1`/`MIN % -1` and type mismatches. Unit values have a zero payload and
+compare equal only with another unit. Storage uses the
+`env.baals_storage_*` host functions with keys
+`<map name> 0x00 <encoded key>` (text/address UTF-8, bytes raw, uint
+16-byte little-endian, int 16-byte little-endian two's complement, bool one
+byte). Scalar `int` maps overwrite (default zero, encoded as 16 zero bytes) and
+`unit` maps store empty values. Typestate uses `$state_check` and
 `$state_set` over the reserved `\0canvas.typestate` key. Amount maps
 read-modify-write with checked
 addition; `StorageTake` subtracts with checked underflow, deletes the key with
@@ -288,8 +296,8 @@ addition; `StorageTake` subtracts with checked underflow, deletes the key with
 taken amount; scalar maps overwrite and return typed defaults when missing. Values
 encode as 16-byte little-endian u128, one byte bool, or raw text/bytes. Events
 use the UTF-8 event name as topic and tag-prefixed operands as data (`tag`,
-then 16 bytes uint, 1 byte bool, or a 4-byte little-endian length followed by
-raw text/bytes). `Revert` calls `env.baals_revert` and returns from the handler
+then 16 bytes uint/int, 1 byte bool, a 4-byte little-endian length followed by
+raw text/bytes, or no payload for unit). `Revert` calls `env.baals_revert` and returns from the handler
 so the runtime observes the recorded reason instead of a trap.
 
 Each handler is exported under its CoreIR name with the BaaLS ABI
@@ -303,21 +311,23 @@ methods cannot run an unrelated handler.
 Call arguments use BaaLS's bincode encoding of `Vec<Vec<u8>>`: a little-endian
 `u64` count, then per argument a little-endian `u64` length followed by raw
 bytes. Each argument's raw bytes are canonical for its parameter type:
-16-byte little-endian limbs for `uint`, one byte `0`/`1` for `bool`, raw UTF-8
-for `text`/`address`, and raw bytes for `bytes`. The decoder traps on wrong
+16-byte little-endian limbs for `uint`/`int` (two's complement for `int`), one
+byte `0`/`1` for `bool`, raw UTF-8 for `text`/`address`, and raw bytes for
+`bytes`. The decoder traps on wrong
 argument count, wrong length, non-`0`/`1` bools, trailing bytes, arithmetic or
 bounds overflow, or arguments overlapping the static data region; `text` and
 `bytes` payloads are copied out of the argument buffer before the handler runs.
 
 Address reads (`CallerAddress`/`ContractId`) hex-encode the 32 bytes written by
 the host into 64-character text. Unsupported CoreIR forms (`AssetMint`,
-non-`anyone` guards, sends, `max_entries`, `int` keys/values, unit/int
-literals, unsupported parameter types) are refused with reasons. The module
+non-`anyone` guards, sends, `max_entries`, decimal/unsupported keys/values,
+unsupported parameter types) are refused with reasons. The module
 uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1` memory
 cap. Unit tests run compiled modules through wasmtime for multi-handler
 dispatch and the fail-closed fallback, parameter decoding and arity/width/bool
-traps, arithmetic, typed storage (including linear `StorageTake`/`AssetMerge`
-and typed map keys),
+traps, unsigned and signed arithmetic, `int`/`unit` storage/keys/params/events,
+typed storage (including linear `StorageTake`/`AssetMerge` and typed map
+keys),
 typestate guards/transitions, branches, logic, environment reads, hashing,
 events, revert and refusal cases.
 

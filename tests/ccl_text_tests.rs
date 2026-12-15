@@ -1706,6 +1706,196 @@ contract DroppedLocal {
 }
 
 #[test]
+fn ccl_const_and_param_binds_lower_roundtrip_and_run() {
+    let source = r#"
+contract Binds {
+  storage {
+    values: Map<text, u128>
+  }
+
+  handler store(a: u128, flag: bool)
+    by anyone
+    uses write(values), read(values), emit(GraphResult)
+  {
+    let base = 40
+    let alias = a
+    let flag_copy = flag
+    let total = base + alias
+    if flag_copy {
+      values.put("out", total)
+    } else {
+      values.put("out", alias)
+    }
+    let current = values.get("out")
+    emit GraphResult(current)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let core = tree.to_core().unwrap();
+    let body = &core.handler("store").unwrap().body;
+    assert_eq!(
+        body[0],
+        bind(
+            0,
+            false,
+            ExprKind::Const {
+                value: Literal::UInt(40)
+            }
+        )
+    );
+    assert_eq!(body[1], bind(1, false, ExprKind::Param { index: 0 }));
+    assert_eq!(body[2], bind(2, false, ExprKind::Param { index: 1 }));
+
+    let text = core_to_text(&core).unwrap();
+    assert!(text.contains("let v0 = 40"), "{text}");
+    assert!(text.contains("let v1 = a"), "{text}");
+    assert!(text.contains("let v2 = flag"), "{text}");
+    assert_eq!(parse_contract(&text).unwrap().to_core().unwrap(), core);
+    assert_eq!(
+        parse_contract(&tree.canonical_text())
+            .unwrap()
+            .to_core()
+            .unwrap(),
+        core
+    );
+    assert_lean_accepts("const_param_binds", &core);
+
+    let mut interpreter = Interpreter::new(core);
+    let outcome = interpreter
+        .call(
+            "store",
+            &[Value::UInt(2), Value::Bool(true)],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome
+            .events
+            .iter()
+            .find(|event| event.event == "GraphResult")
+            .map(|event| event.data.clone()),
+        Some(vec![Value::UInt(42)])
+    );
+    let outcome = interpreter
+        .call(
+            "store",
+            &[Value::UInt(7), Value::Bool(false)],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome
+            .events
+            .iter()
+            .find(|event| event.event == "GraphResult")
+            .map(|event| event.data.clone()),
+        Some(vec![Value::UInt(49)])
+    );
+}
+
+#[test]
+fn take_all_desugars_to_get_and_take_and_conserves_linear_assets() {
+    let source = r#"
+contract Vault {
+  asset Native: u128
+  storage {
+    held: Map<text, Native>
+  }
+
+  handler deposit(amount: u128)
+    by anyone
+    uses write(held)
+  {
+    held.put("vault", amount)
+  }
+
+  handler sweep()
+    by anyone
+    uses read(held), write(held), emit(Result)
+  {
+    let all = held.take_all("vault")
+    held.put("moved", all)
+    let moved = held.get("moved")
+    emit Result(moved)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    assert!(tree.canonical_text().contains("held.take_all(\"vault\")"));
+    let core = tree.to_core().unwrap();
+    let sweep = core.handler("sweep").unwrap();
+    assert!(matches!(
+        &sweep.body[0],
+        Stmt::Bind {
+            linear: false,
+            expr: ExprKind::StorageGet { map, .. },
+            ..
+        } if map == "held"
+    ));
+    assert!(matches!(
+        &sweep.body[1],
+        Stmt::Bind {
+            linear: true,
+            expr: ExprKind::StorageTake { map, amount, .. },
+            ..
+        } if map == "held" && *amount == Operand::Var(ValueId(0))
+    ));
+    assert_lean_accepts("take_all", &core);
+    let text = core_to_text(&core).unwrap();
+    assert!(text.contains("held.get(\"vault\")"), "{text}");
+    assert!(text.contains("held.take(\"vault\""), "{text}");
+    assert_eq!(parse_contract(&text).unwrap().to_core().unwrap(), core);
+
+    let mut interpreter = Interpreter::new(core);
+    let anyone = Caller::anyone();
+    interpreter
+        .call("deposit", &[Value::UInt(25)], &anyone)
+        .unwrap();
+    let outcome = interpreter.call("sweep", &[], &anyone).unwrap();
+    assert_eq!(outcome.events[0].event, "Result");
+    assert_eq!(outcome.events[0].data, vec![Value::UInt(25)]);
+    assert_eq!(
+        interpreter
+            .storage_value("held", &Value::Text("vault".into()))
+            .unwrap(),
+        Value::UInt(0)
+    );
+    assert_eq!(
+        interpreter
+            .storage_value("held", &Value::Text("moved".into()))
+            .unwrap(),
+        Value::UInt(25)
+    );
+    // Empty vault: take_all yields 0, which is consumed like any linear asset.
+    let outcome = interpreter.call("sweep", &[], &anyone).unwrap();
+    assert_eq!(outcome.events[0].data, vec![Value::UInt(25)]);
+
+    let dropped = r#"
+contract Dropped {
+  asset Native: u128
+  storage {
+    held: Map<text, Native>
+  }
+  handler drop()
+    by anyone
+    uses read(held)
+  {
+    let all = held.take_all("vault")
+  }
+}
+"#;
+    let error = compile_text(dropped).unwrap_err().to_string();
+    assert!(
+        error.contains("never used") || error.contains("dropped"),
+        "{error}"
+    );
+    let wrong_args = source.replace("held.take_all(\"vault\")", "held.take_all()");
+    let error = compile_text(&wrong_args).unwrap_err().to_string();
+    assert!(error.contains("expects 1 argument"), "{error}");
+}
+
+#[test]
 fn core_to_text_refuses_forms_ccl_cannot_represent() {
     let set_state = CoreContract::new("WithSetState")
         .with_states(&["Open", "Closed"])
@@ -1740,8 +1930,12 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
         )],
         sends: vec![],
     });
-    let error = core_to_text(&const_bind).unwrap_err().to_string();
-    assert!(error.contains("constant"), "{error}");
+    let const_text = core_to_text(&const_bind).unwrap();
+    assert!(const_text.contains("let v0 = 1"), "{const_text}");
+    assert_eq!(
+        parse_contract(&const_text).unwrap().to_core().unwrap(),
+        const_bind
+    );
 
     let param_bind = CoreContract::new("ParamBind").with_handler(Handler {
         name: "run".to_string(),
@@ -1753,8 +1947,12 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
         body: vec![bind(0, false, ExprKind::Param { index: 0 })],
         sends: vec![],
     });
-    let error = core_to_text(&param_bind).unwrap_err().to_string();
-    assert!(error.contains("parameter"), "{error}");
+    let param_text = core_to_text(&param_bind).unwrap();
+    assert!(param_text.contains("let v0 = a"), "{param_text}");
+    assert_eq!(
+        parse_contract(&param_text).unwrap().to_core().unwrap(),
+        param_bind
+    );
 
     let vault_asset = CoreContract::new("VaultAsset").with_assets(vec![AssetDecl {
         name: "V".to_string(),

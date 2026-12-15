@@ -121,6 +121,10 @@ contract <Name> {
   - `map.take(key, amount)` — returns a **linear asset** value of the map's
     asset type (`Map<K, Asset>`), aborting at run time if the balance is too
     small;
+  - `map.take_all(key)` — returns the whole remaining balance as a **linear
+    asset** value (desugars to `map.get(key)` followed by
+    `map.take(key, current)`, so it works on any `Map<K, Asset>` including
+    empty entries);
   - `Asset.mint(cap, amount)` — returns a linear asset value; requires the
     handler to be `by role <Role>` so `cap` is in scope (`Cap<Role>`);
   - `Asset.merge(a, b)` — checked merge of two amounts, linear result;
@@ -161,7 +165,7 @@ checker over the canonical CBOR (`core_cli check`, see
 
 The design document's sketches include `ensures`/`requires`/`invariant` specs,
 `limit ... per day`, `when` guards, `payment` (incoming value), scalar storage
-fields with actor names (`by buyer` without `actor`) and `held.take_all()`.
+fields with actor names (`by buyer` without `actor`).
 These are not part of CoreIR v1 and are reported as unsupported (parser
 errors such as `` `ensures` clauses are not part of CoreIR v1 yet ``), not
 silently ignored.
@@ -183,11 +187,13 @@ fixtures).
 
 Forms CoreIR v1 allows but CCL text cannot express faithfully are returned as
 `CoreToTextError` with a reason: explicit `SetState` statements (declare
-`in State -> NextState` on the handler instead), `Bind` of a constant or
-parameter (CCL inlines those into operands), asset kind `vault`, `unit`
+`in State -> NextState` on the handler instead), asset kind `vault`, `unit`
 literals, non-negative `int` literals, send recipients that are neither
 bindings/parameters nor text literals, sends declaring an undeclared asset,
-and names that are not CCL identifiers.
+and names that are not CCL identifiers. `let` bindings of literals and
+parameters lower to explicit CoreIR `Bind` nodes (`Const`/`Param`) and
+round-trip through `core_to_text`; `take_all` prints as the equivalent
+`get`+`take` CoreIR form (each form lowers to the same CoreIR).
 
 ## Graph → CCL migration
 
@@ -248,7 +254,7 @@ text to a file, and `--json` emits `{ "contract", "handler", "text",
 
 ## Tests
 
-`tests/ccl_text_tests.rs` (19 tests) covers Token and Escrow from the design
+`tests/ccl_text_tests.rs` (21 tests) covers Token and Escrow from the design
 document (parse, canonical format round-trip, text hash stability, lowering
 equal to the hand-written CoreIR fixtures, interpreter runs, Lean checker
 acceptance), an `AllTypes` contract exercising every type, literal and
@@ -274,7 +280,7 @@ capabilities, undeclared names/types/maps/states/roles/assets, missing effects,
 statements after `send`, non-linear sends, malformed send syntax, duplicate
 handlers and unsupported clauses.
 
-`tests/ccl_migration_tests.rs` (6 tests) checks graph → CCL migration for
+`tests/ccl_migration_tests.rs` (7 tests) checks graph → CCL migration for
 `simple_arithmetic`, `multi_arithmetic`, `storage_rw`, `branching_true` and
 `branching_false` (canonical text, parser fixed point, CoreIR equality with
 direct lowering, notes preserved, Lean checker acceptance; the branching
@@ -285,4 +291,9 @@ commands (text, `--json`, `--out`, errors). It also runs `ccl compile` on a
 two-handler, parameterised, typestate CCL contract (with and without
 `--check`), executes the emitted WASM for both handlers, checks the
 fail-closed `main` fallback, and verifies that a back-end refusal fails
-without writing a WASM file.
+without writing a WASM file. It also drives `simulate --method --arg
+--storage --json` over a compiled CCL contract across both handlers, feeding
+the first call's emitted storage into the second call and checking typed
+argument decoding and rejection paths. The CCL tests also cover `let` binds of
+literals/parameters (`Bind` `Const`/`Param` round-trip) and `take_all()`
+linear-asset desugaring/execution.

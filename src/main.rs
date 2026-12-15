@@ -93,6 +93,24 @@ enum Commands {
         /// Gas limit
         #[arg(short, long, default_value = "1000000")]
         gas_limit: u64,
+
+        /// Handler/method name to invoke on the contract (default main)
+        #[arg(long, default_value = "main")]
+        method: String,
+
+        /// Handler argument as JSON (repeatable): string -> text bytes, bool,
+        /// non-negative integer -> u128 LE, negative integer -> i128 LE, or an
+        /// object {"type":"uint"|"int"|"bool"|"text"|"address"|"bytes","value":...}
+        #[arg(long = "arg")]
+        args: Vec<String>,
+
+        /// Storage JSON file mapping hex keys to hex values (seeds storage)
+        #[arg(long)]
+        storage: Option<String>,
+
+        /// Emit the simulation result as JSON on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Deploy a contract to BaaLS
@@ -468,11 +486,30 @@ fn main() -> CanvasResult<()> {
             graph,
             input,
             gas_limit,
+            method,
+            args,
+            storage,
+            json,
         }) => {
             if let Some(graph_path) = graph {
+                if method != "main" || !args.is_empty() || storage.is_some() || *json {
+                    return Err(CanvasError::Config(
+                        "--method, --arg, --storage and --json apply to --contract simulation, not --graph"
+                            .to_string(),
+                    ));
+                }
                 simulate_graph(graph_path, input.as_deref(), *gas_limit, &config_manager)?
             } else if let Some(contract_path) = contract {
-                simulate_contract(contract_path, input.as_deref(), *gas_limit, &config_manager)?
+                simulate_contract(
+                    contract_path,
+                    input.as_deref(),
+                    method,
+                    args,
+                    storage.as_deref(),
+                    *gas_limit,
+                    *json,
+                    &config_manager,
+                )?
             } else {
                 return Err(CanvasError::Config(
                     "Either --contract or --graph must be provided".to_string(),
@@ -1534,13 +1571,182 @@ fn simulate_graph(
     Ok(())
 }
 
+fn parse_simulate_arg(raw: &str) -> CanvasResult<Vec<u8>> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+        CanvasError::Config(format!(
+            "Invalid --arg JSON `{raw}` (quote bare strings for JSON): {error}"
+        ))
+    })?;
+    encode_simulate_arg(&value)
+}
+
+fn json_u128(value: &serde_json::Value, context: &str) -> CanvasResult<u128> {
+    match value {
+        serde_json::Value::String(text) => text
+            .parse::<u128>()
+            .map_err(|error| CanvasError::Config(format!("Invalid {context} `{text}`: {error}"))),
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .map(u128::from)
+            .ok_or_else(|| CanvasError::Config(format!("{context} must be an unsigned integer"))),
+        _ => Err(CanvasError::Config(format!(
+            "{context} must be a decimal string or unsigned integer"
+        ))),
+    }
+}
+
+fn json_i128(value: &serde_json::Value, context: &str) -> CanvasResult<i128> {
+    match value {
+        serde_json::Value::String(text) => text
+            .parse::<i128>()
+            .map_err(|error| CanvasError::Config(format!("Invalid {context} `{text}`: {error}"))),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .ok_or_else(|| CanvasError::Config(format!("{context} must be a signed integer"))),
+        _ => Err(CanvasError::Config(format!(
+            "{context} must be a decimal string or integer"
+        ))),
+    }
+}
+
+fn hex_field(text: &str, context: &str) -> CanvasResult<Vec<u8>> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    hex::decode(digits)
+        .map_err(|error| CanvasError::Config(format!("Invalid {context} hex `{text}`: {error}")))
+}
+
+/// Encodes one `--arg` JSON value into the canonical raw bytes expected by a
+/// CoreIR WASM handler parameter (16-byte LE uint/int, 1-byte bool, raw UTF-8
+/// text/address, or raw bytes).
+fn encode_simulate_arg(value: &serde_json::Value) -> CanvasResult<Vec<u8>> {
+    match value {
+        serde_json::Value::String(text) => Ok(text.as_bytes().to_vec()),
+        serde_json::Value::Bool(flag) => Ok(vec![u8::from(*flag)]),
+        serde_json::Value::Number(number) => {
+            if let Some(unsigned) = number.as_u64() {
+                Ok(u128::from(unsigned).to_le_bytes().to_vec())
+            } else if let Some(signed) = number.as_i64() {
+                Ok(i128::from(signed).to_le_bytes().to_vec())
+            } else {
+                Err(CanvasError::Config(format!(
+                    "Unsupported --arg number `{number}`; use {{\"type\":\"uint\"|\"int\",\"value\":\"<decimal>\"}}"
+                )))
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let kind = object
+                .get("type")
+                .or_else(|| object.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    CanvasError::Config(
+                        "--arg object needs a string `type` (uint, int, bool, text, address, bytes)"
+                            .to_string(),
+                    )
+                })?;
+            match kind {
+                "uint" => {
+                    let value = object.get("value").ok_or_else(|| {
+                        CanvasError::Config("--arg uint needs a `value`".to_string())
+                    })?;
+                    Ok(json_u128(value, "uint argument")?
+                        .to_le_bytes()
+                        .to_vec())
+                }
+                "int" => {
+                    let value = object.get("value").ok_or_else(|| {
+                        CanvasError::Config("--arg int needs a `value`".to_string())
+                    })?;
+                    Ok(json_i128(value, "int argument")?
+                        .to_le_bytes()
+                        .to_vec())
+                }
+                "bool" => {
+                    let value = object
+                        .get("value")
+                        .and_then(serde_json::Value::as_bool)
+                        .ok_or_else(|| {
+                            CanvasError::Config(
+                                "--arg bool needs a boolean `value`".to_string(),
+                            )
+                        })?;
+                    Ok(vec![u8::from(value)])
+                }
+                "text" | "address" => {
+                    let value = object
+                        .get("value")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            CanvasError::Config(format!(
+                                "--arg {kind} needs a string `value`"
+                            ))
+                        })?;
+                    Ok(value.as_bytes().to_vec())
+                }
+                "bytes" => {
+                    let value = object
+                        .get("value")
+                        .or_else(|| object.get("hex"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            CanvasError::Config(
+                                "--arg bytes needs a hex string `value` or `hex`".to_string(),
+                            )
+                        })?;
+                    hex_field(value, "bytes argument")
+                }
+                other => Err(CanvasError::Config(format!(
+                    "Unknown --arg type `{other}` (expected uint, int, bool, text, address or bytes)"
+                ))),
+            }
+        }
+        _ => Err(CanvasError::Config(
+            "--arg must be a JSON string, bool, integer, or typed object".to_string(),
+        )),
+    }
+}
+
+fn load_simulate_storage(path: &str) -> CanvasResult<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
+    let content = std::fs::read_to_string(path).map_err(CanvasError::Io)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&content).map_err(CanvasError::Serialization)?;
+    let object = value.as_object().ok_or_else(|| {
+        CanvasError::Config(
+            "Storage JSON must be an object mapping hex keys to hex values".to_string(),
+        )
+    })?;
+    let mut storage = std::collections::BTreeMap::new();
+    for (key, value) in object {
+        let key_bytes = hex_field(key, "storage key")?;
+        let value_text = value.as_str().ok_or_else(|| {
+            CanvasError::Config(format!(
+                "Storage value for key `{key}` must be a hex string"
+            ))
+        })?;
+        let value_bytes = hex_field(value_text, "storage value")?;
+        storage.insert(key_bytes, value_bytes);
+    }
+    Ok(storage)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn simulate_contract(
     contract: &str,
     input: Option<&str>,
+    method: &str,
+    raw_args: &[String],
+    storage_path: Option<&str>,
     gas_limit: u64,
+    json: bool,
     config_manager: &ConfigManager,
 ) -> CanvasResult<()> {
-    info!("Simulating contract: {}", contract);
+    if !json {
+        info!("Simulating contract: {}", contract);
+    }
 
     // Load WASM bytes
     let wasm_bytes = std::fs::read(contract).map_err(CanvasError::Io)?;
@@ -1553,11 +1759,44 @@ fn simulate_contract(
         serde_json::Value::Null
     };
 
+    let args: Vec<Vec<u8>> = raw_args
+        .iter()
+        .map(|raw| parse_simulate_arg(raw))
+        .collect::<CanvasResult<_>>()?;
+    let initial_storage = match storage_path {
+        Some(path) => load_simulate_storage(path)?,
+        None => std::collections::BTreeMap::new(),
+    };
+
     // Create runtime
     let runtime = canvas_contracts::wasm::WasmRuntime::new(config_manager.config())?;
 
-    // Simulate execution
-    let result = runtime.simulate(&wasm_bytes, input_data, gas_limit)?;
+    // Simulate execution through BaaLS method dispatch with raw args/storage
+    let result = runtime.call_with_storage(
+        &wasm_bytes,
+        method,
+        &args,
+        input_data,
+        gas_limit,
+        &initial_storage,
+    )?;
+
+    if json {
+        let storage_json: std::collections::BTreeMap<String, String> = result
+            .env_storage
+            .iter()
+            .map(|(key, value)| (hex::encode(key), hex::encode(value)))
+            .collect();
+        let report = serde_json::json!({
+            "method": method,
+            "output": result.output,
+            "gas_used": result.gas_used,
+            "events": result.events,
+            "storage": storage_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
 
     info!("Simulation completed!");
     info!("Gas used: {}", result.gas_used);
@@ -1773,8 +2012,63 @@ fn validate_graph(input: &str, config_manager: &ConfigManager) -> CanvasResult<(
 
 #[cfg(test)]
 mod tests {
-    use super::read_private_key_file;
+    use super::{
+        encode_simulate_arg, load_simulate_storage, parse_simulate_arg, read_private_key_file,
+    };
     use std::fs;
+
+    #[test]
+    fn simulate_arg_json_encodes_canonical_handler_bytes() {
+        let encode = |text: &str| parse_simulate_arg(text).unwrap();
+        assert_eq!(
+            encode("{\"type\":\"uint\",\"value\":\"340282366920938463463374607431768211455\"}"),
+            u128::MAX.to_le_bytes().to_vec()
+        );
+        assert_eq!(encode("42"), 42u128.to_le_bytes().to_vec());
+        assert_eq!(
+            encode("{\"type\":\"int\",\"value\":\"-170141183460469231731687303715884105728\"}"),
+            i128::MIN.to_le_bytes().to_vec()
+        );
+        assert_eq!(encode("-7"), (-7i128).to_le_bytes().to_vec());
+        assert_eq!(encode("true"), vec![1]);
+        assert_eq!(encode("{\"type\":\"bool\",\"value\":false}"), vec![0]);
+        assert_eq!(encode("\"alice\""), b"alice".to_vec());
+        assert_eq!(
+            encode("{\"type\":\"address\",\"value\":\"0xabc\"}"),
+            b"0xabc".to_vec()
+        );
+        assert_eq!(
+            encode("{\"type\":\"bytes\",\"value\":\"0x00ff\"}"),
+            vec![0x00, 0xff]
+        );
+        assert_eq!(
+            encode("{\"type\":\"bytes\",\"hex\":\"deadbeef\"}"),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert!(parse_simulate_arg("not-json").is_err());
+        assert!(parse_simulate_arg("{\"type\":\"uint\",\"value\":\"-1\"}").is_err());
+        assert!(parse_simulate_arg("{\"type\":\"bytes\",\"value\":\"zz\"}").is_err());
+        assert!(parse_simulate_arg("{\"type\":\"mystery\",\"value\":1}").is_err());
+        assert!(encode_simulate_arg(&serde_json::json!({"type": "bool", "value": 1})).is_err());
+    }
+
+    #[test]
+    fn simulate_storage_json_roundtrips_hex_keys_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.json");
+        fs::write(&path, r#"{"0x00ff":"deadbeef","":""}"#).unwrap();
+        let storage = load_simulate_storage(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            storage.get(&vec![0x00, 0xff]).unwrap(),
+            &vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(storage.get(&Vec::<u8>::new()).unwrap(), &Vec::<u8>::new());
+
+        fs::write(&path, "[]").unwrap();
+        assert!(load_simulate_storage(path.to_str().unwrap()).is_err());
+        fs::write(&path, "{\"00\":\"zz\"}").unwrap();
+        assert!(load_simulate_storage(path.to_str().unwrap()).is_err());
+    }
 
     #[test]
     fn read_private_key_file_rejects_empty() {

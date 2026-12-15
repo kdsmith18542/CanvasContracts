@@ -92,8 +92,8 @@ the unsupported import; they still execute through `GraphExecutor`.
 - `call(&self, wasm_bytes, method, args: &[Vec<u8>], gas_limit)` and
   `call_with_storage(..., &BTreeMap<Vec<u8>, Vec<u8>>)` - call an exported
   handler using BaaLS dispatch (`method`, then `_method`, then `main`) with raw
-  argument bytes encoded as bincode `Vec<Vec<u8>>` (16-byte LE uint, 1-byte
-  bool, raw UTF-8 text/address, raw bytes per parameter type).
+  argument bytes encoded as bincode `Vec<Vec<u8>>` (16-byte LE uint/int,
+  1-byte bool, raw UTF-8 text/address, raw bytes per parameter type).
 - `validate_module(&self, wasm_bytes)` — structural + wasmtime validation.
 - `execute_function(&self, wasm_bytes, name, args)` — call an exported function
   directly in tests/tools.

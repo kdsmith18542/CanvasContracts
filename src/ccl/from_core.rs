@@ -319,18 +319,12 @@ impl HandlerConverter<'_> {
 
     fn lower_expr_kind(
         &mut self,
-        result: ValueId,
+        _result: ValueId,
         expr: &ExprKind,
     ) -> Result<(Expr, bool, Option<String>), CoreToTextError> {
         match expr {
-            ExprKind::Const { .. } => self.error(format!(
-                "bind v{} of a constant is not representable in CCL text (CCL inlines literals into operands)",
-                result.0
-            )),
-            ExprKind::Param { .. } => self.error(format!(
-                "bind v{} of a parameter is not representable in CCL text (CCL inlines parameters into operands)",
-                result.0
-            )),
+            ExprKind::Const { value } => Ok((literal_expr(value)?, false, None)),
+            ExprKind::Param { index } => Ok((Expr::Ident(self.param_name(*index)?), false, None)),
             ExprKind::CallerAddress => Ok((Expr::Sender, false, None)),
             ExprKind::ContractId => Ok((Expr::ContractId, false, None)),
             ExprKind::BlockHeight => Ok((Expr::BlockHeight, false, None)),

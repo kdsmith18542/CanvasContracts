@@ -71,6 +71,17 @@ canvas-contracts simulate (--contract <FILE> | --graph <FILE>) [OPTIONS]
 | `--graph <FILE>` | Graph JSON file (compile + simulate in one step) |
 | `-d, --input <FILE>` | Input data file (JSON) |
 | `-g, --gas-limit <LIMIT>` | Gas limit [default: 1000000] |
+| `--method <NAME>` | Handler/method to invoke using BaaLS dispatch (`method`, then `_method`, then `main`) [default: main] |
+| `--arg <JSON>` | Handler argument, repeatable: a JSON string (text/address UTF-8 bytes), bool, non-negative integer (`u128` 16-byte LE), negative integer (`i128` 16-byte LE), or a typed object `{"type":"uint"\|"int"\|"bool"\|"text"\|"address"\|"bytes","value":...}` (uint/int accept decimal strings or numbers; bytes value/hex is hex) |
+| `--storage <FILE>` | Seed contract storage from a JSON object mapping hex keys to hex values |
+| `--json` | Print the result as JSON on stdout: `{ method, output, gas_used, events, storage }` where storage keys/values are hex |
+
+The BaaLS entry point receives the encoded arguments as a bincode
+`Vec<Vec<u8>>`; the encoding matches the CoreIR WASM handler parameter ABI
+(16-byte little-endian `uint`/`int`, one-byte bool, raw UTF-8 text/address,
+raw bytes). `--storage` accepts the `storage` object emitted by a previous
+`--json` simulation, enabling multi-call flows such as typestate transitions.
+`--method`, `--arg`, `--storage` and `--json` apply to `--contract` only.
 
 **Examples:**
 ```bash
@@ -82,6 +93,14 @@ canvas-contracts simulate --graph tests/fixtures/simple_arithmetic.json
 
 # With input data and gas limit
 canvas-contracts simulate --contract contract.wasm -i input.json -g 500000
+
+# Call a named handler with typed arguments and JSON output
+canvas-contracts simulate --contract counter.wasm --method bump \
+  --arg '{"type":"uint","value":"5"}' --arg '"alice"' --json > bump.json
+
+# Feed the emitted storage into a second call
+canvas-contracts simulate --contract counter.wasm --method peek \
+  --arg '"alice"' --storage storage.json --json
 ```
 
 ### `deploy`
