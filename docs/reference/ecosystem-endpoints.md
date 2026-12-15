@@ -38,7 +38,11 @@ and tooling.
   /v1/proofs/verify` and artifact reads are read paths per its API docs.
   `canvas-contracts archive submit` reads `CHRONONODE_API_KEY` and sends it as
   `X-API-Key` when set — see
-  [Deployment](../deployment/README.md#4-archive-with-chrononode).
+  [Deployment](../deployment/README.md#4-archive-with-chrononode). The Rust
+  `ChronoNodeClient` adapter posts `POST /v1/proofs/verify` with
+  `{ "proof_json": <proof> }` (matching ChronoNode's `VerifyRequest`) and also
+  exposes checkpoints, address last-seen/dormancy/evidence, attestations and
+  API-key-protected dormancy proofs.
 - **BaaLS zk v2:** `POST /api/v1/oracle/checkpoint` is loopback-only and signs
   ChronoNode activity-index roots for v2 proofs; checkpoints are persisted and
   consumed by ChronoNode/Resurgence. Canvas Contracts does not call this
@@ -55,7 +59,10 @@ and tooling.
 | ChronoNode API key env var | `CHRONONODE_API_KEY` (sent as `X-API-Key` by `archive submit`) |
 | Canvas Contracts config | `config.toml` `[baals] node_url = "http://localhost:18080"` |
 | Canvas Contracts env override | `CANVAS_BAALS_NODE_URL` |
+| Canvas Contracts ChronoNode config | `config.toml` `[chrononode] api_url = "https://chrono.resurge.cc"` (unset falls back to `baals.node_url`) |
+| Canvas Contracts ChronoNode env override | `CANVAS_CHRONONODE_URL` |
 | Mock BaaLS (explicit only) | `baals.node_url = "mock"` or `development.mock_baals = true` |
+| Mock ChronoNode (explicit only) | `chrononode.api_url = "mock"` / `CANVAS_CHRONONODE_URL=mock` (or legacy `baals.node_url = "mock"`) |
 
 ## Canvas Contracts examples
 
@@ -69,6 +76,9 @@ canvas-contracts deploy --manifest dist/contracts/StorageRW/canvas.contract.json
 canvas-contracts archive submit --bundle StorageRW.canvasbundle.tar.zst \
   --chrononode-url https://chrono.resurge.cc \
   --manifest dist/contracts/StorageRW/canvas.contract.json
+
+# point the library ChronoNode client at the live testnet too
+export CANVAS_CHRONONODE_URL=https://chrono.resurge.cc
 ```
 
 ## Verification

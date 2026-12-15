@@ -16,6 +16,9 @@ pub struct Config {
     pub runtime: RuntimeConfig,
     /// BaaLS integration settings
     pub baals: BaalsConfig,
+    /// ChronoNode integration settings
+    #[serde(default)]
+    pub chrononode: ChrononodeConfig,
     /// Development settings
     pub development: DevelopmentConfig,
 }
@@ -84,6 +87,15 @@ pub struct BaalsConfig {
     pub local_node_port: u16,
     /// Authentication token
     pub auth_token: Option<String>,
+}
+
+/// ChronoNode integration configuration
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChrononodeConfig {
+    /// ChronoNode API base URL (e.g. `https://chrono.resurge.cc`); when unset
+    /// the client falls back to the legacy `baals.node_url` behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
 }
 
 /// Development configuration
@@ -198,6 +210,10 @@ impl Config {
             config.baals.auth_token = Some(auth_token);
         }
 
+        if let Ok(chrononode_url) = std::env::var("CANVAS_CHRONONODE_URL") {
+            config.chrononode.api_url = Some(chrononode_url);
+        }
+
         if let Ok(optimization) = std::env::var("CANVAS_COMPILER_OPTIMIZATION") {
             if let Ok(level) = optimization.parse() {
                 config.compiler.optimization_level = level;
@@ -253,6 +269,11 @@ impl Config {
                 "enable_local_node" => Some(serde_json::Value::Bool(self.baals.enable_local_node)),
                 _ => None,
             },
+            ["chrononode", "api_url"] => self
+                .chrononode
+                .api_url
+                .as_ref()
+                .map(|url| serde_json::Value::String(url.clone())),
             _ => None,
         }
     }
@@ -303,6 +324,17 @@ impl Config {
                     )))
                 }
             },
+            ["chrononode", "api_url"] => {
+                if value.is_null() {
+                    self.chrononode.api_url = None;
+                } else if let Some(url) = value.as_str() {
+                    self.chrononode.api_url = Some(url.to_string());
+                } else {
+                    return Err(CanvasError::Config(
+                        "chrononode.api_url must be a string or null".to_string(),
+                    ));
+                }
+            }
             _ => {
                 return Err(CanvasError::Config(format!(
                     "Unknown config key path: {}",
@@ -364,6 +396,20 @@ impl Config {
             return Err(CanvasError::Config(
                 "Retry attempts must be greater than 0".to_string(),
             ));
+        }
+
+        if let Some(url) = &self.chrononode.api_url {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return Err(CanvasError::Config(
+                    "chrononode.api_url cannot be empty; omit it or set it to \"mock\"".to_string(),
+                ));
+            }
+            if !trimmed.eq_ignore_ascii_case("mock") {
+                reqwest::Url::parse(trimmed).map_err(|error| {
+                    CanvasError::Config(format!("Invalid chrononode.api_url: {error}"))
+                })?;
+            }
         }
 
         Ok(())
@@ -476,5 +522,81 @@ mod tests {
             config.get_value("compiler.optimization_level"),
             Some(serde_json::Value::Number(2.into()))
         );
+    }
+
+    #[test]
+    fn chrononode_api_url_is_configurable_and_validated() {
+        let mut config = Config::default();
+        assert!(config.chrononode.api_url.is_none());
+        assert_eq!(config.get_value("chrononode.api_url"), None);
+        assert!(config.validate().is_ok());
+
+        config
+            .set_value(
+                "chrononode.api_url",
+                serde_json::json!("https://chrono.resurge.cc"),
+            )
+            .unwrap();
+        assert_eq!(
+            config.get_value("chrononode.api_url"),
+            Some(serde_json::json!("https://chrono.resurge.cc"))
+        );
+        assert!(config.validate().is_ok());
+
+        config.chrononode.api_url = Some("mock".to_string());
+        assert!(config.validate().is_ok());
+
+        config.chrononode.api_url = Some("not a url".to_string());
+        assert!(config.validate().is_err());
+
+        config.chrononode.api_url = Some(String::new());
+        assert!(config.validate().is_err());
+
+        config
+            .set_value("chrononode.api_url", serde_json::Value::Null)
+            .unwrap();
+        assert!(config.chrononode.api_url.is_none());
+        assert!(config.validate().is_ok());
+
+        let old_config = r#"
+[app]
+name = "Canvas Contracts"
+version = "0.1.0"
+data_dir = "./.canvas-contracts"
+log_level = "info"
+debug = false
+
+[compiler]
+optimization_level = 2
+debug_info = false
+gas_estimation = true
+max_gas_limit = 10000000
+wasm_target = "wasm32-unknown-unknown"
+flags = []
+
+[runtime]
+runtime_type = "wasmtime"
+memory_limit = 1000
+stack_size_limit = 1048576
+gas_metering = true
+sandbox_mode = true
+timeout = 30
+
+[baals]
+node_url = "http://localhost:18080"
+connection_timeout = 30
+retry_attempts = 3
+enable_local_node = true
+local_node_port = 18080
+
+[development]
+hot_reload = false
+verbose_logging = false
+profiling = false
+test_mode = false
+mock_baals = false
+"#;
+        let parsed: Config = toml::from_str(old_config).unwrap();
+        assert!(parsed.chrononode.api_url.is_none());
     }
 }

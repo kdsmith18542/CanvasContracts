@@ -165,7 +165,12 @@ signatures never satisfy `--trusted-signers`.
   `tls::blocking_client()` / `tls::async_client()`) so HTTPS gets hybrid
   X25519MLKEM768 key exchange.
 - **ChronoNode API key**: `archive submit` reads `CHRONONODE_API_KEY` and sends
-  it as `X-API-Key` when non-empty.
+  it as `X-API-Key` when non-empty. The library `ChronoNodeClient` takes an
+  explicit API key for `get_dormancy_proof`; `HttpChronoNodeClient` reports
+  non-2xx responses as errors and posts `/v1/proofs/verify` as
+  `{ "proof_json": <proof> }`. `create_chrononode_client` uses
+  `[chrononode] api_url` / `CANVAS_CHRONONODE_URL` when set, falling back to
+  `baals.node_url` for legacy configs; `"mock"` is explicit.
 - **Mock BaaLS** is only active when explicitly configured; never write mock
   results into manifests as receipts.
 - **Golden artifacts**: `CANVAS_UPDATE_GOLDEN=1 cargo test --test

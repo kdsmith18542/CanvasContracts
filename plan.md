@@ -86,7 +86,7 @@ inline `role="alert"` message.
 |-------|-------|--------|
 | 0 | Freeze adapter, ChronoNode, manifest and DormancyOracle schemas | ✅ Interfaces in `src/adapter`, `src/artifact/manifest.rs`, `wit/` |
 | 1 | BaaLS reference integration (deploy, query state, events, monitor, gas visualizer) | ⚠️ Partial: deploy/call/state/finality HTTP methods + ContractMonitor/GasVisualizer UI exist; WebSocket events not implemented |
-| 2 | ChronoNode proof/history integration | ⚠️ Partial: archive submit (with `X-API-Key` from `CHRONONODE_API_KEY`) + history panel + proof verify; live deployment archive not yet recorded |
+| 2 | ChronoNode proof/history integration | ⚠️ Partial: archive submit (with `X-API-Key` from `CHRONONODE_API_KEY`) + history panel + proof verify (request body aligned with ChronoNode `proof_json`), ChronoNode client config (`[chrononode] api_url` / `CANVAS_CHRONONODE_URL`) and checkpoint/dormancy/evidence/attestation endpoints wired in the adapter; live deployment archive not yet recorded |
 | 3 | Resurgence DormancyOracle pack | ⚠️ Partial: DormancyOracle template builds, verifies and deploys to a local BaaLS node (byte lowering for `VerifySignature`, constant-folded `DecodeProof`); runtime proof JSON, ChronoNode and Resurgence nodes still need BaaLS host functions |
 | 4 | Hardening and release (malicious WASM tests, fuzzing, versioned schemas, signed releases) | ✅ Done: malicious-WASM corpus, deterministic property/mutation fuzz, cargo-fuzz targets (`fuzz/`), versioned schemas, signed release manifests (`canvas.release.v1`), signature-tamper and CSP/allowlist hardening |
 
@@ -537,6 +537,21 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       376 tests total with `CANVAS_REQUIRE_LEAN=1`. Remaining: parameters,
       linear assets, sends/transfer, typestate, multiple handlers, and retiring
       the legacy graph → AST → WASM path.
+22. **ChronoNode live API alignment** - done:
+    - `HttpChronoNodeClient` now wraps `/v1/proofs/verify` requests as
+      `{ "proof_json": <proof> }`, surfaces non-2xx responses with the HTTP
+      status/body, and trims trailing slashes from the base URL.
+    - Added adapter methods for checkpoints (`/v1/checkpoints/{id}`), address
+      last-seen/dormancy/evidence, attestations (`/v1/attestations`), and the
+      API-key-protected dormancy proof endpoint (with optional `evm_wallet`
+      query and explicit `api_key`), all matched to the current ChronoNode
+      routes; mock client implements them for tests.
+    - New `[chrononode] api_url` config (`CANVAS_CHRONONODE_URL` override,
+      validated URL or `"mock"`); `create_chrononode_client` prefers it and
+      keeps the legacy `baals.node_url` fallback. Tests cover config
+      defaults/legacy TOML, request wrapping, API-key header, HTTP error
+      reporting and client routing (`tests/adapter_tests.rs`, config tests);
+      380 tests total with `CANVAS_REQUIRE_LEAN=1`.
 
 ## Working Agreements
 
