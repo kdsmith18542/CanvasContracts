@@ -13,6 +13,12 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   linear-value use counting, storage `take`/`put`, capability-gated minting,
   atomic aborts and queued sends; plus small proved facts
   (`maxU128_add_one_overflows`, `checkedSubU_underflow`, `call_keeps_contract`).
+- `CanvasCore/Proofs.lean` — machine-checked core-rule lemmas: `authorize`
+  capability soundness (capabilities come only from `by role`, `anyone`/actor
+  guards grant none), `AssetMint`/`AssetBurn` success requires a declared asset
+  and the granted capability, `AssetBurn` returns `unit`, and `evalOperand`,
+  `execSend` and `execSends` never change storage, typestate, events,
+  capabilities or the contract (message evaluation cannot write state).
 - `CanvasCore/Examples.lean` — the design document's `Token` and `Escrow`
   contracts as CoreIR values; `#guard` checks run the scenarios at compile
   time (mint/transfer conservation, insufficient balance, role checks, actor
@@ -22,8 +28,8 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   `src/core/differential.rs`, runs the calls on the Lean interpreter and prints
   the normalized outcome JSON. `tests/lean_differential_tests.rs` runs the same
   scenarios on the Rust interpreter and asserts both JSON outcomes are equal
-  (Token, Escrow, linear-use rules, and a 31-call Toolbox contract covering
-  every `CoreType`, every expression form and all abort reasons).
+  (Token, Escrow, linear rules, and a 38-call Toolbox contract covering every
+  `CoreType`, every expression form and all abort reasons).
 - `CanvasCore/Cbor.lean` — canonical CBOR decoder for CoreIR: shortest-form
   arguments only, definite lengths, map keys strictly ascending by encoded
   bytes, valid UTF-8, no tags/indefinite items/trailing bytes.
@@ -73,7 +79,7 @@ lean/.lake/build/bin/core_cli check core.cbor
 
 `tests/lean_checker_tests.rs` checks that valid Token, Escrow and an
 `AllTypes` contract (every `CoreType`, `Literal`, `Effect` and expression form)
-are accepted, that 21 deliberately corrupted core forms are refused with the
+are accepted, that 24 deliberately corrupted core forms are refused with the
 expected violation codes (`linear_dropped`, `linear_used_twice`,
 `missing_effect`, `undeclared_storage_map`, `capability_not_granted`,
 `unknown_role`, `undeclared_asset`, `undeclared_storage_asset`,
@@ -84,12 +90,10 @@ truncated CBOR is refused before checking.
 
 ## Not yet done
 
-- Wiring `core_cli check` into `artifact build` once the compiler emits CoreIR
-  (the build pipeline still goes graph → AST → WASM directly); the Rust client
-  is `core::lean_checker::run_lean_checker`.
-- Proofs of the six core rules and of the checker itself (asset conservation,
-  honest effects, no write after send, capabilities, typestate, bounded
-  execution); the current theorems only cover arithmetic overflow/underflow
-  and contract preservation, and the checker is executable and tested.
-- A CI `lean` job: the workflow file needs an edit with a token that has
-  `workflow` scope (see `plan.md`).
+- Full proofs of the six core rules and of the checker itself (asset
+  conservation, honest effects, no write after send, typestate, bounded
+  execution, checker soundness/completeness). `CanvasCore/Proofs.lean` now
+  covers access-control capability provenance, mint/burn capability and
+  declared-asset checks, and message-evaluation isolation from storage/state.
+- Wire the `lean` job into any new CI runners as needed; the existing CI
+  workflow builds `core_cli` before the Lean-dependent Rust tests.

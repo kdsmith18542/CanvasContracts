@@ -4,3 +4,4 @@ import CanvasCore.Cbor
 import CanvasCore.Checker
 import CanvasCore.Differential
 import CanvasCore.Examples
+import CanvasCore.Proofs

@@ -158,9 +158,17 @@ truncated toward zero, with `i128::MIN / -1` and `i128::MIN % -1` rejecting as
 overflow), linear-value use counting, storage maps keyed by tagged
 big-endian/UTF-8 bytes, capability-gated minting/burning, typestate and atomic
 queued sends. `CanvasCore.Examples` defines the same `Token` and `Escrow` contracts in
-Lean and checks their scenarios at compile time with `#guard`; a few small
-facts are proved (`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`).
+Lean and checks their scenarios at compile time with `#guard`.
+`CanvasCore.Proofs` proves access-control and capability lemmas
+(`authorize_capabilities_sound`: every granted capability is the handler's
+`by role`; `anyone`/actor guards grant none; successful `AssetMint`/`AssetBurn`
+requires a declared asset and the granted capability; successful `AssetBurn`
+returns `unit`) and message-evaluation isolation (`evalOperand`, `execSend`
+and `execSends` never modify storage, typestate, events, capabilities or the
+contract). `CanvasCore.Semantics` proves the arithmetic and contract facts
+(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
+`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). The full
+six-core-rule and checker-soundness development remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain
