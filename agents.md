@@ -219,9 +219,15 @@ signatures never satisfy `--trusted-signers`.
   `CanvasCore.lean`, checked by `lake build`) proves capability provenance for
   `authorize` (`by role` only; `anyone`/actor grant none), declared-asset and
   granted-capability requirements for successful `AssetMint`/`AssetBurn`,
-  `AssetBurn` returning `unit`, and that `evalOperand`/`execSend`/`execSends`
-  preserve storage, typestate, events, capabilities and the contract. Full
-  proofs of all six core rules and checker soundness remain future work.
+  `AssetBurn` returning `unit`, checked-amount bounds/conservation
+  (`checkedAddU*`, `checkedSubU*`, `checkedMulU_le_max`,
+  `evalExpr_assetMint_result`, `evalExpr_assetMerge_result`), linear-use
+  consumption/abort behavior (`evalOperand_var_*`, literal linear
+  preservation), typestate/guard and handler rules (`runCall_*`,
+  `runHandlerBody_*`, `Interpreter_call_unknown_handler`), and that
+  `evalOperand`/`execSend`/`execSends` preserve storage, typestate, events,
+  capabilities and the contract. Full proofs of honest effects, no write after
+  send, bounded execution and checker soundness remain future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls

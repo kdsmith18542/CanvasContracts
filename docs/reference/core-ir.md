@@ -214,12 +214,25 @@ Lean and checks their scenarios at compile time with `#guard`.
 (`authorize_capabilities_sound`: every granted capability is the handler's
 `by role`; `anyone`/actor guards grant none; successful `AssetMint`/`AssetBurn`
 requires a declared asset and the granted capability; successful `AssetBurn`
-returns `unit`) and message-evaluation isolation (`evalOperand`, `execSend`
-and `execSends` never modify storage, typestate, events, capabilities or the
-contract). `CanvasCore.Semantics` proves the arithmetic and contract facts
-(`maxU128_add_one_overflows`, `checkedSubU_underflow`,
-`checkedRemI_min_neg_one_overflows`, `call_keeps_contract`). The full
-six-core-rule and checker-soundness development remains future work.
+returns `unit`), checked-amount bounds/conservation (`checkedAddU_le_max`,
+`checkedAddU_ge_left`/`_ge_right`, `checkedSubU_conserves`/`_le_left`,
+`checkedMulU_le_max`, `evalExpr_assetMint_result` returning exactly the amount
+operand, and `evalExpr_assetMerge_result` returning the checked sum), linear
+use (`evalOperand_var_linear_consumes_once`, `_consumed_aborts`,
+`_not_consumed_missing`, `evalOperand_lit_preserves_linear`), typestate/guard
+and handler rules (`runCall_wrong_state`, `runCall_ok_in_state`,
+`runCall_in_state_matches`, `runHandlerBody_unauthorized`,
+`runHandlerBody_arity_mismatch`, `runHandlerBody_linear_dropped_of_body`,
+`runHandlerBody_ok_next_state`, `runHandlerBody_ok_no_next_state`,
+`runHandlerBody_ok_unknown_next_state`, `runCall_ok_next_state`,
+`Interpreter_call_unknown_handler`), and message-evaluation isolation
+(`evalOperand`, `execSend` and `execSends` never modify storage, typestate,
+events, capabilities or the contract). `CanvasCore.Semantics` proves the
+arithmetic and contract facts (`maxU128_add_one_overflows`,
+`checkedSubU_underflow`, `checkedRemI_min_neg_one_overflows`,
+`call_keeps_contract`). The full six-core-rule and checker-soundness
+development (honest effects, no write after send, full bounded execution and
+checker soundness/completeness) remains future work.
 
 ```bash
 cd lean && lake build   # Lean 4.36.0 via elan; pinned in lean/lean-toolchain

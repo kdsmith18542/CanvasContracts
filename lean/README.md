@@ -97,10 +97,13 @@ truncated CBOR is refused before checking.
 
 ## Not yet done
 
-- Full proofs of the six core rules and of the checker itself (asset
-  conservation, honest effects, no write after send, typestate, bounded
-  execution, checker soundness/completeness). `CanvasCore/Proofs.lean` now
-  covers access-control capability provenance, mint/burn capability and
-  declared-asset checks, and message-evaluation isolation from storage/state.
+- Full proofs of the six core rules and of the checker itself (honest effects,
+  no write after send, bounded execution, checker soundness/completeness).
+  `CanvasCore/Proofs.lean` now covers access-control capability provenance,
+  mint/burn capability and declared-asset checks, checked-amount bounds and
+  conservation (`checkedAddU`/`checkedSubU`/`checkedMulU`, mint/merge results),
+  linear-use consumption/abort behavior, typestate guard/transition and handler
+  arity/authorization/linear-drop rules, and message-evaluation isolation from
+  storage/state.
 - Wire the `lean` job into any new CI runners as needed; the existing CI
   workflow builds `core_cli` before the Lean-dependent Rust tests.
