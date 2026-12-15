@@ -276,6 +276,30 @@ impl Lowerer<'_> {
         nodes
     }
 
+    fn check_branch_value_escapes(
+        &self,
+        branch_nodes: &[NodeId],
+        label: &str,
+        branch_name: &str,
+    ) -> Result<(), GraphLoweringError> {
+        let branch_set: HashSet<NodeId> = branch_nodes.iter().copied().collect();
+        for conn in &self.ir.connections {
+            if !branch_set.contains(&conn.source) || branch_set.contains(&conn.target) {
+                continue;
+            }
+            let is_flow = conn.source_port == "flow_out"
+                || conn.source_port.ends_with("_flow")
+                || conn.target_port == "flow_in";
+            if !is_flow {
+                return Err(GraphLoweringError::new(format!(
+                    "{label}: branch `{branch_name}` value output `{}` from node `{}` feeds node `{}` outside the branch; branch-local values cannot escape a dynamic branch",
+                    conn.source_port, conn.source, conn.target
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn lower_branch_nodes(
         &mut self,
         if_id: NodeId,
@@ -283,6 +307,7 @@ impl Lowerer<'_> {
         branch_nodes: &[NodeId],
         label: &str,
         branch_name: &str,
+        allow_value_nodes: bool,
     ) -> Result<Vec<Stmt>, GraphLoweringError> {
         self.flow
             .insert((if_id, "true_flow".to_string()), port == "true_flow");
@@ -308,7 +333,7 @@ impl Lowerer<'_> {
                 }
                 self.lower_node(&node)?;
             }
-            if self.last_value != outer_last {
+            if self.last_value != outer_last && !allow_value_nodes {
                 return Err(GraphLoweringError::new(format!(
                     "{label}: branch `{branch_name}` contains a value-producing node; dynamic branches with result values are not lowered yet"
                 )));
@@ -348,14 +373,34 @@ impl Lowerer<'_> {
                 )));
             }
         }
+        let shared_has_result = shared.iter().any(|id| {
+            self.ir
+                .nodes
+                .get(id)
+                .is_some_and(|shared_node| node_produces_result(&shared_node.node_type))
+        });
         then_nodes.retain(|id| !shared.contains(id));
         let mut else_nodes = false_nodes_all;
         else_nodes.retain(|id| !shared.contains(id));
+        self.check_branch_value_escapes(&then_nodes, label, "then")?;
+        self.check_branch_value_escapes(&else_nodes, label, "else")?;
 
-        let then_body =
-            self.lower_branch_nodes(node.id, "true_flow", &then_nodes, label, "then")?;
-        let else_body =
-            self.lower_branch_nodes(node.id, "false_flow", &else_nodes, label, "else")?;
+        let then_body = self.lower_branch_nodes(
+            node.id,
+            "true_flow",
+            &then_nodes,
+            label,
+            "then",
+            shared_has_result,
+        )?;
+        let else_body = self.lower_branch_nodes(
+            node.id,
+            "false_flow",
+            &else_nodes,
+            label,
+            "else",
+            shared_has_result,
+        )?;
         // Both arms are emitted, so the shared tail after the If is reachable
         // whichever run-time condition holds.
         self.flow.insert((node.id, "true_flow".to_string()), true);
@@ -1270,6 +1315,13 @@ impl Lowerer<'_> {
             notes,
         })
     }
+}
+
+fn node_produces_result(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "Add" | "Subtract" | "Multiply" | "Divide" | "And" | "Or" | "Not" | "ReadStorage"
+    )
 }
 
 fn is_identifier_name(name: &str) -> bool {
