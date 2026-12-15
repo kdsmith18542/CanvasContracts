@@ -14,6 +14,7 @@ use canvas_contracts::artifact::hash::{
 use canvas_contracts::artifact::{ArtifactBuildOutput, SafetyReport, CORE_CHECK_SCHEMA};
 use canvas_contracts::config::Config;
 use canvas_contracts::core::graph_lowering::lower_graph;
+use canvas_contracts::core::value_flow::analyze_value_flow;
 use canvas_contracts::core::CoreType;
 use canvas_contracts::types::{Connection, Port, Position, ValueType, VisualGraph, VisualNode};
 use canvas_contracts::{
@@ -71,6 +72,17 @@ fn storage_rw_artifact_emits_canonical_coreir_and_checker_report() {
     assert_eq!(report.core_ir.notes, expected_notes);
     assert_eq!(report.core_ir.reason, None);
     assert!(report.trust_assumptions.is_empty());
+    assert_eq!(
+        report.value_flow,
+        Some(analyze_value_flow(&lowered.contract)),
+        "safety report embeds the graph's CoreIR value-flow analysis"
+    );
+    let value_flow = report.value_flow.as_ref().unwrap();
+    assert_eq!(value_flow.schema, "canvas.value-flow.v1");
+    assert_eq!(value_flow.contract, lowered.contract.name);
+    assert_eq!(value_flow.handlers.len(), 1);
+    assert_eq!(value_flow.handlers[0].handler, "main");
+    assert!(value_flow.handlers[0].sends.is_empty());
 
     let manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
     let verified = verify_artifact_manifest(&output.manifest_path).unwrap();
@@ -769,10 +781,43 @@ fn verify_rejects_tampered_or_missing_trust_assumptions() {
     );
 }
 
-/// `artifact verify` must re-run the Lean checker instead of trusting the
-/// bundle's own `core-check.json`: a stored "accepted" report is only the
-/// builder's claim. The bundle is built with the real checker, then verified
-/// with a stand-in checker that refuses; verify has to fail.
+#[test]
+fn verify_rejects_missing_or_tampered_value_flow_section() {
+    let (_tmp, output) = build_fixture("storage_rw");
+    let report_path = &output.safety_report_path;
+    let original = std::fs::read_to_string(report_path).unwrap();
+
+    let mut report: serde_json::Value = serde_json::from_str(&original).unwrap();
+    report.as_object_mut().unwrap().remove("value_flow");
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing the value_flow section"),
+        "unexpected error: {error}"
+    );
+
+    let mut report: serde_json::Value = serde_json::from_str(&original).unwrap();
+    report["value_flow"]["handlers"][0]["handler"] = serde_json::json!("tampered");
+    std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+    let mut manifest = inspect_artifact_manifest(&output.manifest_path).unwrap();
+    manifest.validation.safety_report_hash =
+        hash_value_prefixed(&canonicalize_json_value(&report)).unwrap();
+    manifest.write_to_path(&output.manifest_path).unwrap();
+    let error = verify_artifact_manifest(&output.manifest_path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("value_flow does not match"),
+        "unexpected error: {error}"
+    );
+}
+
 #[test]
 fn verify_checks_storage_upgrade_compatibility_against_previous_artifact() {
     let (_old_tmp, old) = build_fixture("storage_rw");
@@ -887,6 +932,10 @@ fn verify_checks_storage_upgrade_compatibility_against_previous_artifact() {
     );
 }
 
+/// `artifact verify` must re-run the Lean checker instead of trusting the
+/// bundle's own `core-check.json`: a stored "accepted" report is only the
+/// builder's claim. The bundle is built with the real checker, then verified
+/// with a stand-in checker that refuses; verify has to fail.
 #[cfg(unix)]
 #[test]
 fn verify_reruns_checker_instead_of_trusting_stored_report() {

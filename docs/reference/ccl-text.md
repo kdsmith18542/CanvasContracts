@@ -414,7 +414,10 @@ fields are decimal strings (`bound` may be `null` for dynamic bounds). For
 cumulative cap itself remains enforced by the generated runtime counter map,
 so `within_limit` does not by itself prove the daily counter unnecessary. This
 is a static abstract interpretation, not an SMT proof: values that are dynamic
-or straddle the bound are reported `unproven`, never silently passed.
+or straddle the bound are reported `unproven`, never silently passed. Graph
+artifacts that lower to CoreIR embed the CoreIR `value_flow` report in their
+signed `safety-report.json`; the CCL `limit` comparisons are attached by
+`ccl::value_flow` / `ccl analyze`.
 
 ## Tests
 

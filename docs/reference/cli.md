@@ -225,9 +225,11 @@ the graph's canonical CoreIR byte for byte, and requires
 `manifest.validation.core_check_hash` to match an accepted `core-check.json`
 for the same CoreIR hash with a well-formed `checker_sha256`. A
 `not_lowerable` report is accepted only when lowering fails with the recorded
-`reason` and no lowered metadata, notes or `core.cbor` are present.
-Verification prints the CoreIR hash (and checker report hash when bound) on
-success.
+`reason` and no lowered metadata, notes, `value_flow` or `core.cbor` are
+present. Lowered reports must carry the `value_flow` section
+(`canvas.value-flow.v1`); verification recomputes it from the graph's CoreIR
+and rejects a missing or tampered section. Verification prints the CoreIR hash
+(and checker report hash when bound) on success.
 
 With `--upgrade-from <PREVIOUS>`, both the verified bundle and the previous
 artifact (directory or packed bundle) must carry internally consistent lowered

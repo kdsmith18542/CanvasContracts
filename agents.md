@@ -425,7 +425,13 @@ signatures never satisfy `--trusted-signers`.
   intervals are unproven; `per day` compares one call's outgoing total while
   the runtime counter enforces the daily cap). CLI `ccl analyze --input
   <file> [--json]` emits text or `canvas.ccl-value-flow.v1` JSON with decimal
-  string u128 bounds.
+  string u128 bounds. CoreIR-lowered artifact builds embed the deterministic
+  `value_flow` report (`canvas.value-flow.v1`) in `safety-report.json` (so it
+  is covered by the signed report hash); `artifact verify` recomputes
+  `analyze_value_flow(&lowered.contract)` and rejects missing/tampered
+  sections, while `not_lowerable` reports must omit `value_flow`. The
+  `storage_rw` golden `safety_report_hash` was regenerated intentionally for
+  this field; WASM/WIT/ABI/graph hashes and `dormancy_oracle` are unchanged.
 - **`ccl compile`**: CLI parses CCL, lowers to CoreIR, compiles through the
   CoreIR WASM back end, validates against `baals-wasm-v1`, writes `--out`, and
   with `--check` requires `core_cli` to accept canonical CoreIR; `--json`

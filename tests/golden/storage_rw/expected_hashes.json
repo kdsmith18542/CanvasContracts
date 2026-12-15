@@ -5,7 +5,7 @@
   "wasm_hash": "sha256:b48eea0767347d28bc9f192bd4616a9f331320aef069891a68a0530ad5eb3a65",
   "wit_hash": "sha256:3297aa65fc1b6a3d60796ed03eec3e87d1885663cc96bfcec1854dfd02d33faf",
   "json_abi_hash": "sha256:487e4a053a3460707fdcb0c97f603e1cdac053b5990bc3cdf7b940f9cf0d4920",
-  "safety_report_hash": "sha256:8a57584500db298a4e03418125fe359fd04f9b59516e99597425c40336ffddf6",
+  "safety_report_hash": "sha256:908f30613911f416947f2822e7bf25838f29ef24fc8810528cf3f6657004df94",
   "wasm_size_bytes": 3390,
   "imports": [
     "env.baals_emit_event",

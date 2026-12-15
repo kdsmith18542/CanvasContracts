@@ -102,7 +102,11 @@ operations, `if` joins branches unless the condition is a constant boolean,
 both operands. `ccl::value_flow` attaches CCL `limit` comparisons using
 statically evaluated constant bounds (`within_limit`, `exceeds_limit`,
 `unproven`); see [CCL text syntax](ccl-text.md#value-flow-analysis) and CLI
-`ccl analyze`.
+`ccl analyze`. For graphs that lower to CoreIR, `artifact build` embeds the
+deterministic `value_flow` report in `safety-report.json` (and therefore under
+the signed report hash); `artifact verify` recomputes it from the graph's
+canonical CoreIR and rejects a missing or tampered section, while
+`not_lowerable` reports must omit it.
 `artifact verify --manifest <new> --upgrade-from <previous>` applies the same
 check to two artifact bundles (manifest paths or packed archives) after
 verifying the new bundle and checking both bundles' graph/safety-report/

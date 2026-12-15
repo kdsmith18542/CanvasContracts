@@ -24,6 +24,7 @@ use crate::{
         graph_lowering::lower_graph,
         lean_checker::{locate_core_cli, run_lean_checker, CheckerViolation},
         schema::{check_schema_compatibility, SchemaCompatibility},
+        value_flow::{analyze_value_flow, ValueFlowReport},
         wasm_backend::compile_core_contract,
         CoreContract,
     },
@@ -136,6 +137,10 @@ pub struct SafetyReport {
     pub trust_assumptions: Vec<String>,
     #[serde(default)]
     pub core_ir: CoreIrReport,
+    /// Deterministic conservative outgoing value-flow analysis of the lowered
+    /// CoreIR (`canvas.value-flow.v1`); present only for lowered bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_flow: Option<ValueFlowReport>,
 }
 
 /// Deterministic CoreIR section of the safety report.
@@ -286,7 +291,7 @@ pub fn build_artifact_bundle(
         forbidden_features.push("floating-point".to_string());
     }
 
-    let (core_ir_report, core_bytes, core_check) = match lowered_result {
+    let (core_ir_report, core_bytes, core_check, value_flow) = match lowered_result {
         Ok(lowered) => {
             let bytes = lowered.contract.canonical_bytes().map_err(|error| {
                 CanvasError::Validation(format!("CoreIR CBOR encoding failed: {error}"))
@@ -295,6 +300,7 @@ pub fn build_artifact_bundle(
                 CanvasError::Validation(format!("CoreIR hashing failed: {error}"))
             })?;
             let check = run_build_core_check(&bytes, &core_ir_hash)?;
+            let value_flow = analyze_value_flow(&lowered.contract);
             let mut notes = lowered.notes.clone();
             notes.push(COREIR_BACKEND_NOTE.to_string());
             (
@@ -309,6 +315,7 @@ pub fn build_artifact_bundle(
                 },
                 Some(bytes),
                 Some(check),
+                Some(value_flow),
             )
         }
         Err(error) => (
@@ -321,6 +328,7 @@ pub fn build_artifact_bundle(
                 notes: Vec::new(),
                 reason: Some(error.message.clone()),
             },
+            None,
             None,
             None,
         ),
@@ -370,6 +378,7 @@ pub fn build_artifact_bundle(
         errors,
         trust_assumptions: expected_trust_assumptions(graph, &imports),
         core_ir: core_ir_report,
+        value_flow,
     };
 
     let safety_report_value =
@@ -881,6 +890,22 @@ fn verify_artifact_directory(
                 )));
             }
         }
+        let expected_value_flow = analyze_value_flow(&lowered.contract);
+        match &safety_report.value_flow {
+            Some(reported) if reported == &expected_value_flow => {}
+            Some(_) => {
+                return Err(CanvasError::Validation(
+                    "Safety report value_flow does not match the graph's lowered CoreIR analysis"
+                        .to_string(),
+                ));
+            }
+            None => {
+                return Err(CanvasError::Validation(
+                    "Safety report is missing the value_flow section for a lowered CoreIR bundle"
+                        .to_string(),
+                ));
+            }
+        }
         if manifest.validation.core_check_hash.is_none() {
             return Err(CanvasError::Validation(
                 "Manifest has no validation.core_check_hash for a lowered CoreIR bundle; the Lean checker report is required"
@@ -926,6 +951,12 @@ fn verify_artifact_directory(
         if !safety_report.core_ir.notes.is_empty() {
             return Err(CanvasError::Validation(
                 "Safety report marks CoreIR as not_lowerable but carries CoreIR notes".to_string(),
+            ));
+        }
+        if safety_report.value_flow.is_some() {
+            return Err(CanvasError::Validation(
+                "Safety report marks CoreIR as not_lowerable but carries value_flow data"
+                    .to_string(),
             ));
         }
         if base_dir.join(CORE_CBOR_FILE).exists() {
