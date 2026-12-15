@@ -1,4 +1,5 @@
 import CanvasCore.Semantics
+import CanvasCore.Checker
 
 /-!
 # Core rule proofs
@@ -13,6 +14,8 @@ evaluation (`execSend`/`execSends`) cannot touch storage or typestate.
 -/
 
 namespace CanvasCore
+
+open CanvasCore.Checker
 
 /-! ## Access control: capabilities only come from `by role` -/
 
@@ -585,5 +588,165 @@ theorem Interpreter_call_unknown_handler (interpreter : Interpreter) (handlerNam
     interpreter.call handlerName args caller = .error (.unknownHandler handlerName) := by
   unfold Interpreter.call
   simp [hnotfound]
+
+/-! ## Messages after commit: sends only append, never mutate state -/
+
+theorem execSend_appends_sends (frame : Frame) (send : SendMessage) (frame' : Frame)
+    (h : execSend frame send = .ok frame') :
+    ∃ extra, frame'.sends = frame.sends ++ extra := by
+  unfold execSend at h
+  cases hrec : evalOperand frame send.recipient with
+  | error e => simp [hrec, bind, Except.bind] at h
+  | ok pair =>
+      rcases pair with ⟨recipient, frame1⟩
+      simp [hrec, bind, Except.bind] at h
+      have p1 := evalOperand_preserves_world frame send.recipient recipient frame1 hrec
+      cases hsvalue : send.value with
+      | none =>
+          simp [hsvalue] at h
+          cases h
+          exact ⟨[{ route := send.route, recipient := recipient, asset := none, amount := none }],
+            by simp [p1.2.2.2.2.2]⟩
+      | some transfer =>
+          simp [hsvalue] at h
+          cases hamount : evalOperand frame1 transfer.amount with
+          | error e => simp [hamount] at h
+          | ok apair =>
+              rcases apair with ⟨amountValue, frame2⟩
+              simp [hamount] at h
+              cases amountValue with
+              | uint amount =>
+                  simp at h
+                  cases h
+                  have p2 := evalOperand_preserves_world frame1 transfer.amount
+                    (.uint amount) frame2 hamount
+                  refine ⟨[{ route := send.route, recipient := recipient, asset := some transfer.asset, amount := some amount }], ?_⟩
+                  simp [p2.2.2.2.2.2, p1.2.2.2.2.2]
+              | unit => simp at h
+              | bool _ => simp at h
+              | int _ => simp at h
+              | text _ => simp at h
+              | bytes _ => simp at h
+
+theorem execSends_appends_sends (frame : Frame) (sends : List SendMessage) (frame' : Frame)
+    (h : execSends frame sends = .ok frame') :
+    ∃ extra, frame'.sends = frame.sends ++ extra := by
+  induction sends generalizing frame with
+  | nil =>
+      simp [execSends] at h
+      cases h
+      exact ⟨[], by simp⟩
+  | cons send rest ih =>
+      simp only [execSends] at h
+      cases hsend : execSend frame send with
+      | error e => simp [hsend, bind, Except.bind] at h
+      | ok frame1 =>
+          have hrest : execSends frame1 rest = .ok frame' := by
+            simpa [hsend, bind, Except.bind] using h
+          have p1 := execSend_appends_sends frame send frame1 hsend
+          have p2 := ih frame1 hrest
+          rcases p1 with ⟨extra1, h1⟩
+          rcases p2 with ⟨extra2, h2⟩
+          exact ⟨extra1 ++ extra2, by simp [h2, h1, List.append_assoc]⟩
+
+/-- Sends run after the body's state change: on success, returned storage,
+events and state are the post-body values, sends only append to the queue, and
+the send phase leaves storage/state/events untouched. -/
+theorem runHandlerBody_messages_after_commit (contract : CoreContract) (handler : Handler)
+    (args : List Value) (caller : Caller) (storage : Storage) (state : Option String)
+    (caps : List String) (frame1 frame2 : Frame) (outcome : HandlerOutcome)
+    (storage' : Storage) (state' : Option String)
+    (hauth : authorize handler caller = .ok caps)
+    (harity : args.length = handler.params.length)
+    (hbody : execStatements
+      { contract := contract, handler := handler, caller := caller, args := args,
+        capabilities := caps, storage := storage, state := state } handler.body = .ok frame1)
+    (hsends : execSends frame1 handler.sends = .ok frame2)
+    (hlive : frame2.linearLive = [])
+    (hnext : handler.nextState = none)
+    (hout : runHandlerBody contract handler args caller storage state =
+      .ok (outcome, storage', state')) :
+    storage' = frame1.storage ∧
+    state' = frame1.state ∧
+    outcome.state = frame1.state ∧
+    outcome.events = frame1.events ∧
+    outcome.sends = frame2.sends ∧
+    frame2.storage = frame1.storage ∧
+    frame2.events = frame1.events ∧
+    ∃ extra, frame2.sends = frame1.sends ++ extra := by
+  have p := execSends_preserves_world frame1 handler.sends frame2 hsends
+  have hsent := execSends_appends_sends frame1 handler.sends frame2 hsends
+  unfold runHandlerBody at hout
+  have harity' : (args.length != handler.params.length) = false := by simp [harity]
+  simp [hauth, harity', hbody, hsends, hlive, hnext] at hout
+  rcases hout with ⟨h1, h2, h3⟩
+  subst outcome
+  subst storage'
+  subst state'
+  exact ⟨p.2.2.1, p.2.2.2.1, p.2.2.2.1, p.2.2.2.2,
+    rfl, p.2.2.1, p.2.2.2.2, hsent⟩
+
+/-! ## Checker effect/linear rules preserve existing violations and flag violations -/
+
+theorem useOperand_preserves_violations (state : HandlerCheck) (operand : Operand)
+    (v : Violation) (hv : v ∈ state.violations) :
+    v ∈ (useOperand state operand).violations := by
+  cases operand with
+  | lit literal => exact hv
+  | param index =>
+      by_cases hlt : index < state.handler.params.length
+      · simp [useOperand, hlt, hv]
+      · simp only [useOperand, hlt, ite_false]
+        simp [addViolation]
+        exact Or.inr hv
+  | var id =>
+      cases hfind : state.bound.find? (fun entry => entry.1 == id) with
+      | none =>
+          simp only [useOperand, hfind]
+          simp [addViolation]
+          exact Or.inr hv
+      | some entry =>
+          rcases entry with ⟨bid, linear⟩
+          cases linear with
+          | false => simpa [useOperand, hfind] using hv
+          | true =>
+              by_cases hlive : id ∈ state.linearLive
+              · simp [useOperand, hfind, hlive, hv]
+              · by_cases hcons : id ∈ state.linearConsumed
+                · simp [useOperand, hfind, hlive, hcons, addViolation, hv]
+                · simp [useOperand, hfind, hlive, hcons, addViolation, hv]
+
+theorem useOperand_linear_reuse_violation (state : HandlerCheck) (id bid : Nat)
+    (hfind : state.bound.find? (fun entry => entry.1 == id) = some (bid, true))
+    (hnotlive : id ∉ state.linearLive) (hcons : id ∈ state.linearConsumed) :
+    Violation.linearUsedTwice state.handler.name id ∈
+      (useOperand state (.var id)).violations := by
+  simp [useOperand, hfind, hnotlive, hcons, addViolation]
+
+theorem checkStorageRead_undeclared_map (state : HandlerCheck) (map : String) (operand : Operand)
+    (hdecl : isDeclaredMap state.contract map = false) :
+    Violation.undeclaredStorageMap state.handler.name map ∈
+      (checkStorageRead state map operand).violations := by
+  unfold checkStorageRead
+  simp only [hdecl, Bool.not_false, ite_true]
+  apply useOperand_preserves_violations
+  simp [addViolation]
+
+theorem checkStorageRead_missing_read_effect (state : HandlerCheck) (map : String)
+    (operand : Operand) (hdecl : isDeclaredMap state.contract map = true)
+    (huse : usesReadOrWrite state.handler map = false) :
+    Violation.missingEffect state.handler.name s!"read({map})" ∈
+      (checkStorageRead state map operand).violations := by
+  unfold checkStorageRead
+  simp only [hdecl, Bool.not_true, huse, Bool.not_false, ite_true]
+  apply useOperand_preserves_violations
+  simp [addViolation]
+
+theorem checkExpr_now_missing_effect (state : HandlerCheck)
+    (hnow : usesNow state.handler = false) :
+    Violation.missingEffect state.handler.name "now" ∈ (checkExpr state .now).violations := by
+  unfold checkExpr
+  simp only [hnow]
+  simp [addViolation]
 
 end CanvasCore

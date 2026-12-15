@@ -224,10 +224,17 @@ signatures never satisfy `--trusted-signers`.
   `evalExpr_assetMint_result`, `evalExpr_assetMerge_result`), linear-use
   consumption/abort behavior (`evalOperand_var_*`, literal linear
   preservation), typestate/guard and handler rules (`runCall_*`,
-  `runHandlerBody_*`, `Interpreter_call_unknown_handler`), and that
+  `runHandlerBody_*`, `Interpreter_call_unknown_handler`), that
   `evalOperand`/`execSend`/`execSends` preserve storage, typestate, events,
-  capabilities and the contract. Full proofs of honest effects, no write after
-  send, bounded execution and checker soundness remain future work.
+  capabilities and the contract, and messages-after-commit
+  (`execSend_appends_sends`, `execSends_appends_sends`,
+  `runHandlerBody_messages_after_commit`). It also imports
+  `CanvasCore.Checker` and proves rule-violation lemmas:
+  `useOperand_preserves_violations`, `useOperand_linear_reuse_violation`,
+  `checkStorageRead_undeclared_map`, `checkStorageRead_missing_read_effect`
+  and `checkExpr_now_missing_effect`. Full proofs of honest-effects
+  preservation, bounded execution and checker soundness/completeness remain
+  future work.
 - **Signed arithmetic lockstep**: Lean `checkedRemI` rejects `i128::MIN % -1`
   with `overflow` like Rust `checked_rem` and the WASM `$i128_divrem` trap;
   `tests/lean_differential_tests.rs` toolbox scenario includes `int_rem` calls
