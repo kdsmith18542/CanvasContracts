@@ -582,8 +582,8 @@ signatures never satisfy `--trusted-signers`.
 - **EVM Solidity prototype**: `src/evm/mod.rs`
   (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
   `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
-  `by role <Role>` handlers and `by actor <Actor>` handlers, no sends, typed
-  contract typestate (declared states indexed into
+  `by role <Role>` handlers and `by actor <Actor>` handlers, native `Native`
+  sends with locked write handlers, typed contract typestate (declared states indexed into
   `uint256 _canvasState`, constructor initial state, `in_state` require,
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
@@ -615,7 +615,14 @@ signatures never satisfy `--trusted-signers`.
   supported (ordering on unit/bool refused), `Payment` as `_toU128(msg.value)`
   with all handlers of a payment-using contract generated `payable` (zero-value
   calls map to `Some(0)`; missing-payment distinction is not representable in
-  EVM), `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
+  EVM), native `SendMessage` route `"native"` with declared `Native` asset,
+  address recipient and uint128 amount executed after body/next_state via
+  `_canvasSendNative` (recipient failure reverts `"native send failed"`);
+  contracts with sends add `_canvasNonReentrant` to write/send/next_state/
+  PutStorage/SetState handlers using lock slot keccak256("canvas.reentrancy.lock")
+  while read-only handlers stay open; non-native routes, value-less sends,
+  non-Native assets and text recipients refused,
+  `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
@@ -627,12 +634,12 @@ signatures never satisfy `--trusted-signers`.
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
-  yet; queued sends, composite types, `VerifySignature` are refused with
-  reasons.
+  yet; `CallContract`/non-native sends, composite types, `VerifySignature`
+  are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (9 tests) compiles `simple_arithmetic`,
+  `tests/evm_backend_tests.rs` (10 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
   installed, plus refusal tests;
@@ -645,7 +652,11 @@ signatures never satisfy `--trusted-signers`.
   non-payment contract has neither `payable` nor `msg.value`;
   `actor_guards_use_dedicated_access_control_roles` checks actor guard import/
   inheritance/constructor admin/domain-separated onlyRole source and collision
-  refusal with a CoreIR role named `canvas.actor:buyer`.
+  refusal with a CoreIR role named `canvas.actor:buyer`;
+  `native_send_generates_helper_lock_and_write_modifiers` checks `_canvasSendNative`,
+  modifier/lock placement (write handler locked, read query unlocked), no-lock
+  plain contracts, and refusals for non-native route, value-less send,
+  non-Native asset, text recipient and missing Native declaration.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
@@ -677,14 +688,22 @@ signatures never satisfy `--trusted-signers`.
   keccak256("canvas.actor:buyer") to Alice, Alice succeeds matching CoreIR
   actor binding, Bob fails while CoreIR binding points to Alice, non-admin
   grant fails without assigning, revoke blocks Alice while anyone stays open,
-  and admin rebinding lets Bob succeed matching CoreIR).
+  and admin rebinding lets Bob succeed matching CoreIR, and a full CCL Escrow
+  with actor buyer, role Arbiter, payment deposit, typestate Open->Released and
+  native release executes: unauthorized deposit fails, admin grants both roles,
+  Alice deposits 50 wei via payment, over-release 60 fails atomically, arbiter
+  releases 50 to Dave emitting Released("escrow"), `_canvasState` slot 1 becomes
+  1, held["escrow"] slot 2 becomes 0, Dave balance 50, contract balance 0,
+  held_amount query 0, later deposit/release wrong state; source locks write
+  handlers with _canvasNonReentrant, leaves query unlocked and emits
+  `_canvasSendNative(p0, v0);`).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
   bytes32 ABI args, indexed event topics and uint8 unit words (`"0"`), accepts
-  per-call `value` with funded callers, and hashes string/bytes mapping slot
-  keys as raw key bytes plus slot (fixed from double-hash), and is a test
-  oracle only. See
+  per-call `value` with funded callers, hashes string/bytes mapping slot keys
+  as raw key bytes plus slot (fixed from double-hash), and returns optional
+  `balanceReads`/`balances` plus `contractBalance`, and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

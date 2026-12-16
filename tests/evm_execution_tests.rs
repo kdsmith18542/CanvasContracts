@@ -39,10 +39,6 @@ fn run_evm_with_options(
     storage_reads: &[JsonValue],
     block: Option<JsonValue>,
 ) -> Option<JsonValue> {
-    if !harness_available() {
-        eprintln!("skipping EVM execution check: frontend npm dependencies are not installed");
-        return None;
-    }
     let mut request = json!({
         "source": source,
         "deployCaller": DEPLOYER,
@@ -51,6 +47,14 @@ fn run_evm_with_options(
     });
     if let Some(block) = block {
         request["block"] = block;
+    }
+    run_evm_request(&request)
+}
+
+fn run_evm_request(request: &JsonValue) -> Option<JsonValue> {
+    if !harness_available() {
+        eprintln!("skipping EVM execution check: frontend npm dependencies are not installed");
+        return None;
     }
     let mut child = Command::new("node")
         .arg(repo_root().join("frontend/scripts/evm_harness.cjs"))
@@ -69,8 +73,9 @@ fn run_evm_with_options(
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
-        "EVM harness failed:\n{}\nsource:\n{source}",
-        String::from_utf8_lossy(&output.stderr)
+        "EVM harness failed:\n{}\nsource:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        request["source"].as_str().unwrap_or("<none>")
     );
     Some(serde_json::from_slice(&output.stdout).expect("harness stdout must be JSON"))
 }
@@ -1832,6 +1837,169 @@ contract Vault {
         126
     );
     assert_eq!(evm["storage"][0]["value"], "126");
+}
+
+#[test]
+fn ccl_escrow_actor_role_payment_and_native_release_execute_on_evm() {
+    const ACTOR_ROLE: &str = "0xe780941ef12e6bdde6267f22407d0cc9eaa1fc602bc589fce373c9b5be0e39ef";
+    const ARBITER_ROLE: &str = "0x66ae3b283a48f831e498ed19b34104a55fcc846c8f57a7483d05db3950b34f11";
+    const ESCROW_CCL: &str = r#"
+contract EvmEscrow {
+  asset Native: u128
+  role Arbiter
+  states Open | Released
+
+  storage {
+    held: Map<text, Native>
+  }
+
+  handler deposit() in Open
+    by actor buyer
+    uses write(held), read(held), emit(Deposited)
+  {
+    held.put("escrow", payment)
+    emit Deposited(sender, held.get("escrow"))
+  }
+
+  handler release(to: Address, amount: u128) in Open -> Released
+    by role Arbiter
+    uses write(held), send(native), emit(Released)
+  {
+    let c = held.take("escrow", amount)
+    emit Released("escrow")
+    send native to to <- c
+  }
+
+  handler held_amount()
+    by anyone
+    uses read(held), emit(HeldAmount)
+  {
+    emit HeldAmount(held.get("escrow"))
+  }
+}
+"#;
+    let contract = parse_contract(ESCROW_CCL).expect("escrow CCL must parse");
+    let core = contract.to_core().expect("escrow CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled.source.contains(
+        "function deposit() external payable onlyRole(keccak256(bytes(\"canvas.actor:buyer\"))) _canvasNonReentrant {"
+    ));
+    assert!(compiled.source.contains(
+        "function release(address p0, uint128 p1) external payable onlyRole(keccak256(bytes(\"Arbiter\"))) _canvasNonReentrant {"
+    ));
+    assert!(compiled
+        .source
+        .contains("function held_amount() external payable {"));
+    assert!(compiled.source.contains("_canvasSendNative(p0, v0);"));
+    assert!(compiled.source.contains("modifier _canvasNonReentrant()"));
+    assert!(compiled
+        .source
+        .contains("function _canvasSendNative(address recipient, uint128 amount) internal"));
+    let calls = json!([
+        {"name": "deposit", "args": [], "caller": EVE, "value": "50"},
+        {"name": "grantRole", "args": [ACTOR_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "deposit", "args": [], "caller": ALICE, "value": "50"},
+        {"name": "grantRole", "args": [ARBITER_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "release", "args": [DAVE, "60"], "caller": BOB},
+        {"name": "release", "args": [DAVE, "50"], "caller": BOB},
+        {"name": "held_amount", "args": []},
+        {"name": "deposit", "args": [], "caller": ALICE, "value": "10"},
+        {"name": "release", "args": [DAVE, "1"], "caller": BOB},
+    ]);
+    let reads = json!([
+        {"keyType": "string", "key": "escrow", "slotIndex": 2, "valueType": "uint128"},
+        {"kind": "direct", "slotIndex": 1, "valueType": "uint256"},
+    ]);
+    let request = json!({
+        "source": compiled.source,
+        "calls": calls,
+        "storageReads": reads,
+        "balanceReads": [DAVE],
+    });
+    let Some(evm) = run_evm_request(&request) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(core);
+    let eve_paying = Caller::anyone().with_address(EVE).with_payment(50);
+    let mut alice_buyer = Caller::anyone().with_address(ALICE).with_payment(50);
+    alice_buyer
+        .actors
+        .insert("buyer".to_string(), ALICE.to_string());
+    let bob_arbiter = Caller::anyone().with_address(BOB).with_role("Arbiter");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "deposit",
+        &[],
+        &eve_paying,
+        "deposit without actor role",
+    );
+    assert_eq!(evm["calls"][1]["ok"], true, "admin grant actor role");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][2],
+        "deposit",
+        &[],
+        &alice_buyer,
+        "buyer deposits 50 through payment",
+    );
+    assert_eq!(evm["calls"][3]["ok"], true, "admin grant arbiter role");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "release",
+        &[Value::Text(DAVE.to_string()), Value::UInt(60)],
+        &bob_arbiter,
+        "over-release fails atomically",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "release",
+        &[Value::Text(DAVE.to_string()), Value::UInt(50)],
+        &bob_arbiter,
+        "arbiter releases 50 to dave",
+    );
+    assert_eq!(interpreter.state(), Some("Released"));
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][6],
+        "held_amount",
+        &[],
+        &Caller::anyone().with_address(DEPLOYER),
+        "read-only query after release",
+    );
+    let mut alice_buyer_10 = Caller::anyone().with_address(ALICE).with_payment(10);
+    alice_buyer_10
+        .actors
+        .insert("buyer".to_string(), ALICE.to_string());
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][7],
+        "deposit",
+        &[],
+        &alice_buyer_10,
+        "deposit after release is wrong state",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][8],
+        "release",
+        &[Value::Text(DAVE.to_string()), Value::UInt(1)],
+        &bob_arbiter,
+        "release after release is wrong state",
+    );
+    assert_eq!(interpreter.state(), Some("Released"));
+    assert_eq!(
+        interpreter
+            .balance("held", &Value::Text("escrow".to_string()))
+            .unwrap(),
+        0
+    );
+    assert_eq!(evm["storage"][0]["value"], "0");
+    assert_eq!(evm["storage"][1]["value"], "1");
+    assert_eq!(evm["balances"][0]["balance"], "50");
+    assert_eq!(evm["contractBalance"], "0");
 }
 
 fn hash_contract() -> CoreContract {

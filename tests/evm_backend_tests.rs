@@ -1,7 +1,8 @@
 use canvas_contracts::{
     core::{
-        graph_lowering::lower_graph, AssetDecl, AssetKind, BinaryOp, CallerSpec, CoreContract,
-        CoreType, ExprKind, Handler, Literal, Operand, Param, Stmt, StorageField, ValueId,
+        graph_lowering::lower_graph, AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec,
+        CoreContract, CoreType, Effect, ExprKind, Handler, Literal, Operand, Param, SendMessage,
+        Stmt, StorageField, ValueId,
     },
     evm::{compile_core_to_solidity, EVM_BACKEND_SCHEMA},
     types::VisualGraph,
@@ -523,6 +524,127 @@ fn actor_guards_use_dedicated_access_control_roles() {
         .unwrap_err()
         .to_string()
         .contains("rename the actor or the colliding role"));
+}
+
+#[test]
+fn native_send_generates_helper_lock_and_write_modifiers() {
+    let mut payout = empty_handler("payout");
+    payout.params = vec![
+        Param {
+            name: "to".to_string(),
+            ty: CoreType::Address { chain: None },
+        },
+        Param {
+            name: "amount".to_string(),
+            ty: CoreType::UInt { bits: 128 },
+        },
+    ];
+    payout.uses = vec![
+        Effect::Write("held".to_string()),
+        Effect::Send("native".to_string()),
+    ];
+    payout.sends = vec![SendMessage {
+        route: "native".to_string(),
+        recipient: Operand::Param(0),
+        value: Some(AssetTransfer {
+            asset: "Native".to_string(),
+            amount: Operand::Param(1),
+        }),
+    }];
+    let mut query = empty_handler("query");
+    query.uses = vec![Effect::Read("held".to_string())];
+    let contract = CoreContract::new("SendEscrow")
+        .with_assets(vec![AssetDecl {
+            name: "Native".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_storage(vec![StorageField {
+            name: "held".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Asset("Native".to_string())),
+                max_entries: None,
+            },
+        }])
+        .with_handler(payout.clone())
+        .with_handler(query);
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled
+        .source
+        .contains("function payout(address p0, uint128 p1) external _canvasNonReentrant {"));
+    assert!(compiled.source.contains("_canvasSendNative(p0, p1);"));
+    assert!(compiled.source.contains("modifier _canvasNonReentrant()"));
+    assert!(compiled
+        .source
+        .contains("function _canvasSendNative(address recipient, uint128 amount) internal"));
+    assert!(compiled.source.contains("canvas.reentrancy.lock"));
+    assert!(compiled.source.contains("function query() external {"));
+    assert!(!compiled
+        .source
+        .contains("function query() external _canvasNonReentrant"));
+
+    let plain = CoreContract::new("Plain").with_handler(empty_handler("ping"));
+    let compiled_plain = compile_core_to_solidity(&plain).unwrap();
+    assert!(!compiled_plain.source.contains("_canvasSendNative"));
+    assert!(!compiled_plain.source.contains("_canvasNonReentrant"));
+
+    let with_send = |send: SendMessage| {
+        let mut bad = payout.clone();
+        bad.sends = vec![send];
+        CoreContract::new("BadSend")
+            .with_assets(vec![AssetDecl {
+                name: "Native".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_handler(bad)
+    };
+    let non_native_route = with_send(SendMessage {
+        route: "call".to_string(),
+        recipient: Operand::Param(0),
+        value: None,
+    });
+    assert!(compile_core_to_solidity(&non_native_route)
+        .unwrap_err()
+        .to_string()
+        .contains("only the `native` route"));
+    let valueless_native = with_send(SendMessage {
+        route: "native".to_string(),
+        recipient: Operand::Param(0),
+        value: None,
+    });
+    assert!(compile_core_to_solidity(&valueless_native)
+        .unwrap_err()
+        .to_string()
+        .contains("value-less native message"));
+    let wrong_asset = with_send(SendMessage {
+        route: "native".to_string(),
+        recipient: Operand::Param(0),
+        value: Some(AssetTransfer {
+            asset: "Coin".to_string(),
+            amount: Operand::Param(1),
+        }),
+    });
+    assert!(compile_core_to_solidity(&wrong_asset)
+        .unwrap_err()
+        .to_string()
+        .contains("only the `Native` asset"));
+    let text_recipient = with_send(SendMessage {
+        route: "native".to_string(),
+        recipient: Operand::Lit(Literal::Text("0xrecipient".to_string())),
+        value: Some(AssetTransfer {
+            asset: "Native".to_string(),
+            amount: Operand::Param(1),
+        }),
+    });
+    assert!(compile_core_to_solidity(&text_recipient)
+        .unwrap_err()
+        .to_string()
+        .contains("must be address-typed"));
+    let undeclared_native = CoreContract::new("NoNative").with_handler(payout);
+    assert!(compile_core_to_solidity(&undeclared_native)
+        .unwrap_err()
+        .to_string()
+        .contains("must declare a `Native` asset"));
 }
 
 #[test]

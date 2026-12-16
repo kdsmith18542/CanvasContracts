@@ -38,7 +38,7 @@ local EVM execution harness is a test oracle only.
 ## Supported CoreIR subset
 
 - one or more handlers with `by anyone`, `by role <Role>` or `by actor <Actor>`,
-  and no queued sends;
+  and optional native `Native`-asset sends (see below);
 - `CallerSpec::Role(role)` handlers inherit OpenZeppelin `AccessControl`
   (`contract Canvas... is AccessControl`) and receive an
   `onlyRole(keccak256(bytes("<role>")))` modifier. The generated constructor
@@ -126,6 +126,20 @@ local EVM execution harness is a test oracle only.
   `msg.value` is always present: a missing payment cannot be distinguished from
   a zero payment, so generated EVM handlers treat a zero-value call as
   `Some(0)` (parity tests always pass an explicit payment, including zero);
+- native outgoing sends are supported for `SendMessage` with route `"native"`,
+  a value `Some(AssetTransfer { asset: "Native", amount })`, an `Address`-typed
+  recipient operand and a declared `Native` asset. The handler body and
+  `next_state`/state writes execute first; then generated
+  `_canvasSendNative(recipient, amount)` performs a low-level call with value
+  and reverts `"native send failed"` if the recipient call fails. Events are
+  emitted before the call (matching CoreIR events-before-queued-messages
+  ordering). When a contract has any send, every write handler (any handler
+  with sends, `next_state`, `uses write`/`send`, or a `PutStorage`/`SetState`
+  body, recursively through `If`) receives a `_canvasNonReentrant` modifier;
+  it sets a lock at `keccak256("canvas.reentrancy.lock")` before the body and
+  clears it after the outgoing calls. Read-only handlers do not carry the lock
+  and remain callable during a callback; EVM revert rollback also rolls back
+  the lock. Adversarial recipient-callback tests are still pending;
 - `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
   `bytes` operands: generated code calls the helper `_canvasSha256(bytes
   memory)` which runs the EVM `sha256` precompile and returns a 32-byte
@@ -142,7 +156,8 @@ local EVM execution harness is a test oracle only.
 
 ## Refused with a reason
 
-- queued sends (`CallContract`/`TransferValue`);
+- `CallContract` and non-`native` send routes, value-less native messages,
+  non-`Native` asset sends, and text-typed native recipients;
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`);
 - `VerifySignature` (no Ed25519 EVM precompile);
@@ -160,7 +175,7 @@ prototype detail; this is not yet an upgrade-safe storage layout.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` (9 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (10 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
@@ -183,13 +198,18 @@ contract without Payment has neither `payable` nor `msg.value`.
 inherit AccessControl, receive the domain-separated actor role modifier,
 grant admin in the constructor, and refuse a CoreIR role name colliding with
 the actor mapping.
+`native_send_generates_helper_lock_and_write_modifiers` checks the send helper,
+lock modifier placement (write/send handler locked, read-only query unlocked),
+unmodified contracts without sends, and refusal of non-native routes,
+value-less native messages, non-`Native` assets, text recipients and missing
+`Native` declaration.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (13 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (14 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -267,7 +287,19 @@ the same call sequences with the CoreIR reference `Interpreter`:
   without assigning; after revoking Alice's role the handler fails again while
   `by anyone` remains open; the admin can rebind the actor role to Bob and
   Bob then succeeds matching CoreIR's rebinding. The EVM role id matches the
-  precomputed `keccak256("canvas.actor:buyer")`.
+  precomputed `keccak256("canvas.actor:buyer")`;
+- a full EVM-compatible CCL Escrow (`Map<text, Native>`) executes actor-gated
+  payment deposit, role-gated native release, typestate and Payment together:
+  deposit without the actor role fails; admin grants `canvas.actor:buyer` to
+  Alice and `Arbiter` to Bob; Alice deposits 50 wei through `payment`; a
+  release of 60 fails atomically; the arbiter releases 50 to Dave, emitting
+  `Released("escrow")`, moving `_canvasState` from Open (slot 1) to Released
+  (`1`) and zeroing `held["escrow"]` at slot 2; Dave's native balance becomes
+  50 and the contract balance becomes 0; the read-only `held_amount` query
+  returns 0; later deposit/release calls revert `wrong state`; the generated
+  source locks the payable actor/arbiter write handlers with
+  `_canvasNonReentrant`, leaves the query handler unlocked, and emits
+  `_canvasSendNative(p0, v0);`.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -283,11 +315,14 @@ may include a `value` (wei, decimal or 0x-hex string); the harness funds caller
 accounts for value transfers. Mapping storage reads hash `keccak256(raw_key .
 slot)`: value keys use their 32-byte ABI word and string/bytes keys use the raw
 key bytes (the earlier double-hash for dynamic keys was fixed after the Vault
-payment test exposed it).
+payment test exposed it). Optional `balanceReads: [address, ...]` returns
+post-call native account balances as decimal wei strings in `balances`, and the
+response always includes the deployed contract's `contractBalance`.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, queued sends, signature parity, broader edge-case execution
-vectors (including richer unit usage),
+deployment path, `CallContract` and non-native/typed message dispatch,
+adversarial recipient-callback/reentrancy tests, signature parity, broader
+edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

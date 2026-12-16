@@ -8,8 +8,8 @@
 //! `0.8.30` and is compiled with `solc` in the integration tests.
 
 use crate::core::{
-    BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, ExprKind, Handler, Literal, Operand,
-    Stmt, ValueId,
+    BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Literal,
+    Operand, Stmt, ValueId,
 };
 use crate::error::{CanvasError, CanvasResult};
 use std::collections::{BTreeMap, BTreeSet};
@@ -828,6 +828,7 @@ fn emit_handler(
     typestate: &TypestateInfo,
     declared_assets: &BTreeSet<String>,
     payable_contract: bool,
+    uses_sends: bool,
 ) -> CanvasResult<String> {
     let access_modifier = match &handler.by {
         CallerSpec::Anyone => String::new(),
@@ -842,12 +843,6 @@ fn emit_handler(
             )
         }
     };
-    if !handler.sends.is_empty() {
-        return reject(format!(
-            "handler `{}` queues outgoing messages; EVM message dispatch is not supported yet",
-            handler.name
-        ));
-    }
     check_identifier(&handler.name, "handler")?;
     let mut prologue = String::new();
     if let Some(expected) = &handler.in_state {
@@ -887,9 +882,59 @@ fn emit_handler(
     if let Some(next) = next_state {
         body.push_str(&format!("        _canvasState = {next};\n"));
     }
+    for send in &handler.sends {
+        if send.route != "native" {
+            return reject(format!(
+                "handler `{}` sends route `{}`; EVM queued sends support only the `native` route",
+                handler.name, send.route
+            ));
+        }
+        let Some(transfer) = &send.value else {
+            return reject(format!(
+                "handler `{}` sends a value-less native message; EVM native sends require a `Native` asset amount",
+                handler.name
+            ));
+        };
+        if transfer.asset != "Native" {
+            return reject(format!(
+                "handler `{}` sends asset `{}` on the native route; EVM queued sends support only the `Native` asset",
+                handler.name, transfer.asset
+            ));
+        }
+        if !declared_assets.contains("Native") {
+            return reject(format!(
+                "handler `{}` sends `Native`; the contract must declare a `Native` asset",
+                handler.name
+            ));
+        }
+        let (recipient_code, recipient_ty) = ctx.operand(&send.recipient)?;
+        if recipient_ty != SolType::Address {
+            return reject(format!(
+                "handler `{}` native send recipient must be address-typed, found {}",
+                handler.name,
+                recipient_ty.base()
+            ));
+        }
+        let (amount_code, amount_ty) = ctx.operand(&transfer.amount)?;
+        if amount_ty != SolType::Uint128 {
+            return reject(format!(
+                "handler `{}` native send amount must be uint128, found {}",
+                handler.name,
+                amount_ty.base()
+            ));
+        }
+        body.push_str(&format!(
+            "        _canvasSendNative({recipient_code}, {amount_code});\n"
+        ));
+    }
     let payable = if payable_contract { " payable" } else { "" };
+    let lock = if uses_sends && handler_needs_reentrancy_lock(handler) {
+        " _canvasNonReentrant"
+    } else {
+        ""
+    };
     Ok(format!(
-        "    function {}({}) external{payable}{access_modifier} {{\n{body}    }}\n",
+        "    function {}({}) external{payable}{access_modifier}{lock} {{\n{body}    }}\n",
         handler.name,
         params.join(", ")
     ))
@@ -915,6 +960,28 @@ fn contract_uses_payment(contract: &CoreContract) -> bool {
         .handlers
         .iter()
         .any(|handler| handler.body.iter().any(stmt_uses_payment))
+}
+
+fn stmt_writes_state(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::PutStorage { .. } | Stmt::SetState { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().any(stmt_writes_state) || else_body.iter().any(stmt_writes_state),
+        _ => false,
+    }
+}
+
+fn handler_needs_reentrancy_lock(handler: &Handler) -> bool {
+    !handler.sends.is_empty()
+        || handler.next_state.is_some()
+        || handler
+            .uses
+            .iter()
+            .any(|effect| matches!(effect, Effect::Write(_) | Effect::Send(_)))
+        || handler.body.iter().any(stmt_writes_state)
 }
 
 /// Compile a CoreIR contract into a Solidity source file.
@@ -997,6 +1064,10 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     let mut generator = Generator::new();
     let mut functions = String::new();
     let payable_contract = contract_uses_payment(contract);
+    let uses_sends = contract
+        .handlers
+        .iter()
+        .any(|handler| !handler.sends.is_empty());
     for handler in &contract.handlers {
         functions.push_str(&emit_handler(
             &mut generator,
@@ -1005,6 +1076,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
             &typestate,
             &declared_assets,
             payable_contract,
+            uses_sends,
         )?);
     }
     let mut events = String::new();
@@ -1062,7 +1134,17 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     } else if !functions.is_empty() && (!events.is_empty() || !storage_lines.is_empty()) {
         source.push('\n');
     }
+    if uses_sends {
+        source.push_str(
+            "\n    modifier _canvasNonReentrant() {\n        bytes32 slot = keccak256(\"canvas.reentrancy.lock\");\n        uint256 locked;\n        assembly {\n            locked := sload(slot)\n        }\n        require(locked == 0, \"reentrant call\");\n        assembly {\n            sstore(slot, 1)\n        }\n        _;\n        assembly {\n            sstore(slot, 0)\n        }\n    }\n\n",
+        );
+    }
     source.push_str(&functions);
+    if uses_sends {
+        source.push_str(
+            "\n    function _canvasSendNative(address recipient, uint128 amount) internal {\n        (bool ok, ) = payable(recipient).call{value: uint256(amount)}(\"\");\n        require(ok, \"native send failed\");\n    }\n",
+        );
+    }
     source.push_str(
         "\n    function _toU128(uint256 value) internal pure returns (uint128) {\n        require(value <= type(uint128).max, \"u128 overflow\");\n        return uint128(value);\n    }\n",
     );

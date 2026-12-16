@@ -350,7 +350,26 @@ async function main() {
   for (const read of request.storageReads || []) {
     storage.push({ lookup: read, ...(await readStorage(evm, deployed, read)) });
   }
-  process.stdout.write(JSON.stringify({ contract: compiled.name, deployed: hex(deployed.bytes), calls, storage }));
+  const balances = [];
+  for (const address of request.balanceReads || []) {
+    const accountAddress = createAddressFromString(address);
+    const account = await evm.stateManager.getAccount(accountAddress);
+    balances.push({
+      address: hex(accountAddress.bytes),
+      balance: (account?.balance ?? 0n).toString(),
+    });
+  }
+  const contractAccount = await evm.stateManager.getAccount(deployed);
+  process.stdout.write(
+    JSON.stringify({
+      contract: compiled.name,
+      deployed: hex(deployed.bytes),
+      calls,
+      storage,
+      balances,
+      contractBalance: (contractAccount?.balance ?? 0n).toString(),
+    }),
+  );
 }
 
 main().catch((error) => {
