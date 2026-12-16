@@ -23,6 +23,16 @@ pub use artifact::{
     EVM_ARTIFACT_VERIFY_SCHEMA,
 };
 
+mod build;
+pub use build::{
+    build_evm_artifact, default_evm_solc_script, read_evm_build_manifest, verify_evm_build,
+    EvmBuildManifest, EvmBuildVerifyReport, EvmCompilerSettings, EvmSolcCompiler, EvmSolcOutput,
+    EvmSolidityCompiler, EVM_BUILD_ABI_FILE, EVM_BUILD_BYTECODE_FILE, EVM_BUILD_EVM_VERSION,
+    EVM_BUILD_MANIFEST_FILE, EVM_BUILD_NOTES, EVM_BUILD_OPTIMIZER_RUNS, EVM_BUILD_REPORT_SCHEMA,
+    EVM_BUILD_RUNTIME_BYTECODE_FILE, EVM_BUILD_SCHEMA, EVM_BUILD_VERIFY_SCHEMA, EVM_NODE_ENV,
+    EVM_SOLC_SCRIPT_ENV, EVM_SOLC_VERSION_PREFIX,
+};
+
 /// Schema identifier recorded by callers that emit EVM backend results.
 pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
 /// Pinned Solidity language/compiler compatibility for generated source.

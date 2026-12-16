@@ -704,6 +704,56 @@ canvas-contracts evm verify --manifest dist/StorageRW.evm/canvas.evm-artifact.js
 | `-m, --manifest <FILE>` | Artifact manifest (`canvas.evm-artifact.json`) path |
 | `--json` | Emit a `canvas.evm-artifact-verify.v1` JSON report on stdout |
 
+### `evm build`
+
+Package an EVM source artifact and compile it with the pinned `solc@0.8.30`
+Node helper (`frontend/scripts/evm_solc.cjs`, optimizer disabled/runs 200,
+`evmVersion: cancun`). Adds `contract.abi.json`, `contract.bytecode.hex`,
+`contract.runtime.hex` and `canvas.evm-build.json` (`canvas.evm-build.v1`) to
+the source artifact files. `--json` emits `canvas.evm-build-report.v1` with
+compiler version/settings, file list, hashes, decoded byte lengths and notes.
+Role/actor AccessControl builds require `@openzeppelin/contracts@5.6.1`
+imports through the helper's node_modules resolver. A missing helper/import or
+solc error creates no output; a non-empty output directory is refused without
+modifying its files. The bundle is unsigned, contains no deployment receipt,
+and does not embed imported sources.
+
+```bash
+canvas-contracts evm build --input tests/fixtures/storage_rw.json --out dist/StorageRW.build --json
+canvas-contracts evm build --input contract.ccl --ccl --out dist/Contract.build
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON, or CCL text when `--ccl` is given |
+| `-o, --out <DIR>` | Output build directory (must not exist or be empty) |
+| `--ccl` | Interpret the input as CCL text instead of graph JSON |
+| `--solc-script <FILE>` | Node solc helper script (default `CANVAS_EVM_SOLC_SCRIPT` or `frontend/scripts/evm_solc.cjs`) |
+| `--json` | Emit a `canvas.evm-build-report.v1` JSON report on stdout |
+
+### `evm verify-build`
+
+Verify an EVM bytecode/ABI build directory. Invokes the Node solc helper to
+recompile `contract.sol` with the recorded pinned settings; requires Node,
+`solc@0.8.30` and any imported OpenZeppelin sources to be resolvable. Checks
+manifest schema/fixed names/pinned compiler settings, the source artifact
+manifest hash and full source artifact verification, source metadata, ABI size/
+hash/canonical JSON, creation/runtime bytecode size/hash/hex length, exact
+compiler version, and recompiled ABI/creation/runtime byte-for-byte equality.
+`--json` emits `canvas.evm-build-verify.v1` with `verified: true` and ten
+checks; failures exit non-zero. No transaction is sent and no receipt is
+created.
+
+```bash
+canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-build.json --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Build manifest (`canvas.evm-build.json`) path |
+| `--solc-script <FILE>` | Node solc helper script (default `CANVAS_EVM_SOLC_SCRIPT` or `frontend/scripts/evm_solc.cjs`) |
+| `--json` | Emit a `canvas.evm-build-verify.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the

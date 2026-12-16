@@ -7,6 +7,8 @@ canvas-contracts evm compile --input storage_rw.json --out StorageRW.sol --json
 canvas-contracts evm compile --input contract.ccl --ccl --out Contract.sol
 canvas-contracts evm package --input storage_rw.json --out dist/StorageRW.evm --json
 canvas-contracts evm verify --manifest dist/StorageRW.evm/canvas.evm-artifact.json --json
+canvas-contracts evm build --input storage_rw.json --out dist/StorageRW.build --json
+canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-build.json --json
 ```
 
 Graph input is lowered with `graph_lowering::lower_graph` first; `--ccl` parses
@@ -32,10 +34,11 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 `@openzeppelin/contracts/access/AccessControl.sol` import to be available.
 
 This is a prototype, not yet a production deployment target. It is available
-through the library API and the `evm compile`/`evm package`/`evm verify` CLI
-commands. `evm package` emits a verifiable source artifact (see below), but
-there is no Tauri command, network deployment path, solc bytecode/ABI
-generation pipeline, OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or
+through the library API and the `evm compile`/`evm package`/`evm verify`/
+`evm build`/`evm verify-build` CLI commands. `evm package` emits a verifiable
+source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
+(see below), but there is no Tauri command, network deployment/broadcast path
+or deployment receipt, OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or
 production EVM node. The local EVM execution harness is a test oracle only.
 
 ## Supported CoreIR subset
@@ -205,9 +208,10 @@ empty:
   `solidity_pragma`, fixed file names, byte sizes and `sha256:` hashes for
   source/core.json/core.cbor, `core_ir_hash`, recorded `graph_hash` /
   `ccl_text_hash`, lowering notes and deterministic artifact notes. The notes
-  state that this prototype artifact does not contain solc bytecode, ABI
-  metadata or deployment receipts, and that AccessControl output requires
-  pinned solc 0.8.30 plus `@openzeppelin/contracts@5.6.1`.
+  state that this prototype source artifact does not contain solc bytecode,
+  ABI metadata or deployment receipts, and that AccessControl output requires
+  pinned solc 0.8.30 plus `@openzeppelin/contracts@5.6.1`; `evm build` adds
+  those compiled outputs separately.
 
 `--json` emits `canvas.evm-package-report.v1` with the artifact schema, file
 list, manifest path, contract/handler metadata, hashes and notes. A refused
@@ -235,6 +239,62 @@ whose shape is checked, not recomputed; re-run `evm package` on the original
 input to compare. Rust API: `evm::{package_evm_artifact, prepare_evm_artifact,
 write_evm_artifact, verify_evm_artifact, read_evm_artifact_manifest}` with
 `EVM_ARTIFACT_*` constants and manifest/report types.
+
+## Bytecode and ABI builds
+
+`evm build --input <graph.json|file.ccl> --out <DIR> [--ccl] [--json]
+[--solc-script <FILE>]` writes the same source artifact files plus:
+
+- `contract.abi.json` - canonical pretty-printed Solidity ABI JSON array;
+- `contract.bytecode.hex` - `0x`-prefixed lowercase creation bytecode, no
+  whitespace/newline;
+- `contract.runtime.hex` - `0x`-prefixed lowercase deployed/runtime bytecode;
+- `canvas.evm-build.json` - `canvas.evm-build.v1` manifest binding the source
+  artifact manifest hash (`artifact_manifest_sha256`), source hash/size,
+  contract/handlers, pinned compiler metadata (`name: "solc"`, full version,
+  optimizer disabled with runs 200, `evmVersion: "cancun"`), ABI/bytecode
+  file names, byte sizes, decoded byte lengths and `sha256:` hashes, plus
+  limitation notes (unsigned, no deployment receipt, no bundled graph/CCL or
+  imported OpenZeppelin sources).
+
+Compilation runs through the Node helper `frontend/scripts/evm_solc.cjs` using
+the pinned `solc@0.8.30` npm dev dependency and the same recursive import
+resolver as the test harness (`@openzeppelin/contracts@5.6.1` is required for
+generated role/actor AccessControl contracts). The helper defaults to the
+checkout path and can be overridden with `--solc-script` or
+`CANVAS_EVM_SOLC_SCRIPT`; Node can be overridden with `CANVAS_NODE`. A refused
+build (missing helper/import, solc error, non-pinned solc version, invalid
+hex/ABI) does not create a partial output directory; an existing non-empty
+output directory is refused without modifying or deleting its files.
+`--json` emits `canvas.evm-build-report.v1` with compiler settings, file list,
+hashes, decoded lengths and notes.
+
+`evm verify-build --manifest <DIR>/canvas.evm-build.json [--json]
+[--solc-script <FILE>]` requires Node, the pinned solc package and any imports
+needed by `contract.sol`. It runs ten checks:
+
+1. manifest schema/backend/pragma, fixed file names and pinned compiler
+   settings (solc `0.8.30...`, optimizer disabled/runs 200, `cancun`);
+2. `canvas.evm-artifact.json` hash against `artifact_manifest_sha256`;
+3. full source artifact verification (source/CoreIR/hashes/regeneration);
+4. source and contract/handler metadata against the source artifact;
+5. `contract.abi.json` size, hash, JSON-array shape and canonical pretty ABI;
+6. `contract.bytecode.hex` size, hash, lowercase `0x` hex and decoded length;
+7. `contract.runtime.hex` size, hash, lowercase `0x` hex and decoded length;
+8. recompilation with the recorded settings and exact compiler-version match;
+9. recompiled ABI byte-for-byte equality with `contract.abi.json`;
+10. recompiled creation and runtime bytecode equality with both hex files.
+
+Success emits `canvas.evm-build-verify.v1` with `verified: true` and ten
+`checks`. Tampering with the source, source artifact manifest, ABI, either
+bytecode file, build manifest names/settings is rejected; a self-consistent
+manifest rewrite of ABI or bytecode hashes is caught by recompilation.
+`evm verify-build` proves local reproducibility against the pinned compiler
+environment, not publisher authenticity, and it never broadcasts a
+transaction or records a deployment receipt. Rust API:
+`evm::{build_evm_artifact, verify_evm_build, read_evm_build_manifest,
+EvmSolcCompiler, EvmSolidityCompiler}` with `EVM_BUILD_*` constants and
+manifest/report/settings types.
 
 ## Verification
 
@@ -269,13 +329,21 @@ value-bearing custom routes, invalid route names, text route recipients,
 value-less native messages, non-`Native` assets, text native recipients and
 missing `Native` declaration.
 
-`tests/evm_cli_tests.rs` (5 tests) runs the `evm compile` command for the graph fixture
+`tests/evm_cli_tests.rs` (7 tests) runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract. It also packages graph and CCL artifacts,
 asserts manifest/report fields and CCL AccessControl import, verifies both
 bundles, refuses a non-empty output directory, and rejects tampered source,
-`core.json`, `core.cbor`, manifest file names and `contract_name`.
+`core.json`, `core.cbor`, manifest file names and `contract_name`. It also
+builds graph and OpenZeppelin-importing CCL artifacts with pinned solc
+(`contract.abi.json`, creation/runtime bytecode, `canvas.evm-build.json`),
+verifies both, checks `evm verify-build` metadata and ten checks, refuses a
+missing solc helper without creating output, refuses a non-empty build
+directory without deleting existing files, and rejects tampered source,
+artifact manifest, ABI, bytecode/runtime, fixed manifest names, compiler
+version and self-consistent ABI/bytecode rewrites. Build tests skip with a
+message when pinned solc/Node are unavailable.
 
 `tests/evm_execution_tests.rs` (16 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
@@ -415,8 +483,8 @@ to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
 Remaining EVM work is substantial: Tauri integration and a production deployment
-path, solc bytecode/ABI packaging beyond source artifacts, typed cross-contract
-arguments/return values and interface imports, signature parity, broader
+path/broadcast receipts, typed cross-contract arguments/return values and
+interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the

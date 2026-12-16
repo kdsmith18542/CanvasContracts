@@ -648,13 +648,30 @@ signatures never satisfy `--trusted-signers`.
   handlers, and byte-for-byte Solidity regeneration from `core.json` (report
   `canvas.evm-artifact-verify.v1`, seven checks). Recorded graph/CCL provenance
   hashes are shape-checked only because original input is not bundled; the
-  artifact is unsigned and contains no solc bytecode/ABI or deployment
+  source artifact is unsigned and contains no solc bytecode/ABI or deployment
   receipts. Library API: `evm::{package_evm_artifact, prepare_evm_artifact,
   write_evm_artifact, verify_evm_artifact, read_evm_artifact_manifest}`.
-  No Tauri, production EVM deployment node or solc bytecode/ABI packaging
-  pipeline yet; value-bearing non-native routes, typed cross-contract
-  arguments/return values, composite types and `VerifySignature` are refused
-  with reasons.
+  `src/evm/build.rs` adds pinned-solc build packaging:
+  `evm build --input ... --out <DIR> [--ccl] [--solc-script <FILE>] [--json]`
+  writes the source artifact plus canonical `contract.abi.json`,
+  `contract.bytecode.hex`, `contract.runtime.hex` and `canvas.evm-build.json`
+  (`canvas.evm-build.v1`, report `canvas.evm-build-report.v1`), using Node
+  helper `frontend/scripts/evm_solc.cjs` with pinned solc 0.8.30, optimizer
+  disabled/runs 200, evmVersion cancun and recursive OpenZeppelin import
+  resolution; helper override `--solc-script`/`CANVAS_EVM_SOLC_SCRIPT`, Node
+  `CANVAS_NODE`. Builds compile before writing, refuse non-empty output without
+  modifying existing files, and clean up only build-owned directories.
+  `evm verify-build --manifest <FILE> [--json]` (report
+  `canvas.evm-build-verify.v1`, 10 checks) verifies the source artifact, file
+  hashes/shapes and pinned settings, then recompiles to require byte-identical
+  ABI/creation/runtime bytecode (self-consistent hash rewrites are caught by
+  recompilation). The bundle is unsigned, contains no deployment receipt and
+  does not embed imported sources; verification requires Node/solc/OZ.
+  Library API: `evm::{build_evm_artifact, verify_evm_build,
+  read_evm_build_manifest, EvmSolcCompiler, EvmSolidityCompiler}`.
+  No Tauri or production EVM deployment/broadcast path or deployment receipt
+  yet; value-bearing non-native routes, typed cross-contract arguments/return
+  values, composite types and `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
@@ -740,10 +757,16 @@ signatures never satisfy `--trusted-signers`.
   `auxSource` contract from a separate funded account with `$aux` placeholders
   in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
   events, and is a test oracle only.
-  `tests/evm_cli_tests.rs` (5 tests) covers `evm compile` graph/CCL reports and
+  `tests/evm_cli_tests.rs` (7 tests) covers `evm compile` graph/CCL reports and
   refusal, `evm package` graph+CCL artifact manifests/reports and verification,
-  non-empty output refusal, and tamper rejection for source, `core.json`,
-  `core.cbor`, manifest file names and `contract_name`. See
+  non-empty output refusal, tamper rejection for source, `core.json`,
+  `core.cbor`, manifest file names and `contract_name`, and `evm build`/
+  `evm verify-build`: graph and OpenZeppelin-importing CCL builds with ABI,
+  creation/runtime bytecode and `canvas.evm-build.v1`, 10 verification checks,
+  missing-helper refusal without output, non-empty output preservation, and
+  tamper rejection for source/artifact manifest/ABI/bytecode/runtime/fixed
+  names/compiler version plus self-consistent ABI/bytecode rewrites caught by
+  recompilation (skips with a message if pinned solc/Node is unavailable). See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

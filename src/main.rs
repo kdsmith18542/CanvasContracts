@@ -39,9 +39,11 @@ use canvas_contracts::{
     },
     error::{CanvasError, CanvasResult},
     evm::{
-        compile_core_to_solidity, package_evm_artifact, verify_evm_artifact, EvmArtifactInput,
-        EvmCompilation, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA,
-        SOLIDITY_PRAGMA,
+        build_evm_artifact, compile_core_to_solidity, package_evm_artifact, verify_evm_artifact,
+        verify_evm_build, EvmArtifactInput, EvmCompilation, EvmSolcCompiler,
+        EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE,
+        EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA,
+        EVM_BUILD_SCHEMA, SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -281,6 +283,36 @@ enum EvmCommands {
         #[arg(short, long)]
         manifest: String,
         /// Emit a `canvas.evm-artifact-verify.v1` JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Package source plus pinned-solc ABI and creation/runtime bytecode
+    Build {
+        /// Input file: canvas graph JSON by default, or CCL text with --ccl
+        #[arg(short, long)]
+        input: String,
+        /// Output build directory (must not exist or be empty)
+        #[arg(short, long)]
+        out: String,
+        /// Interpret the input as CCL text instead of a graph JSON file
+        #[arg(long, default_value_t = false)]
+        ccl: bool,
+        /// Node solc helper script (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
+        #[arg(long)]
+        solc_script: Option<String>,
+        /// Emit a `canvas.evm-build-report.v1` JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify solc ABI/bytecode outputs by source verification and recompilation
+    VerifyBuild {
+        /// Path to canvas.evm-build.json inside the build directory
+        #[arg(short, long)]
+        manifest: String,
+        /// Node solc helper script (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
+        #[arg(long)]
+        solc_script: Option<String>,
+        /// Emit a `canvas.evm-build-verify.v1` JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -1021,6 +1053,25 @@ fn main() -> CanvasResult<()> {
                 json,
             } => evm_package(input, out, *ccl, *json, &config_manager)?,
             EvmCommands::Verify { manifest, json } => evm_verify(manifest, *json)?,
+            EvmCommands::Build {
+                input,
+                out,
+                ccl,
+                solc_script,
+                json,
+            } => evm_build(
+                input,
+                out,
+                *ccl,
+                solc_script.as_deref(),
+                *json,
+                &config_manager,
+            )?,
+            EvmCommands::VerifyBuild {
+                manifest,
+                solc_script,
+                json,
+            } => evm_verify_build(manifest, solc_script.as_deref(), *json)?,
         },
 
         Some(Commands::Release { action }) => match action {
@@ -1463,6 +1514,125 @@ fn evm_verify(manifest: &str, json: bool) -> CanvasResult<()> {
         info!(
             "Source file: {} ({} bytes)",
             report.source_file, report.source_size_bytes
+        );
+    }
+    Ok(())
+}
+
+fn evm_build(
+    input: &str,
+    out: &str,
+    ccl: bool,
+    solc_script: Option<&str>,
+    json: bool,
+    config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let resolved = resolve_evm_input(input, ccl, config_manager)?;
+    let input_kind = resolved.input_kind.to_string();
+    let artifact_input = EvmArtifactInput {
+        input_kind: resolved.input_kind.to_string(),
+        core: resolved.core,
+        compiled: resolved.compiled,
+        graph_hash: resolved.graph_hash,
+        ccl_text_hash: resolved.ccl_text_hash,
+        lowering_notes: resolved.notes,
+    };
+    let compiler = EvmSolcCompiler::resolve(solc_script)?;
+    let (manifest, manifest_path) = build_evm_artifact(Path::new(out), &artifact_input, &compiler)?;
+    if json {
+        let report = serde_json::json!({
+            "schema": EVM_BUILD_REPORT_SCHEMA,
+            "build_schema": EVM_BUILD_SCHEMA,
+            "artifact_schema": &manifest.artifact_schema,
+            "backend_schema": &manifest.backend_schema,
+            "input_kind": input_kind,
+            "contract": &manifest.contract,
+            "contract_name": &manifest.contract_name,
+            "handlers": &manifest.handlers,
+            "solidity_pragma": &manifest.solidity_pragma,
+            "compiler": {
+                "name": &manifest.compiler.name,
+                "version": &manifest.compiler.version,
+                "optimizer_enabled": manifest.compiler.optimizer_enabled,
+                "optimizer_runs": manifest.compiler.optimizer_runs,
+                "evm_version": &manifest.compiler.evm_version,
+            },
+            "artifact_dir": out,
+            "manifest_path": manifest_path.display().to_string(),
+            "files": [
+                &manifest.source_file,
+                EVM_ARTIFACT_CORE_JSON_FILE,
+                EVM_ARTIFACT_CORE_CBOR_FILE,
+                &manifest.artifact_manifest_file,
+                &manifest.abi_file,
+                &manifest.bytecode_file,
+                &manifest.runtime_bytecode_file,
+                EVM_BUILD_MANIFEST_FILE,
+            ],
+            "source_size_bytes": manifest.source_size_bytes,
+            "source_sha256": &manifest.source_sha256,
+            "artifact_manifest_sha256": &manifest.artifact_manifest_sha256,
+            "abi_size_bytes": manifest.abi_size_bytes,
+            "abi_sha256": &manifest.abi_sha256,
+            "bytecode_size_bytes": manifest.bytecode_size_bytes,
+            "bytecode_sha256": &manifest.bytecode_sha256,
+            "bytecode_bytes": manifest.bytecode_bytes,
+            "runtime_bytecode_size_bytes": manifest.runtime_bytecode_size_bytes,
+            "runtime_bytecode_sha256": &manifest.runtime_bytecode_sha256,
+            "runtime_bytecode_bytes": manifest.runtime_bytecode_bytes,
+            "notes": &manifest.notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!(
+            "Built EVM artifact '{}' into {} ({})",
+            manifest.contract_name,
+            out,
+            manifest_path.display()
+        );
+        info!(
+            "Compiler: {} {} (optimizer {}, runs {}, evmVersion {})",
+            manifest.compiler.name,
+            manifest.compiler.version,
+            if manifest.compiler.optimizer_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            manifest.compiler.optimizer_runs,
+            manifest.compiler.evm_version
+        );
+        info!(
+            "ABI: {} ({} bytes); creation bytecode: {} ({} bytes); runtime bytecode: {} ({} bytes)",
+            manifest.abi_file,
+            manifest.abi_size_bytes,
+            manifest.bytecode_file,
+            manifest.bytecode_bytes,
+            manifest.runtime_bytecode_file,
+            manifest.runtime_bytecode_bytes
+        );
+        info!("Build manifest: {}", manifest_path.display());
+    }
+    Ok(())
+}
+
+fn evm_verify_build(manifest: &str, solc_script: Option<&str>, json: bool) -> CanvasResult<()> {
+    let compiler = EvmSolcCompiler::resolve(solc_script)?;
+    let report = verify_evm_build(Path::new(manifest), &compiler)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!(
+            "Verified EVM build '{}' ({}) with {} checks",
+            report.contract_name,
+            report.contract,
+            report.checks.len()
+        );
+        info!("Compiler: {}", report.compiler_version);
+        info!("ABI hash: {}", report.abi_sha256);
+        info!(
+            "Creation bytecode: {} bytes; runtime bytecode: {} bytes",
+            report.bytecode_bytes, report.runtime_bytecode_bytes
         );
     }
     Ok(())

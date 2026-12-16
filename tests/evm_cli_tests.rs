@@ -1,3 +1,4 @@
+use canvas_contracts::artifact::hash::hash_bytes_prefixed;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -35,6 +36,22 @@ fn run_evm_subcommand(subcommand: &str, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("run canvas-contracts evm {subcommand}: {error}"))
+}
+
+fn evm_solc_ready() -> bool {
+    let frontend = repo_root().join("frontend");
+    if !frontend.join("node_modules/solc").exists()
+        || !frontend.join("scripts/evm_solc.cjs").is_file()
+    {
+        return false;
+    }
+    Command::new("node")
+        .arg("-e")
+        .arg("require.resolve('solc')")
+        .current_dir(&frontend)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 fn assert_failure_contains(output: &Output, needle: &str) {
@@ -438,5 +455,404 @@ fn evm_cli_package_refuses_nonempty_output_and_verify_rejects_tampering() {
     )
     .unwrap();
     assert_failure_contains(&verify(&manifest_path), "contract_name");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn evm_cli_builds_bytecode_abi_bundle_and_verifies_with_solc() {
+    if !evm_solc_ready() {
+        eprintln!("skipping EVM build CLI test: pinned solc/Node are unavailable");
+        return;
+    }
+    let dir = temp_dir("build-graph");
+    let bundle = dir.join("build-bundle");
+    let fixture = repo_root().join("tests/fixtures/simple_arithmetic.json");
+    let report = parse_json(&run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&fixture),
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    ));
+    assert_eq!(report["schema"], "canvas.evm-build-report.v1");
+    assert_eq!(report["build_schema"], "canvas.evm-build.v1");
+    assert_eq!(report["artifact_schema"], "canvas.evm-artifact.v1");
+    assert_eq!(report["backend_schema"], "canvas.evm-solidity.v1");
+    assert_eq!(report["input_kind"], "graph");
+    assert_eq!(report["contract_name"], "CanvasSimple_Arithmetic");
+    assert_eq!(report["handlers"], serde_json::json!(["main"]));
+    assert_eq!(report["compiler"]["name"], "solc");
+    let compiler_version = report["compiler"]["version"].as_str().unwrap();
+    assert!(
+        compiler_version.starts_with("0.8.30+"),
+        "build must use pinned solc 0.8.30: {compiler_version}"
+    );
+    assert_eq!(report["compiler"]["optimizer_enabled"], false);
+    assert_eq!(report["compiler"]["optimizer_runs"], 200);
+    assert_eq!(report["compiler"]["evm_version"], "cancun");
+    assert_eq!(
+        report["files"],
+        serde_json::json!([
+            "contract.sol",
+            "core.json",
+            "core.cbor",
+            "canvas.evm-artifact.json",
+            "contract.abi.json",
+            "contract.bytecode.hex",
+            "contract.runtime.hex",
+            "canvas.evm-build.json"
+        ])
+    );
+    for file in report["files"].as_array().unwrap() {
+        assert!(
+            bundle.join(file.as_str().unwrap()).is_file(),
+            "build artifact must contain {file}"
+        );
+    }
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    assert_eq!(report["manifest_path"], path_string(&manifest_path));
+    let artifact_manifest_bytes = std::fs::read(bundle.join("canvas.evm-artifact.json")).unwrap();
+    assert_eq!(
+        report["artifact_manifest_sha256"],
+        hash_bytes_prefixed(&artifact_manifest_bytes)
+    );
+    let abi_bytes = std::fs::read(bundle.join("contract.abi.json")).unwrap();
+    assert_eq!(
+        abi_bytes.len() as u64,
+        report["abi_size_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(report["abi_sha256"], hash_bytes_prefixed(&abi_bytes));
+    let abi: Value = serde_json::from_slice(&abi_bytes).unwrap();
+    assert!(
+        abi.as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["type"] == "function" && entry["name"] == "main"),
+        "ABI must expose the main handler: {abi}"
+    );
+    let bytecode = std::fs::read_to_string(bundle.join("contract.bytecode.hex")).unwrap();
+    assert!(bytecode.starts_with("0x"));
+    assert!(bytecode.len() > 2);
+    assert_eq!((bytecode.len() - 2) % 2, 0);
+    assert_eq!(
+        bytecode.len() as u64,
+        report["bytecode_size_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(
+        ((bytecode.len() - 2) / 2) as u64,
+        report["bytecode_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(
+        report["bytecode_sha256"],
+        hash_bytes_prefixed(bytecode.as_bytes())
+    );
+    let runtime = std::fs::read_to_string(bundle.join("contract.runtime.hex")).unwrap();
+    assert!(runtime.starts_with("0x"));
+    assert!(
+        runtime.len() > 2 && runtime.len() < bytecode.len(),
+        "runtime bytecode ({}) should be non-empty and shorter than creation bytecode ({})",
+        runtime.len(),
+        bytecode.len()
+    );
+    assert_eq!(
+        runtime.len() as u64,
+        report["runtime_bytecode_size_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(
+        report["runtime_bytecode_sha256"],
+        hash_bytes_prefixed(runtime.as_bytes())
+    );
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["schema"], "canvas.evm-build.v1");
+    assert_eq!(manifest["artifact_schema"], "canvas.evm-artifact.v1");
+    assert_eq!(manifest["backend_schema"], "canvas.evm-solidity.v1");
+    assert_eq!(manifest["contract_name"], "CanvasSimple_Arithmetic");
+    assert_eq!(manifest["handlers"], serde_json::json!(["main"]));
+    assert_eq!(manifest["compiler"]["version"], compiler_version);
+    assert_eq!(manifest["source_sha256"], report["source_sha256"]);
+    assert_eq!(
+        manifest["artifact_manifest_sha256"],
+        report["artifact_manifest_sha256"]
+    );
+    assert_eq!(manifest["abi_sha256"], report["abi_sha256"]);
+    assert_eq!(manifest["bytecode_sha256"], report["bytecode_sha256"]);
+    assert_eq!(
+        manifest["runtime_bytecode_sha256"],
+        report["runtime_bytecode_sha256"]
+    );
+    assert!(manifest["notes"].as_array().unwrap().len() >= 3);
+    assert_eq!(manifest["source_file"], "contract.sol");
+    assert_eq!(
+        manifest["artifact_manifest_file"],
+        "canvas.evm-artifact.json"
+    );
+    assert_eq!(manifest["abi_file"], "contract.abi.json");
+    assert_eq!(manifest["bytecode_file"], "contract.bytecode.hex");
+    assert_eq!(manifest["runtime_bytecode_file"], "contract.runtime.hex");
+
+    let verified = parse_json(&run_evm_subcommand(
+        "verify-build",
+        &["--manifest", &path_string(&manifest_path), "--json"],
+    ));
+    assert_eq!(verified["schema"], "canvas.evm-build-verify.v1");
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["checks"].as_array().unwrap().len(), 10);
+    assert_eq!(verified["manifest_path"], path_string(&manifest_path));
+    assert_eq!(
+        verified["artifact_manifest_path"],
+        path_string(&bundle.join("canvas.evm-artifact.json"))
+    );
+    assert_eq!(verified["contract_name"], "CanvasSimple_Arithmetic");
+    assert_eq!(verified["handlers"], serde_json::json!(["main"]));
+    assert_eq!(verified["compiler_version"], compiler_version);
+    assert_eq!(verified["optimizer_enabled"], false);
+    assert_eq!(verified["optimizer_runs"], 200);
+    assert_eq!(verified["evm_version"], "cancun");
+    assert_eq!(verified["source_sha256"], report["source_sha256"]);
+    assert_eq!(verified["abi_sha256"], report["abi_sha256"]);
+    assert_eq!(verified["bytecode_sha256"], report["bytecode_sha256"]);
+    assert_eq!(
+        verified["runtime_bytecode_sha256"],
+        report["runtime_bytecode_sha256"]
+    );
+    assert_eq!(verified["bytecode_bytes"], report["bytecode_bytes"]);
+    assert_eq!(
+        verified["runtime_bytecode_bytes"],
+        report["runtime_bytecode_bytes"]
+    );
+    let plain_verify = run_evm_subcommand(
+        "verify-build",
+        &["--manifest", &path_string(&manifest_path)],
+    );
+    assert!(
+        plain_verify.status.success(),
+        "plain verify-build failed: {}",
+        String::from_utf8_lossy(&plain_verify.stderr)
+    );
+    let sentinel = bundle.join("keep-me.txt");
+    std::fs::write(&sentinel, "do not delete").unwrap();
+    let abi_before = std::fs::read(bundle.join("contract.abi.json")).unwrap();
+    let again = run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&fixture),
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    );
+    assert_failure_contains(&again, "not empty");
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "do not delete",
+        "non-empty output refusal must not remove existing files"
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("contract.abi.json")).unwrap(),
+        abi_before
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn evm_cli_build_supports_openzeppelin_imports_and_rejects_tampering() {
+    if !evm_solc_ready() {
+        eprintln!("skipping EVM build tamper CLI test: pinned solc/Node are unavailable");
+        return;
+    }
+    let dir = temp_dir("build-tamper");
+    let ccl_path = dir.join("packaged.ccl");
+    std::fs::write(
+        &ccl_path,
+        r#"contract Packaged {
+  asset Coin: u128
+  role Minter
+  storage {
+    balances: Map<Address, Coin>
+  }
+  handler mint(to: Address, amount: u128)
+    by role Minter
+    uses write(balances)
+  {
+    balances.put(to, Coin.mint(cap, amount))
+  }
+}
+"#,
+    )
+    .unwrap();
+    let missing_script = dir.join("missing-solc-helper.cjs");
+    let missing_out = dir.join("missing-helper-bundle");
+    let missing = run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&ccl_path),
+            "--ccl",
+            "--out",
+            &path_string(&missing_out),
+            "--solc-script",
+            &path_string(&missing_script),
+            "--json",
+        ],
+    );
+    assert_failure_contains(&missing, "solc helper script not found");
+    assert!(
+        !missing_out.exists(),
+        "a missing solc helper must not create an output directory"
+    );
+    let bundle = dir.join("build-bundle");
+    let report = parse_json(&run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&ccl_path),
+            "--ccl",
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    ));
+    assert_eq!(report["input_kind"], "ccl");
+    assert_eq!(report["contract_name"], "CanvasPackaged");
+    assert!(report["bytecode_bytes"].as_u64().unwrap() > 1000);
+    let abi: Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle.join("contract.abi.json")).unwrap())
+            .unwrap();
+    let abi_names: Vec<&str> = abi
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(
+        abi_names.contains(&"grantRole") && abi_names.contains(&"hasRole"),
+        "AccessControl ABI entries must be present for a role-guarded CCL contract: {abi_names:?}"
+    );
+    let build_manifest_path = bundle.join("canvas.evm-build.json");
+    let verify = || {
+        run_evm_subcommand(
+            "verify-build",
+            &["--manifest", &path_string(&build_manifest_path), "--json"],
+        )
+    };
+    assert!(
+        verify().status.success(),
+        "OpenZeppelin-importing build must verify: {}",
+        String::from_utf8_lossy(&verify().stderr)
+    );
+
+    let source_path = bundle.join("contract.sol");
+    let original_source = std::fs::read(&source_path).unwrap();
+    let mut tampered_source = original_source.clone();
+    tampered_source.extend_from_slice(b"\n// tampered\n");
+    std::fs::write(&source_path, &tampered_source).unwrap();
+    assert_failure_contains(&verify(), "contract.sol");
+    std::fs::write(&source_path, &original_source).unwrap();
+
+    let artifact_manifest_path = bundle.join("canvas.evm-artifact.json");
+    let original_artifact_manifest = std::fs::read(&artifact_manifest_path).unwrap();
+    let mut tampered_artifact_manifest = original_artifact_manifest.clone();
+    tampered_artifact_manifest.extend_from_slice(b"\n");
+    std::fs::write(&artifact_manifest_path, &tampered_artifact_manifest).unwrap();
+    assert_failure_contains(&verify(), "canvas.evm-artifact.json sha256 mismatch");
+    std::fs::write(&artifact_manifest_path, &original_artifact_manifest).unwrap();
+
+    let original_build_manifest = std::fs::read_to_string(&build_manifest_path).unwrap();
+    let mut manifest: Value = serde_json::from_str(&original_build_manifest).unwrap();
+    manifest["source_file"] = serde_json::json!("../contract.sol");
+    std::fs::write(
+        &build_manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_failure_contains(&verify(), "fixed EVM build artifact names");
+    manifest = serde_json::from_str(&original_build_manifest).unwrap();
+    manifest["compiler"]["version"] = serde_json::json!("0.8.29+commit.00000000");
+    std::fs::write(
+        &build_manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_failure_contains(&verify(), "not pinned solc 0.8.30");
+    std::fs::write(&build_manifest_path, &original_build_manifest).unwrap();
+
+    let abi_path = bundle.join("contract.abi.json");
+    let original_abi = std::fs::read(&abi_path).unwrap();
+    let mut tampered_abi = original_abi.clone();
+    tampered_abi.extend_from_slice(b"\n");
+    std::fs::write(&abi_path, &tampered_abi).unwrap();
+    assert_failure_contains(&verify(), "contract.abi.json size mismatch");
+    std::fs::write(&abi_path, &original_abi).unwrap();
+
+    let bytecode_path = bundle.join("contract.bytecode.hex");
+    let original_bytecode = std::fs::read_to_string(&bytecode_path).unwrap();
+    let mut tampered_chars: Vec<char> = original_bytecode.chars().collect();
+    let last = tampered_chars.len() - 1;
+    tampered_chars[last] = if tampered_chars[last] == '0' {
+        '1'
+    } else {
+        '0'
+    };
+    let tampered_bytecode: String = tampered_chars.into_iter().collect();
+    std::fs::write(&bytecode_path, &tampered_bytecode).unwrap();
+    assert_failure_contains(&verify(), "contract.bytecode.hex sha256 mismatch");
+    std::fs::write(&bytecode_path, &original_bytecode).unwrap();
+
+    let runtime_path = bundle.join("contract.runtime.hex");
+    let original_runtime = std::fs::read_to_string(&runtime_path).unwrap();
+    std::fs::write(&runtime_path, format!("{original_runtime}00")).unwrap();
+    assert_failure_contains(&verify(), "contract.runtime.hex size mismatch");
+    std::fs::write(&runtime_path, &original_runtime).unwrap();
+
+    let mut abi_value: Value = serde_json::from_slice(&original_abi).unwrap();
+    let mut changed = false;
+    for entry in abi_value.as_array_mut().unwrap() {
+        if entry["type"] == "function" && entry["name"] == "mint" {
+            entry["name"] = serde_json::json!("mni");
+            changed = true;
+            break;
+        }
+    }
+    assert!(changed, "mint handler must be present in generated ABI");
+    let tampered_abi = format!("{}\n", serde_json::to_string_pretty(&abi_value).unwrap());
+    std::fs::write(&abi_path, tampered_abi.as_bytes()).unwrap();
+    let mut manifest: Value = serde_json::from_str(&original_build_manifest).unwrap();
+    manifest["abi_sha256"] = serde_json::json!(hash_bytes_prefixed(tampered_abi.as_bytes()));
+    manifest["abi_size_bytes"] = serde_json::json!(tampered_abi.len());
+    std::fs::write(
+        &build_manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+    )
+    .unwrap();
+    assert_failure_contains(&verify(), "recompiled ABI differs from contract.abi.json");
+    std::fs::write(&abi_path, &original_abi).unwrap();
+    std::fs::write(&build_manifest_path, &original_build_manifest).unwrap();
+
+    let mut manifest: Value = serde_json::from_str(&original_build_manifest).unwrap();
+    manifest["bytecode_sha256"] =
+        serde_json::json!(hash_bytes_prefixed(tampered_bytecode.as_bytes()));
+    std::fs::write(
+        &build_manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(&bytecode_path, &tampered_bytecode).unwrap();
+    assert_failure_contains(
+        &verify(),
+        "recompiled bytecode differs from contract.bytecode.hex or contract.runtime.hex",
+    );
+    std::fs::write(&bytecode_path, &original_bytecode).unwrap();
+    std::fs::write(&build_manifest_path, &original_build_manifest).unwrap();
+    let final_verify = verify();
+    assert!(
+        final_verify.status.success(),
+        "restored build must verify: {}",
+        String::from_utf8_lossy(&final_verify.stderr)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
