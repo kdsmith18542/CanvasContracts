@@ -104,10 +104,16 @@ labelled `MOCK` and never presented as real node state.
 
 `canvas_contracts::deployment::{RolloutManager, BaalsRolloutBackend}` supports
 staged blue/green (`blue`/`green`) and canary (`stable`/`canary`) rollouts over
-a real `BaalsClient`. `deploy_slot` compiles the graph, calls the backend's
+a real `BaalsClient`. `deploy_slot` compiles the graph through
+`Compiler::compile_with_coreir` (the same CoreIR-first backend selection as CLI
+`compile`: lowerable graphs use the CoreIR WASM back end with no silent legacy
+fallback on a back-end refusal; non-lowerable graphs fall back to legacy),
+calls the backend's
 deployment path (`POST /api/v1/contracts/deploy` for HTTP BaaLS), and records a
 `canvas.rollout-receipt.v1` receipt with the actual contract id, transaction
-hash/block height when reported, gas, WASM hash and size. Failed deployments
+hash/block height when reported, gas, WASM hash and size, plus
+`compiler_backend` and the canonical `core_ir_hash` when the CoreIR back end
+was used. Older receipts without compiler metadata remain valid. Failed deployments
 record nothing, and the in-memory mock client is refused before a receipt can
 be created. `activate_slot`/`rollback` switch the active slot pointer; canary
 `update_canary_split` validates and records orchestration metadata, while

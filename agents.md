@@ -679,9 +679,14 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   BaaLS state and explicitly marks mock-client results `MOCK`.
   `src/deployment/rollout.rs` adds the real `RolloutManager` +
   `BaalsRolloutBackend`: staged `blue`/`green` or `stable`/`canary` slots compile
-  the graph, deploy through `BaalsClient` (`POST /api/v1/contracts/deploy` over
+  the graph through `Compiler::compile_with_coreir` (CoreIR back end for
+  lowerable graphs with no silent fallback on back-end refusal; legacy fallback
+  only when lowering is unsupported), deploy through `BaalsClient` (`POST /api/v1/contracts/deploy` over
   HTTP), and record only the backend's real result in `canvas.rollout-receipt.v1`
-  receipts (contract id, tx hash/block when reported, gas, WASM hash/size);
+  receipts (contract id, tx hash/block when reported, gas, WASM hash/size,
+  optional `compiler_backend` and canonical `core_ir_hash`; older receipts
+  without these fields stay loadable and state validation rejects mismatched
+  or malformed compiler metadata);
   failed deploys record nothing and the in-memory mock client is refused.
   `activate_slot`/`rollback` switch the active slot pointer and canary
   `update_canary_split` validates recorded split metadata (routing enforcement

@@ -370,8 +370,12 @@ export const RolloutPanel: React.FC<RolloutPanelProps> = ({
                                                 <div className="text-[10px] text-gray-500 space-y-0.5">
                                                     <div className="font-mono truncate" title={receipt.contract_id}>Contract: {shortValue(receipt.contract_id, 24)}</div>
                                                     <div>WASM: {formatBytes(receipt.wasm_size_bytes)} · gas {receipt.gas_used.toLocaleString()}</div>
+                                                    <div>Compiler: {receipt.compiler_backend ?? 'legacy (pre-metadata receipt)'}</div>
                                                     <div>Deployed: {formatDeployedAt(receipt.deployed_at)}</div>
                                                     <div className="font-mono truncate" title={receipt.wasm_hash}>Hash: {shortValue(receipt.wasm_hash, 26)}</div>
+                                                    {receipt.core_ir_hash && (
+                                                        <div className="font-mono truncate" title={receipt.core_ir_hash}>CoreIR: {shortValue(receipt.core_ir_hash, 26)}</div>
+                                                    )}
                                                     {receipt.transaction_hash && (
                                                         <div className="font-mono truncate" title={receipt.transaction_hash}>Tx: {shortValue(receipt.transaction_hash, 26)}</div>
                                                     )}

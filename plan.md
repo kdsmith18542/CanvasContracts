@@ -31,7 +31,7 @@ Tauri desktop editor.
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
-| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); `RolloutManager`/`BaalsRolloutBackend` provides real staged blue-green/canary BaaLS deployments with `canvas.rollout-receipt.v1` receipts and mock refusal; CLI `deployment rollout create/deploy/list/show/activate/rollback/split` persists validated `canvas.rollout-state.v1` state, and Tauri commands + TS wrappers expose the session manager, and the desktop Monitor **Staged Rollouts** panel (`RolloutPanel.tsx`) provides create/deploy/activate/rollback/split controls with mock-deploy refusal (canary split is routing metadata; legacy managers remain in-memory; no generic cloud/IaC apply backend) |
+| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); `RolloutManager`/`BaalsRolloutBackend` provides real staged blue-green/canary BaaLS deployments compiling via `Compiler::compile_with_coreir` with `canvas.rollout-receipt.v1` receipts recording compiler backend/CoreIR hash metadata and mock refusal; CLI `deployment rollout create/deploy/list/show/activate/rollback/split` persists validated `canvas.rollout-state.v1` state, and Tauri commands + TS wrappers expose the session manager, and the desktop Monitor **Staged Rollouts** panel (`RolloutPanel.tsx`) provides create/deploy/activate/rollback/split controls with mock-deploy refusal (canary split is routing metadata; legacy managers remain in-memory; no generic cloud/IaC apply backend) |
 | DormancyOracle | ✅ Validates, simulates, lowers end to end to CoreIR (`ExprKind::VerifySignature` -> `env.baals_verify_signature`, constant `DecodeProof` folding, dynamic `If` guarding `WriteStorage`), migrates to CCL (`verify_signature(...)`), builds a verified artifact (`tests/golden/dormancy_oracle/`) through the CoreIR WASM back end and deployed to a local BaaLS node. Local Resurgence nodes (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower and build through CoreIR; ChronoNode, network/external Resurgence nodes and dynamic proof JSON still need BaaLS host functions |
 | Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
@@ -1916,6 +1916,41 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       passed), `cargo test --test rollout_cli_tests` (4 passed), and full
       `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**520 passed, 0 failed,
       13 ignored**); `cargo fmt --all -- --check`, strict root clippy,
+      `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
+
+88. **Rollout deploys through the unified compiler with receipt provenance** -
+    done:
+    - `RolloutManager::deploy_slot` now calls `Compiler::compile_with_coreir`
+      instead of the legacy-only `Compiler::compile`, matching CLI `compile`
+      and artifact build: lowerable graphs deploy the CoreIR WASM back-end
+      output, lowerable graphs the back end refuses fail closed (no silent
+      legacy fallback), and only graphs outside the lowering subset fall back
+      to legacy.
+    - `RolloutReceipt` adds optional `compiler_backend` and canonical
+      `core_ir_hash` fields (serde default/skip-none). New receipts record
+      `"coreir"` + `sha256:<64 hex>` or `"legacy"` without a hash. State
+      validation accepts old receipts with both fields absent and rejects
+      unknown backends, malformed/missing hashes for CoreIR, or a hash attached
+      to a legacy backend.
+    - CLI receipt output, the rollout summary, and the Monitor rollout panel
+      display compiler backend/CoreIR hash when present; TypeScript receipt
+      types add the optional fields.
+    - Tests: new rollout unit test uses `simple_arithmetic` to assert the
+      deployed bytes/hash/size equal `compile_with_coreir` CoreIR output and
+      metadata matches, then `mixed_storage` to assert legacy fallback records
+      legacy with no CoreIR hash. Existing rollout state test adds corrupt
+      backend/hash cases and old-receipt compatibility. CLI HTTP deploy test
+      now expects unified compiler output and receipts record `"coreir"` +
+      valid CoreIR hash.
+    - Updated `docs/reference/cli.md`, `docs/deployment/README.md`, `agents.md`
+      and `plan.md`. Remaining plan gaps: full external
+      SMT/nonlinear/bit-vector solving, ChronoNode/network Resurgence and
+      dynamic `DecodeProof` lowering (BaaLS host functions still absent), and
+      generic cloud/IaC rollout backends.
+    - Verified: `cargo test --lib deployment::rollout` (6 passed),
+      `cargo test --test rollout_cli_tests` (4 passed), `npm run build`,
+      full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**521 passed, 0 failed,
+      13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
       `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
 
 ## Working Agreements

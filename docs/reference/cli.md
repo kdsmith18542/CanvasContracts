@@ -770,6 +770,16 @@ leaves the state file unchanged. An explicitly configured mock BaaLS client
 rollout deploys, so mock results can never be saved as receipts. Rollout state
 is a local CLI file, not an additional signed artifact.
 
+Rollout deployment compiles through the same unified
+`Compiler::compile_with_coreir` pipeline as CLI `compile`: graphs that lower to
+CoreIR are compiled by the CoreIR WASM back end and their receipts record
+`compiler_backend: "coreir"` plus the canonical `core_ir_hash`; graphs outside
+the lowering subset fall back to the legacy pipeline and record
+`compiler_backend: "legacy"` with no CoreIR hash. A lowerable graph refused by
+the CoreIR back end fails the deployment instead of silently falling back to
+legacy. Older persisted receipts without these optional metadata fields remain
+loadable.
+
 ### `monitor profile`
 
 Compile a graph under the monitoring module's `PerformanceProfiler` and report

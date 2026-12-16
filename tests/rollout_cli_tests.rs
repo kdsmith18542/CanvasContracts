@@ -568,11 +568,15 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     let blue: Value = serde_json::from_slice(&deploy_blue.stdout).unwrap();
     let graph: VisualGraph =
         serde_json::from_str(&std::fs::read_to_string(&graph_path).unwrap()).unwrap();
-    let expected_wasm = Compiler::new(&Config::default())
+    let expected = Compiler::new(&Config::default())
         .unwrap()
-        .compile(&graph)
-        .unwrap()
-        .wasm_bytes;
+        .compile_with_coreir(&graph)
+        .unwrap();
+    assert_eq!(
+        expected.metadata.get("backend").map(String::as_str),
+        Some("coreir")
+    );
+    let expected_wasm = expected.wasm_bytes.clone();
     assert_eq!(blue["schema_version"], ROLLOUT_RECEIPT_SCHEMA);
     assert_eq!(blue["rollout_id"], "bg");
     assert_eq!(blue["slot"], "blue");
@@ -583,6 +587,14 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     assert_eq!(blue["block_height"], Value::Null);
     assert_eq!(blue["wasm_hash"], hash_bytes_prefixed(&expected_wasm));
     assert_eq!(blue["wasm_size_bytes"], expected_wasm.len());
+    assert_eq!(blue["compiler_backend"], "coreir");
+    assert_eq!(
+        blue["core_ir_hash"].as_str(),
+        expected.metadata.get("core_ir_hash").map(String::as_str)
+    );
+    let core_ir_hash = blue["core_ir_hash"].as_str().unwrap();
+    assert_eq!(core_ir_hash.len(), "sha256:".len() + 64);
+    assert!(core_ir_hash.starts_with("sha256:"));
     assert!(blue["gas_used"].as_u64().unwrap() >= 1000);
     assert!(blue["deployed_at"].as_u64().unwrap() > 0);
 

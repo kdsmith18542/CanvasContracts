@@ -1570,6 +1570,15 @@ fn print_rollout_receipt(receipt: &RolloutReceipt, json: bool) -> CanvasResult<(
         "  wasm: {} bytes, hash {}",
         receipt.wasm_size_bytes, receipt.wasm_hash
     );
+    if let Some(backend) = &receipt.compiler_backend {
+        println!("  compiler backend: {backend}");
+    }
+    if let Some(hash) = &receipt.core_ir_hash {
+        println!("  core ir hash: {hash}");
+    }
+    if receipt.compiler_backend.is_none() {
+        println!("  compiler backend: not recorded by this receipt");
+    }
     println!("  gas used: {}", receipt.gas_used);
     if let Some(hash) = &receipt.transaction_hash {
         println!("  transaction hash: {hash}");
@@ -1608,13 +1617,17 @@ fn print_rollout_summary(rollout: &StagedRollout, json: bool) -> CanvasResult<()
         println!("  deployed slots: {}", receipts.len());
         for receipt in receipts {
             println!(
-                "    {}: contract {}, wasm {} ({} bytes), gas {}",
+                "    {}: contract {}, wasm {} ({} bytes), gas {}, compiler {}",
                 receipt.slot,
                 receipt.contract_id,
                 receipt.wasm_hash,
                 receipt.wasm_size_bytes,
-                receipt.gas_used
+                receipt.gas_used,
+                receipt.compiler_backend.as_deref().unwrap_or("unknown")
             );
+            if let Some(hash) = &receipt.core_ir_hash {
+                println!("      core ir hash: {hash}");
+            }
             if let Some(hash) = &receipt.transaction_hash {
                 println!("      transaction: {hash}");
             }

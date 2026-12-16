@@ -245,6 +245,14 @@ pub struct RolloutReceipt {
     pub transaction_hash: Option<String>,
     pub block_height: Option<u64>,
     pub gas_used: u64,
+    /// Compiler pipeline used for the deployed WASM (`"coreir"` or `"legacy"`).
+    /// Absent in receipts persisted before this metadata was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_backend: Option<String>,
+    /// Canonical CoreIR hash when the unified compiler selected the CoreIR
+    /// back end. Absent for legacy fallback and older receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_ir_hash: Option<String>,
     pub deployed_at: u64,
 }
 
@@ -392,6 +400,50 @@ fn validate_staged_rollout(rollout: &StagedRollout) -> CanvasResult<()> {
                 rollout.id
             )));
         }
+        match receipt.compiler_backend.as_deref() {
+            None => {
+                if receipt.core_ir_hash.is_some() {
+                    return Err(CanvasError::Validation(format!(
+                        "Rollout '{}' slot `{key}` records a CoreIR hash without a compiler backend",
+                        rollout.id
+                    )));
+                }
+            }
+            Some("coreir") => {
+                let Some(hash) = receipt.core_ir_hash.as_deref() else {
+                    return Err(CanvasError::Validation(format!(
+                        "Rollout '{}' slot `{key}` uses the CoreIR backend but has no CoreIR hash",
+                        rollout.id
+                    )));
+                };
+                let Some(hex_digest) = hash.strip_prefix("sha256:") else {
+                    return Err(CanvasError::Validation(format!(
+                        "Rollout '{}' slot `{key}` has an invalid CoreIR hash",
+                        rollout.id
+                    )));
+                };
+                if hex_digest.len() != 64 || !hex_digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Err(CanvasError::Validation(format!(
+                        "Rollout '{}' slot `{key}` has an invalid CoreIR hash",
+                        rollout.id
+                    )));
+                }
+            }
+            Some("legacy") => {
+                if receipt.core_ir_hash.is_some() {
+                    return Err(CanvasError::Validation(format!(
+                        "Rollout '{}' slot `{key}` uses the legacy backend but records a CoreIR hash",
+                        rollout.id
+                    )));
+                }
+            }
+            Some(other) => {
+                return Err(CanvasError::Validation(format!(
+                    "Rollout '{}' slot `{key}` has unknown compiler backend `{other}`",
+                    rollout.id
+                )));
+            }
+        }
     }
     validate_split(rollout)
 }
@@ -517,7 +569,9 @@ impl RolloutManager {
         }
 
         let compiler = Compiler::new(&self.config)?;
-        let compilation = compiler.compile(graph)?;
+        let compilation = compiler.compile_with_coreir(graph)?;
+        let compiler_backend = compilation.metadata.get("backend").cloned();
+        let core_ir_hash = compilation.metadata.get("core_ir_hash").cloned();
         let wasm_hash = hash_bytes_prefixed(&compilation.wasm_bytes);
         let result =
             self.backend
@@ -544,6 +598,8 @@ impl RolloutManager {
                 .filter(|hash| !hash.trim().is_empty()),
             block_height: result.block_height.filter(|height| *height > 0),
             gas_used: result.gas_used,
+            compiler_backend,
+            core_ir_hash,
             deployed_at: now,
         };
 
@@ -911,12 +967,20 @@ mod tests {
             .unwrap();
         let expected = Compiler::new(&config)
             .unwrap()
-            .compile(&blue_graph)
+            .compile_with_coreir(&blue_graph)
             .unwrap();
         assert_eq!(blue_receipt.schema_version, ROLLOUT_RECEIPT_SCHEMA);
         assert_eq!(blue_receipt.rollout_id, "bg");
         assert_eq!(blue_receipt.slot, RolloutSlot::Blue);
         assert_eq!(blue_receipt.backend, "recording");
+        assert_eq!(
+            blue_receipt.compiler_backend,
+            expected.metadata.get("backend").cloned()
+        );
+        assert_eq!(
+            blue_receipt.core_ir_hash,
+            expected.metadata.get("core_ir_hash").cloned()
+        );
         assert_eq!(blue_receipt.graph_name, "BlueGraph");
         assert_eq!(blue_receipt.wasm_size_bytes, expected.wasm_bytes.len());
         assert_eq!(
@@ -1302,10 +1366,168 @@ mod tests {
             .to_string()
             .contains("different rollout or slot"));
 
-        // Every rejected load left the previously active in-memory state
-        // untouched.
+        let mut bad_backend = decoded.clone();
+        bad_backend.rollouts[0]
+            .slots
+            .get_mut("stable")
+            .unwrap()
+            .compiler_backend = Some("mystery".to_string());
+        assert!(restored
+            .load_state(&bad_backend)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown compiler backend"));
+
+        let mut missing_hash = decoded.clone();
+        missing_hash.rollouts[0]
+            .slots
+            .get_mut("stable")
+            .unwrap()
+            .core_ir_hash = None;
+        assert!(restored
+            .load_state(&missing_hash)
+            .unwrap_err()
+            .to_string()
+            .contains("has no CoreIR hash"));
+
+        let mut wrong_hash = decoded.clone();
+        wrong_hash.rollouts[0]
+            .slots
+            .get_mut("stable")
+            .unwrap()
+            .core_ir_hash = Some("not-a-sha256".to_string());
+        assert!(restored
+            .load_state(&wrong_hash)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid CoreIR hash"));
+
+        let mut legacy_with_hash = decoded.clone();
+        {
+            let receipt = legacy_with_hash.rollouts[0]
+                .slots
+                .get_mut("stable")
+                .unwrap();
+            receipt.compiler_backend = Some("legacy".to_string());
+        }
+        assert!(restored
+            .load_state(&legacy_with_hash)
+            .unwrap_err()
+            .to_string()
+            .contains("legacy backend but records a CoreIR hash"));
+
+        // Rejecting the corrupt variants above did not replace live state.
         let still_active = restored.get_rollout("canary").unwrap();
         assert_eq!(still_active.active_slot, RolloutSlot::Canary);
         assert_eq!(still_active.slots.len(), 2);
+
+        let mut old_receipt_without_metadata = decoded.clone();
+        {
+            let receipt = old_receipt_without_metadata.rollouts[0]
+                .slots
+                .get_mut("stable")
+                .unwrap();
+            receipt.compiler_backend = None;
+            receipt.core_ir_hash = None;
+        }
+        restored.load_state(&old_receipt_without_metadata).unwrap();
+
+        // A receipt persisted before compiler metadata was added is accepted;
+        // loading the snapshot restores its persisted active slot.
+        let loaded_old = restored.get_rollout("canary").unwrap();
+        assert_eq!(loaded_old.active_slot, RolloutSlot::Stable);
+        assert_eq!(loaded_old.slots.len(), 2);
+    }
+
+    #[test]
+    fn rollout_deploy_uses_unified_compiler_and_records_backend_metadata() {
+        let config = Config::default();
+        let backend = Arc::new(RecordingBackend::new(false));
+        let manager = RolloutManager::new(&config, backend.clone());
+        let fixture = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(name);
+            let content = std::fs::read_to_string(&path).unwrap();
+            serde_json::from_str::<VisualGraph>(&content).unwrap()
+        };
+        let compiler = Compiler::new(&config).unwrap();
+
+        manager
+            .create_rollout(
+                "coreir",
+                "CoreIR Rollout",
+                RolloutMode::BlueGreen,
+                DeploymentConfig::for_replicas(1, 1, 2),
+            )
+            .unwrap();
+        let coreir_graph = fixture("simple_arithmetic.json");
+        let expected_coreir = compiler.compile_with_coreir(&coreir_graph).unwrap();
+        assert_eq!(
+            expected_coreir.metadata.get("backend").map(String::as_str),
+            Some("coreir")
+        );
+        let receipt = manager
+            .deploy_slot(
+                "coreir",
+                RolloutSlot::Blue,
+                &coreir_graph,
+                "secret-key",
+                &serde_json::json!(null),
+            )
+            .unwrap();
+        assert_eq!(receipt.compiler_backend.as_deref(), Some("coreir"));
+        assert_eq!(
+            receipt.core_ir_hash,
+            expected_coreir.metadata.get("core_ir_hash").cloned()
+        );
+        assert_eq!(
+            receipt.wasm_hash,
+            hash_bytes_prefixed(&expected_coreir.wasm_bytes)
+        );
+        assert_eq!(receipt.wasm_size_bytes, expected_coreir.wasm_bytes.len());
+        assert_eq!(
+            backend.calls.lock().unwrap().last().unwrap().0,
+            expected_coreir.wasm_bytes,
+            "the deployed bytes are the unified CoreIR back-end output"
+        );
+        assert!(receipt.core_ir_hash.as_deref().is_some_and(|hash| hash
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| hex.len() == 64 && hex.chars().all(|ch| ch.is_ascii_hexdigit()))));
+
+        manager
+            .create_rollout(
+                "legacy",
+                "Legacy Fallback Rollout",
+                RolloutMode::BlueGreen,
+                DeploymentConfig::for_replicas(1, 1, 2),
+            )
+            .unwrap();
+        let legacy_graph = fixture("mixed_storage.json");
+        let expected_legacy = compiler.compile_with_coreir(&legacy_graph).unwrap();
+        assert_eq!(
+            expected_legacy.metadata.get("backend").map(String::as_str),
+            Some("legacy")
+        );
+        let receipt = manager
+            .deploy_slot(
+                "legacy",
+                RolloutSlot::Blue,
+                &legacy_graph,
+                "secret-key",
+                &serde_json::json!(null),
+            )
+            .unwrap();
+        assert_eq!(receipt.compiler_backend.as_deref(), Some("legacy"));
+        assert_eq!(receipt.core_ir_hash, None);
+        assert_eq!(
+            receipt.wasm_hash,
+            hash_bytes_prefixed(&expected_legacy.wasm_bytes)
+        );
+        assert_eq!(
+            backend.calls.lock().unwrap().last().unwrap().0,
+            expected_legacy.wasm_bytes
+        );
     }
 }

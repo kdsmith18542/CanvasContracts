@@ -117,6 +117,8 @@ export interface RolloutReceipt {
     transaction_hash: string | null
     block_height: number | null
     gas_used: number
+    compiler_backend?: 'coreir' | 'legacy'
+    core_ir_hash?: string
     deployed_at: number
 }
 
