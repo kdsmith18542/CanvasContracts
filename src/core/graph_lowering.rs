@@ -158,6 +158,7 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         values: HashMap::new(),
         value_types: HashMap::new(),
         written_keys: Vec::new(),
+        dynamic_written_keys: Vec::new(),
         last_value: None,
         storage_used: false,
         storage_written: false,
@@ -199,6 +200,10 @@ struct Lowerer<'a> {
     /// CoreIR type of each value operand produced by a node.
     value_types: HashMap<(NodeId, String), CoreType>,
     written_keys: Vec<String>,
+    /// Dynamic text key operands written on the current unconditional path.
+    /// A later `ReadStorage` with the same operand is guaranteed to find the
+    /// entry in both GraphExecutor and CoreIR, avoiding null-vs-default drift.
+    dynamic_written_keys: Vec<Operand>,
     last_value: Option<Operand>,
     storage_used: bool,
     storage_written: bool,
@@ -609,16 +614,22 @@ impl Lowerer<'_> {
                 }
             }
             "ReadStorage" => {
-                let key = self.constant_key(node, &label)?;
-                if !self.written_keys.iter().any(|written| written == &key) {
-                    return Err(GraphLoweringError::new(format!(
-                        "{}: reads key `{key}` before any WriteStorage; GraphExecutor would read null while CoreIR returns a typed default, so this graph is not lowered",
-                        label
-                    )));
+                let (key_operand, constant_key) = self.resolve_read_key(node, &label)?;
+                if let Some(key) = &constant_key {
+                    if !self.written_keys.iter().any(|written| written == key) {
+                        return Err(GraphLoweringError::new(format!(
+                            "{}: reads key `{key}` before any WriteStorage; GraphExecutor would read null while CoreIR returns a typed default, so this graph is not lowered",
+                            label
+                        )));
+                    }
                 }
                 let value_type = self.storage_value_type.clone().ok_or_else(|| {
+                    let key_description = match &constant_key {
+                        Some(key) => format!("key `{key}`"),
+                        None => "a dynamic key".to_string(),
+                    };
                     GraphLoweringError::new(format!(
-                        "{}: reads key `{key}` but the storage map value type is unknown",
+                        "{}: reads {key_description} but the storage map value type is unknown",
                         label
                     ))
                 })?;
@@ -628,9 +639,15 @@ impl Lowerer<'_> {
                     false,
                     ExprKind::StorageGet {
                         map: STORAGE_MAP.to_string(),
-                        key: Operand::Lit(Literal::Text(key)),
+                        key: key_operand,
                     },
                 );
+                if constant_key.is_none() {
+                    self.notes.push(format!(
+                        "ReadStorage node `{}` uses a connected dynamic text key written earlier with the same runtime key; scalar lookup is safe in both engines",
+                        node.id
+                    ));
+                }
                 self.values
                     .insert((node.id, "value".to_string()), result.clone());
                 self.values
@@ -744,6 +761,14 @@ impl Lowerer<'_> {
                         self.written_keys.push(key.clone());
                     }
                 } else {
+                    if self.branch_depth == 0
+                        && !self
+                            .dynamic_written_keys
+                            .iter()
+                            .any(|written| written == &key_operand)
+                    {
+                        self.dynamic_written_keys.push(key_operand.clone());
+                    }
                     self.notes.push(format!(
                         "WriteStorage node `{}` uses a connected dynamic text key; scalar `put` overwrites the key at run time",
                         node.id
@@ -1543,6 +1568,56 @@ impl Lowerer<'_> {
             .ok_or_else(|| {
                 GraphLoweringError::new(format!("{}: missing string `key` property", label))
             })
+    }
+
+    fn resolve_read_key(
+        &mut self,
+        node: &GraphIRNode,
+        label: &str,
+    ) -> Result<(Operand, Option<String>), GraphLoweringError> {
+        if let Some(conn) = self.incoming(node.id, "key").cloned() {
+            let key = (conn.source, conn.source_port.clone());
+            let operand = self.values.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: `key` is connected to node `{}` output `{}`, which produces no value",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            let ty = self.value_types.get(&key).cloned().ok_or_else(|| {
+                GraphLoweringError::new(format!(
+                    "{}: `key` from node `{}` output `{}` has no known CoreIR type",
+                    label, conn.source, conn.source_port
+                ))
+            })?;
+            if !matches!(ty, CoreType::Text) {
+                return Err(GraphLoweringError::new(format!(
+                    "{}: `key` is connected to node `{}` output `{}` of type {}; dynamic storage keys must be text because GraphExecutor storage keys are strings and the CoreIR map key type is text",
+                    label,
+                    conn.source,
+                    conn.source_port,
+                    core_type_label(&ty)
+                )));
+            }
+            let constant = match &operand {
+                Operand::Lit(Literal::Text(text)) => Some(text.clone()),
+                _ => None,
+            };
+            if constant.is_none() {
+                let written_here = self
+                    .dynamic_written_keys
+                    .iter()
+                    .any(|written| written == &operand);
+                if !written_here {
+                    return Err(GraphLoweringError::new(format!(
+                        "{}: `key` is connected to dynamic value from node `{}` output `{}`; ReadStorage requires a constant key or the same runtime text key to have been written earlier on this unconditional path because GraphExecutor reads null for missing keys while CoreIR returns typed defaults",
+                        label, conn.source, conn.source_port
+                    )));
+                }
+            }
+            return Ok((operand, constant));
+        }
+        let key = self.constant_key(node, label)?;
+        Ok((Operand::Lit(Literal::Text(key.clone())), Some(key)))
     }
 
     fn resolve_write_key(

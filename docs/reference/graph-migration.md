@@ -76,7 +76,7 @@ reviewer.
 | `And`, `Or`, `Not` | eager boolean `ExprKind::And`/`Or`/`Not` statements with `CoreType::Bool`; inputs are boolean properties or connected boolean values (for example `ReadStorage` of a `Map<text, bool>` key or another logic node) |
 | `If` | constant `condition` property (bool or `"true"`/`"false"`): the active flow branch is lowered, the inactive branch is skipped (matching `GraphExecutor`), with a note. Connected boolean `condition` (for example `ReadStorage` of a `Map<text, bool>` key): lowered to a run-time `Stmt::If` with both branch bodies emitted in order; branch-exclusive nodes run inside the `If` and a shared merge node and its tail are emitted once after it, while branch-specific nodes after a merge are refused. Branch-local value-producing nodes (arithmetic/logic/`ReadStorage`) lower inside the branch: if a shared-tail value-producing node exists it supplies the final `GraphResult`, otherwise each branch appends a conditional `GraphResult` with that branch's last value (or the prior outer last value if the branch adds none). Branch values whose data outputs escape the branch are refused |
 | `WriteStorage` | `storage.put(<key>, <value>)` on `storage: Map<text, V>`, where `V` is `u128` for number values, `text` for string values or `bool` for boolean values; `<key>` is a constant string property or a connected dynamic `text` value (dynamic keys are allowed for scalar `text`/`bool` maps, where `put` overwrites in both engines, and refused for amount maps); mixed value types are refused |
-| `ReadStorage` | `storage.get(<constant text key>)`; requires the key to have been written earlier in the lowered handler and returns the map's value type |
+| `ReadStorage` | `storage.get(<text key>)`; a constant string key must have been written earlier in the lowered handler. A connected dynamic `text` key is accepted when the same runtime key operand was written earlier by an unconditional `WriteStorage` on the scalar map; this dominating write proves the entry exists in both engines. Other dynamic keys (never written, written under another key, only written inside a dynamic branch, or non-`text`) are refused to avoid `null`-vs-typed-default drift |
 | `GetSender` | `bind vN = CallerAddress` with type `CoreType::Address`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `unauthorized` when the caller has no address |
 | `GetContractId` | `bind vN = ContractId` with `CoreType::Text`; a note records that `GraphExecutor` falls back to the zero address while CoreIR aborts with `missing_env` (`name: "contract_id"`) when the call environment has no contract ID. A legacy `contract_id` property override is refused |
 | `GetBlockHeight` | `bind vN = BlockHeight` with `CoreType::UInt { bits: 128 }`; a note records that `GraphExecutor` falls back to `0` while CoreIR aborts with `missing_env` (`name: "block_height"`) without an environment height. A legacy `height` property override is refused |
@@ -139,6 +139,11 @@ reviewer.
   allowed. Scalar maps get a migration note; `ReadStorage` of a missing key is
   still refused because `GraphExecutor` returns `null` while CoreIR returns a
   typed default (`0`, `false`, empty text/bytes).
+- A connected dynamic `ReadStorage` key is safe when the same key value was
+  written earlier by an unconditional scalar `WriteStorage` (`storage.put`
+  overwrites, then `storage.get` finds that entry in both engines). Such
+  dominated read-after-write graphs lower with a note. A branch-local dynamic
+  write is not treated as dominating a later/other read.
 
 ## Refused with a reason (not silently changed)
 
@@ -209,9 +214,11 @@ reviewer.
   `text` key for scalar `text`/`bool` maps (overwriting entries in both
   engines) and refuses connected keys for amount maps because `GraphExecutor`
   overwrites while CoreIR amount-map `put` accumulates. Non-`text` connected
-  keys (for example `GetSender` addresses) are refused, and `ReadStorage` still
-  requires a constant string key because `GraphExecutor` returns `null` for
-  missing keys while CoreIR returns typed defaults.
+  keys (for example `GetSender` addresses) are refused. `ReadStorage` accepts
+  a connected dynamic `text` key only after the same runtime key was written
+  on the unconditional path; missing/unmatched keys and keys written only
+  inside a dynamic branch are refused because `GraphExecutor` returns `null`
+  for missing keys while CoreIR returns typed defaults.
 - **Cycles**.
 
 ## Fidelity tests
@@ -326,7 +333,9 @@ migrated contract's canonical CBOR. It also checks the refusal reason for
   branches with shared non-`End` tails, branch-local value
   nodes (under a shared-tail result or with conditional branch-local
   `GraphResult` events) now lower, and connected dynamic text write keys work
-  for scalar storage maps. Constant `DecodeProof` graphs lower to CoreIR
+  for scalar storage maps; a connected dynamic `ReadStorage` key lowers when
+  the same runtime key was written earlier by an unconditional scalar
+  `WriteStorage`. Constant `DecodeProof` graphs lower to CoreIR
   `Const` binds, and `VerifySignature` lowers to `ExprKind::VerifySignature`
   and `env.baals_verify_signature` (so `DormancyOracle` builds through the
   CoreIR back end). The CoreIR WASM back end supports multiple handlers, typed

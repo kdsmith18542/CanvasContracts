@@ -213,7 +213,10 @@ signatures never satisfy `--trusted-signers`.
   (`u128`/`text`/`bool`) and refuses mixed types. `WriteStorage` keys may be a
   constant string property or a connected dynamic `text` value for scalar
   `text`/`bool` maps; dynamic amount-map writes and non-text keys are refused,
-  and `ReadStorage` still requires a constant key. A map with `max_entries:
+  and `ReadStorage` accepts a connected dynamic `text` key only when the same
+  runtime key operand was written earlier by an unconditional scalar
+  `WriteStorage` (dominating write), otherwise it is refused to avoid
+  `null`-vs-typed-default drift. A map with `max_entries:
   Some(N)` aborts `PutStorage` of a new key with `MapFull { map, max }` / JSON
   `map_full` once it holds `N` entries; existing-key updates and inserts after
   `StorageTake` frees a key still work. CCL spells bounded maps
@@ -667,6 +670,8 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   lack BaaLS host functions); non-`End` merges and branch-local value nodes
   (under a shared-tail result or with conditional branch-local `GraphResult`
   events) lower, and scalar `WriteStorage` accepts connected dynamic text keys.
+  `ReadStorage` accepts the same connected dynamic key after a dominating
+  unconditional scalar write; unmatched/branch-only dynamic reads are refused.
   Constant `DecodeProof`, `VerifySignature` and local Resurgence graphs lower
   now (`DormancyOracle` included); dynamic `proof_json` and dynamic
   `NormalizeDeadCoinRisk.raw_score` remain refused.

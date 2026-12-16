@@ -893,6 +893,7 @@ fn connected_text_write_key_lowers_scalar_storage_and_matches_graph_executor() {
     let write_slot = Uuid::new_v4();
     let read_slot = Uuid::new_v4();
     let write_dynamic = Uuid::new_v4();
+    let read_dynamic = Uuid::new_v4();
     let end = Uuid::new_v4();
     graph.add_node(
         VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
@@ -933,6 +934,17 @@ fn connected_text_write_key_lowers_scalar_storage_and_matches_graph_executor() {
             .with_property("value", serde_json::json!("written")),
     );
     graph.add_node(
+        flow_node(read_dynamic, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ]),
+    );
+    graph.add_node(
         VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
             "flow_in",
             "Flow In",
@@ -944,7 +956,15 @@ fn connected_text_write_key_lowers_scalar_storage_and_matches_graph_executor() {
     connect(&mut graph, write_slot, "flow_out", read_slot, "flow_in");
     connect(&mut graph, read_slot, "flow_out", write_dynamic, "flow_in");
     connect(&mut graph, read_slot, "value", write_dynamic, "key");
-    connect(&mut graph, write_dynamic, "flow_out", end, "flow_in");
+    connect(
+        &mut graph,
+        write_dynamic,
+        "flow_out",
+        read_dynamic,
+        "flow_in",
+    );
+    connect(&mut graph, read_slot, "value", read_dynamic, "key");
+    connect(&mut graph, read_dynamic, "flow_out", end, "flow_in");
 
     assert_lowering_fidelity("connected_write_key", &graph);
     let lowered = lower_graph(&graph).unwrap();
@@ -964,9 +984,31 @@ fn connected_text_write_key_lowers_scalar_storage_and_matches_graph_executor() {
         .notes
         .iter()
         .any(|note| note.contains("connected dynamic text key")));
+    assert!(
+        body.iter().any(|stmt| matches!(
+            stmt,
+            Stmt::Bind {
+                expr: ExprKind::StorageGet {
+                    key: Operand::Var(_),
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected a dynamic-key storage get: {body:?}"
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("ReadStorage") && note.contains("same runtime key")));
     let migrated = canvas_contracts::ccl::graph_to_ccl(&graph).unwrap();
     assert!(
         migrated.text.contains("storage.put(v0, \"written\")"),
+        "{}",
+        migrated.text
+    );
+    assert!(
+        migrated.text.contains("storage.get(v0)"),
         "{}",
         migrated.text
     );
@@ -1032,6 +1074,75 @@ fn connected_write_key_refuses_amount_maps_and_non_text_keys() {
         error.contains("dynamic storage keys must be text") && error.contains("address"),
         "{error}"
     );
+}
+
+#[test]
+fn connected_read_key_requires_the_same_dynamic_key_written_on_an_unconditional_path() {
+    let build =
+        |with_unrelated_write: bool| {
+            let mut graph = VisualGraph::new("Dynamic Read Key Refusal");
+            let start = Uuid::new_v4();
+            let source = Uuid::new_v4();
+            let write = Uuid::new_v4();
+            let read = Uuid::new_v4();
+            let end = Uuid::new_v4();
+            graph.add_node(
+                VisualNode::new(start, "Start", Position::new(0.0, 0.0))
+                    .with_outputs(vec![Port::new("flow_out", "Flow Out", ValueType::Flow)]),
+            );
+            graph.add_node(flow_node(source, "GetContractId"));
+            if with_unrelated_write {
+                graph.add_node(
+                    flow_node(write, "WriteStorage")
+                        .with_inputs(vec![
+                            Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                            Port::new("key", "Key", ValueType::String).required(),
+                            Port::new("value", "Value", ValueType::Any).required(),
+                        ])
+                        .with_property("key", serde_json::json!("slot"))
+                        .with_property("value", serde_json::json!("unrelated")),
+                );
+            }
+            graph.add_node(
+                flow_node(read, "ReadStorage")
+                    .with_inputs(vec![
+                        Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                        Port::new("key", "Key", ValueType::String).required(),
+                    ])
+                    .with_outputs(vec![
+                        Port::new("flow_out", "Flow Out", ValueType::Flow),
+                        Port::new("value", "Value", ValueType::Any),
+                    ]),
+            );
+            graph.add_node(
+                VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+                    "flow_in",
+                    "Flow In",
+                    ValueType::Flow,
+                )
+                .required()]),
+            );
+            connect(&mut graph, start, "flow_out", source, "flow_in");
+            if with_unrelated_write {
+                connect(&mut graph, source, "flow_out", write, "flow_in");
+                connect(&mut graph, write, "flow_out", read, "flow_in");
+            } else {
+                connect(&mut graph, source, "flow_out", read, "flow_in");
+            }
+            connect(&mut graph, source, "contract_id", read, "key");
+            connect(&mut graph, read, "flow_out", end, "flow_in");
+            graph
+        };
+
+    for with_unrelated_write in [false, true] {
+        let error = lowering_error(&build(with_unrelated_write));
+        assert!(
+            error.contains("ReadStorage requires a constant key")
+                && error.contains("same runtime text key")
+                && error.contains("GraphExecutor reads null"),
+            "{error}"
+        );
+    }
 }
 
 fn dynamic_if_branch_values_graph(flag: bool) -> VisualGraph {
