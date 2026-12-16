@@ -214,9 +214,11 @@ signatures never satisfy `--trusted-signers`.
   constant string property or a connected dynamic `text` value for scalar
   `text`/`bool` maps; dynamic amount-map writes and non-text keys are refused,
   and `ReadStorage` accepts a connected dynamic `text` key only when the same
-  runtime key operand was written earlier by an unconditional scalar
-  `WriteStorage` (dominating write), otherwise it is refused to avoid
-  `null`-vs-typed-default drift. Constant-key definite-write tracking is
+  runtime key operand was definitely written earlier on every path reaching
+  the read (an outer dominating scalar `WriteStorage`, a write earlier in the
+  same dynamic branch, or both arms writing the same key before a shared-tail
+  read), otherwise it is refused to avoid `null`-vs-typed-default drift.
+  Constant- and dynamic-key definite-write tracking is
   path-sensitive across dynamic branches (a key is definite after a merge only
   if both arms wrote it); repeated amount-map writes are refused using
   may-write (union) tracking so a shared-tail second write after a one-arm
@@ -674,8 +676,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   lack BaaLS host functions); non-`End` merges and branch-local value nodes
   (under a shared-tail result or with conditional branch-local `GraphResult`
   events) lower, and scalar `WriteStorage` accepts connected dynamic text keys.
-  `ReadStorage` accepts the same connected dynamic key after a dominating
-  unconditional scalar write; unmatched/branch-only dynamic reads are refused.
+  `ReadStorage` accepts the same connected dynamic key after a definitely
+  written matching key (outer dominating write, same-branch write, or both
+  arms writing the key before a shared-tail read); unmatched or one-arm-only
+  dynamic reads after a merge are refused.
   Constant `DecodeProof`, `VerifySignature` and local Resurgence graphs lower
   now (`DormancyOracle` included); dynamic `proof_json` and dynamic
   `NormalizeDeadCoinRisk.raw_score` remain refused.

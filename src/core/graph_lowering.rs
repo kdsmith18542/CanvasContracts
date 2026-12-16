@@ -206,9 +206,11 @@ struct Lowerer<'a> {
     /// amount-map repeated-write refusal (any possibly repeated write is unsafe
     /// because GraphExecutor overwrites while CoreIR accumulates).
     possibly_written_keys: Vec<String>,
-    /// Dynamic text key operands written on the current unconditional path.
-    /// A later `ReadStorage` with the same operand is guaranteed to find the
+    /// Dynamic text key operands definitely written on the current path. A
+    /// later `ReadStorage` with the same operand is guaranteed to find the
     /// entry in both GraphExecutor and CoreIR, avoiding null-vs-default drift.
+    /// Branch lowering snapshots this list; joins merge only operands written
+    /// by both arms.
     dynamic_written_keys: Vec<Operand>,
     last_value: Option<Operand>,
     storage_used: bool,

@@ -2035,13 +2035,20 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       new `branch_local_write_is_not_definite_for_the_shared_tail` verifies a
       one-arm key read after the merge is refused with the null-vs-default
       reason. Existing dynamic-branch fidelity tests remain green.
+    - Follow-up regression coverage: `shared_tail_amount_write_is_refused_when_only_one_branch_wrote_the_key`
+      verifies the may-write union refuses a shared-tail second amount write
+      after a one-arm write; `branch_local_dynamic_key_reads_and_shared_definite_write_merge_lower_faithfully`
+      runs both flag values through GraphExecutor/CoreIR fidelity and Lean
+      acceptance for branch-local dynamic writes/reads plus a shared-tail read
+      after both arms write the same dynamic key.
     - Updated `docs/reference/graph-migration.md` and `agents.md`. Remaining
-      graph-lowering gaps: dynamic reads with no dominating write, dynamic
-      amount-map writes/reads, branch-specific nodes after non-`End` merges,
-      dynamic `NormalizeDeadCoinRisk.raw_score`, dynamic `DecodeProof`, and
-      ChronoNode/network Resurgence nodes (BaaLS host functions unavailable).
-    - Verified: `cargo test --test graph_lowering_tests --jobs 2` (51 passed),
-      full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**524 passed, 0 failed,
+      graph-lowering gaps: dynamic reads without a definitely-written matching
+      key, dynamic amount-map writes/reads, branch-specific nodes after
+      non-`End` merges, dynamic `NormalizeDeadCoinRisk.raw_score`, dynamic
+      `DecodeProof`, and ChronoNode/network Resurgence nodes (BaaLS host
+      functions unavailable).
+    - Verified: `cargo test --test graph_lowering_tests --jobs 2` (53 passed),
+      full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**526 passed, 0 failed,
       13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
       `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
 

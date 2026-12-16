@@ -1149,6 +1149,7 @@ fn dynamic_if_branch_values_graph(
     flag: bool,
     shared_read_key: &str,
     else_write_key: &str,
+    shared_write_value: Option<serde_json::Value>,
 ) -> VisualGraph {
     let mut graph = VisualGraph::new("Dynamic Branch Values");
     let start = Uuid::new_v4();
@@ -1231,7 +1232,11 @@ fn dynamic_if_branch_values_graph(
     graph.add_node(write_node(then_write, "a", None));
     graph.add_node(read_node(else_read, "seed"));
     graph.add_node(write_node(else_write, else_write_key, None));
-    graph.add_node(read_node(shared_read, shared_read_key));
+    if let Some(value) = shared_write_value {
+        graph.add_node(write_node(shared_read, shared_read_key, Some(value)));
+    } else {
+        graph.add_node(read_node(shared_read, shared_read_key));
+    }
     graph.add_node(
         VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
             "flow_in",
@@ -1259,7 +1264,7 @@ fn dynamic_if_branch_values_graph(
 #[test]
 fn dynamic_if_branch_local_value_nodes_lower_when_shared_tail_produces_result() {
     for flag in [true, false] {
-        let graph = dynamic_if_branch_values_graph(flag, "seed", "b");
+        let graph = dynamic_if_branch_values_graph(flag, "seed", "b", None);
         let name = if flag {
             "dynamic_branch_values_true"
         } else {
@@ -1306,7 +1311,7 @@ fn dynamic_if_branch_local_value_nodes_lower_when_shared_tail_produces_result() 
 #[test]
 fn shared_branch_writes_become_definite_only_when_both_arms_write_the_key() {
     for flag in [true, false] {
-        let graph = dynamic_if_branch_values_graph(flag, "a", "a");
+        let graph = dynamic_if_branch_values_graph(flag, "a", "a", None);
         let name = if flag {
             "dynamic_branch_shared_write_true"
         } else {
@@ -1359,12 +1364,200 @@ fn shared_branch_writes_become_definite_only_when_both_arms_write_the_key() {
 #[test]
 fn branch_local_write_is_not_definite_for_the_shared_tail() {
     for flag in [true, false] {
-        let graph = dynamic_if_branch_values_graph(flag, "a", "b");
+        let graph = dynamic_if_branch_values_graph(flag, "a", "b", None);
         let error = lowering_error(&graph);
         assert!(
             error.contains("reads key `a` before any WriteStorage")
                 && error.contains("GraphExecutor would read null"),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn shared_tail_amount_write_is_refused_when_only_one_branch_wrote_the_key() {
+    let graph = dynamic_if_branch_values_graph(true, "a", "b", Some(serde_json::json!(7)));
+    let error = lowering_error(&graph);
+    assert!(
+        error.contains("writes key `a` more than once")
+            && error.contains("amount-map `put` accumulates")
+            && error.contains("not lowered"),
+        "{error}"
+    );
+}
+
+fn dynamic_if_branch_dynamic_key_graph(flag: bool) -> VisualGraph {
+    let mut graph = VisualGraph::new("Dynamic Branch Keys");
+    let start = Uuid::new_v4();
+    let write_seed = Uuid::new_v4();
+    let read_key = Uuid::new_v4();
+    let condition = Uuid::new_v4();
+    let branch = Uuid::new_v4();
+    let then_write = Uuid::new_v4();
+    let then_read = Uuid::new_v4();
+    let else_write = Uuid::new_v4();
+    let else_read = Uuid::new_v4();
+    let shared_read = Uuid::new_v4();
+    let end = Uuid::new_v4();
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    graph.add_node(
+        flow_node(write_seed, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("key", serde_json::json!("slot"))
+            .with_property("value", serde_json::json!("dyn")),
+    );
+    let read_node = |id: Uuid| {
+        flow_node(id, "ReadStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+            ])
+            .with_outputs(vec![
+                Port::new("flow_out", "Flow Out", ValueType::Flow),
+                Port::new("value", "Value", ValueType::Any),
+            ])
+    };
+    graph.add_node(read_node(read_key).with_property("key", serde_json::json!("slot")));
+    graph.add_node(
+        VisualNode::new(condition, "Not", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("input", "Input", ValueType::Boolean).required()
+            ])
+            .with_outputs(vec![Port::new("result", "Result", ValueType::Boolean)])
+            .with_property("input", serde_json::json!(!flag)),
+    );
+    graph.add_node(
+        VisualNode::new(branch, "If", Position::new(0.0, 0.0))
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow),
+                Port::new("condition", "Condition", ValueType::Boolean),
+            ])
+            .with_outputs(vec![
+                Port::new("true_flow", "True Flow", ValueType::Flow),
+                Port::new("false_flow", "False Flow", ValueType::Flow),
+            ]),
+    );
+    let dynamic_write = |id: Uuid, value: &str| {
+        flow_node(id, "WriteStorage")
+            .with_inputs(vec![
+                Port::new("flow_in", "Flow In", ValueType::Flow).required(),
+                Port::new("key", "Key", ValueType::String).required(),
+                Port::new("value", "Value", ValueType::Any).required(),
+            ])
+            .with_property("value", serde_json::json!(value))
+    };
+    graph.add_node(dynamic_write(then_write, "then"));
+    graph.add_node(read_node(then_read));
+    graph.add_node(dynamic_write(else_write, "else"));
+    graph.add_node(read_node(else_read));
+    graph.add_node(read_node(shared_read));
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    connect(&mut graph, start, "flow_out", write_seed, "flow_in");
+    connect(&mut graph, write_seed, "flow_out", read_key, "flow_in");
+    connect(&mut graph, read_key, "flow_out", branch, "flow_in");
+    connect(&mut graph, condition, "result", branch, "condition");
+    connect(&mut graph, branch, "true_flow", then_write, "flow_in");
+    connect(&mut graph, read_key, "value", then_write, "key");
+    connect(&mut graph, then_write, "flow_out", then_read, "flow_in");
+    connect(&mut graph, read_key, "value", then_read, "key");
+    connect(&mut graph, branch, "false_flow", else_write, "flow_in");
+    connect(&mut graph, read_key, "value", else_write, "key");
+    connect(&mut graph, else_write, "flow_out", else_read, "flow_in");
+    connect(&mut graph, read_key, "value", else_read, "key");
+    connect(&mut graph, then_read, "flow_out", shared_read, "flow_in");
+    connect(&mut graph, else_read, "flow_out", shared_read, "flow_in");
+    connect(&mut graph, read_key, "value", shared_read, "key");
+    connect(&mut graph, shared_read, "flow_out", end, "flow_in");
+    graph
+}
+
+#[test]
+fn branch_local_dynamic_key_reads_and_shared_definite_write_merge_lower_faithfully() {
+    for flag in [true, false] {
+        let graph = dynamic_if_branch_dynamic_key_graph(flag);
+        let name = if flag {
+            "dynamic_branch_keys_true"
+        } else {
+            "dynamic_branch_keys_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        let (then_body, else_body) = handler
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => Some((then_body, else_body)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: expected runtime If"));
+        for (branch, body) in [("then", then_body), ("else", else_body)] {
+            assert!(
+                body.iter().any(|stmt| matches!(
+                    stmt,
+                    Stmt::PutStorage {
+                        key: Operand::Var(_),
+                        ..
+                    }
+                )),
+                "{name}: {branch} should dynamically write its key: {body:?}"
+            );
+            assert!(
+                body.iter().any(|stmt| matches!(
+                    stmt,
+                    Stmt::Bind {
+                        expr: ExprKind::StorageGet {
+                            key: Operand::Var(_),
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "{name}: {branch} should read the same dynamic key: {body:?}"
+            );
+        }
+        let shared_position = handler
+            .body
+            .iter()
+            .position(|stmt| {
+                matches!(
+                    stmt,
+                    Stmt::Bind {
+                        expr: ExprKind::StorageGet {
+                            key: Operand::Var(_),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .unwrap_or_else(|| panic!("{name}: shared tail should read the dynamic key"));
+        assert!(
+            handler.body[..shared_position]
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::If { .. })),
+            "{name}: shared dynamic read must follow the branch merge"
         );
     }
 }
