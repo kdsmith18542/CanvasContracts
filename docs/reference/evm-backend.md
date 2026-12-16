@@ -41,7 +41,7 @@ production EVM node. The local EVM execution harness is a test oracle only.
 ## Supported CoreIR subset
 
 - one or more handlers with `by anyone`, `by role <Role>` or `by actor <Actor>`,
-  and optional native `Native`-asset sends (see below);
+  and optional native `Native`-asset sends or value-less route calls (see below);
 - `CallerSpec::Role(role)` handlers inherit OpenZeppelin `AccessControl`
   (`contract Canvas... is AccessControl`) and receive an
   `onlyRole(keccak256(bytes("<role>")))` modifier. The generated constructor
@@ -144,6 +144,16 @@ production EVM node. The local EVM execution harness is a test oracle only.
   and remain callable during a callback; EVM revert rollback also rolls back
   the lock. The adversarial callback test below verifies that a reentrant
   write fails while a read-only query succeeds;
+- value-less outgoing route calls (`CallContract`) are supported for
+  `SendMessage` with a non-`native` route identifier, `value: None` and an
+  `Address`-typed recipient operand. After body/state writes, generated
+  `_canvasCallRoute(recipient, bytes4(keccak256("<route>()")))` performs a
+  low-level call whose calldata is the four-byte EVM selector for
+  `route()`. Both contracts must agree on that no-argument EVM selector
+  convention; a receiver failure reverts `"call failed"`. These calls share
+  the same write-handler reentrancy lock as native sends. Custom routes with a
+  value, text-typed recipients, invalid route names and typed cross-contract
+  arguments/return values are refused;
 - `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
   `bytes` operands: generated code calls the helper `_canvasSha256(bytes
   memory)` which runs the EVM `sha256` precompile and returns a 32-byte
@@ -160,8 +170,10 @@ production EVM node. The local EVM execution harness is a test oracle only.
 
 ## Refused with a reason
 
-- `CallContract` and non-`native` send routes, value-less native messages,
-  non-`Native` asset sends, and text-typed native recipients;
+- value-bearing non-`native` routes (including `CallContract` with asset
+  value), value-less native messages, non-`Native` asset sends, text-typed
+  native/route recipients, invalid route names and typed cross-contract
+  arguments/return values;
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`);
 - `VerifySignature` (no Ed25519 EVM precompile);
@@ -249,11 +261,13 @@ contract without Payment has neither `payable` nor `msg.value`.
 inherit AccessControl, receive the domain-separated actor role modifier,
 grant admin in the constructor, and refuse a CoreIR role name colliding with
 the actor mapping.
-`native_send_generates_helper_lock_and_write_modifiers` checks the send helper,
-lock modifier placement (write/send handler locked, read-only query unlocked),
-unmodified contracts without sends, and refusal of non-native routes,
-value-less native messages, non-`Native` assets, text recipients and missing
-`Native` declaration.
+`native_send_generates_helper_lock_and_write_modifiers` checks the native send
+helper, lock modifier placement (write/send handler locked, read-only query
+unlocked), unmodified contracts without sends, a valid value-less route call
+(`_canvasCallRoute` + selector helper, no native helper), and refusal of
+value-bearing custom routes, invalid route names, text route recipients,
+value-less native messages, non-`Native` assets, text native recipients and
+missing `Native` declaration.
 
 `tests/evm_cli_tests.rs` (5 tests) runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
@@ -263,7 +277,7 @@ asserts manifest/report fields and CCL AccessControl import, verifies both
 bundles, refuses a non-empty output directory, and rejects tampered source,
 `core.json`, `core.cbor`, manifest file names and `contract_name`.
 
-`tests/evm_execution_tests.rs` (15 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (16 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -366,6 +380,17 @@ the same call sequences with the CoreIR reference `Interpreter`:
   (storage slot 0), contract balance 45 and receiver balance 10. CoreIR's
   payout outcome matches: event `Paid` with 10 and one outgoing native message
   of 10 `Native` to the receiver address.
+- value-less CCL `CallContract` route calls dispatch by selector: a NotifyCaller
+  sends `send notify to target`; an auxiliary Solidity NotifyTarget's
+  `notify()` increments a counter and emits `Notified(count)`. Two pings and a
+  `repeat_ping` (which emits `Pinged(sender)` before its send) produce nested
+  `Notified(1)`, `[Pinged(Alice), Notified(2)]` and `Notified(3)` logs; calling
+  the route with an EOA recipient succeeds with empty logs. CoreIR outcomes
+  match: `ping`/`repeat_ping` queue route `notify` with the recipient address
+  and no asset/amount, and `repeat_ping` emits `Pinged(Alice)` before the
+  message. Generated source locks both handlers with `_canvasNonReentrant`,
+  emits `_canvasCallRoute(p0, bytes4(keccak256("notify()")))` and omits the
+  native send helper.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -389,10 +414,10 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, Tauri integration, solc bytecode/ABI packaging beyond source
-artifacts, `CallContract` and non-native/typed message dispatch, signature
-parity, broader edge-case execution vectors (including richer unit usage),
+Remaining EVM work is substantial: Tauri integration and a production deployment
+path, solc bytecode/ABI packaging beyond source artifacts, typed cross-contract
+arguments/return values and interface imports, signature parity, broader
+edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

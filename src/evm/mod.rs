@@ -892,49 +892,65 @@ fn emit_handler(
         body.push_str(&format!("        _canvasState = {next};\n"));
     }
     for send in &handler.sends {
-        if send.route != "native" {
-            return reject(format!(
-                "handler `{}` sends route `{}`; EVM queued sends support only the `native` route",
-                handler.name, send.route
+        if send.route == "native" {
+            let Some(transfer) = &send.value else {
+                return reject(format!(
+                    "handler `{}` sends a value-less native message; EVM native sends require a `Native` asset amount",
+                    handler.name
+                ));
+            };
+            if transfer.asset != "Native" {
+                return reject(format!(
+                    "handler `{}` sends asset `{}` on the native route; EVM queued sends support only the `Native` asset",
+                    handler.name, transfer.asset
+                ));
+            }
+            if !declared_assets.contains("Native") {
+                return reject(format!(
+                    "handler `{}` sends `Native`; the contract must declare a `Native` asset",
+                    handler.name
+                ));
+            }
+            let (recipient_code, recipient_ty) = ctx.operand(&send.recipient)?;
+            if recipient_ty != SolType::Address {
+                return reject(format!(
+                    "handler `{}` native send recipient must be address-typed, found {}",
+                    handler.name,
+                    recipient_ty.base()
+                ));
+            }
+            let (amount_code, amount_ty) = ctx.operand(&transfer.amount)?;
+            if amount_ty != SolType::Uint128 {
+                return reject(format!(
+                    "handler `{}` native send amount must be uint128, found {}",
+                    handler.name,
+                    amount_ty.base()
+                ));
+            }
+            body.push_str(&format!(
+                "        _canvasSendNative({recipient_code}, {amount_code});\n"
+            ));
+        } else {
+            if send.value.is_some() {
+                return reject(format!(
+                    "handler `{}` sends route `{}` with a value; only the `native` route supports value transfers",
+                    handler.name, send.route
+                ));
+            }
+            check_identifier(&send.route, "send route")?;
+            let (recipient_code, recipient_ty) = ctx.operand(&send.recipient)?;
+            if recipient_ty != SolType::Address {
+                return reject(format!(
+                    "handler `{}` route call recipient must be address-typed, found {}",
+                    handler.name,
+                    recipient_ty.base()
+                ));
+            }
+            body.push_str(&format!(
+                "        _canvasCallRoute({recipient_code}, bytes4(keccak256({})));\n",
+                sol_string_literal(&format!("{}()", send.route))
             ));
         }
-        let Some(transfer) = &send.value else {
-            return reject(format!(
-                "handler `{}` sends a value-less native message; EVM native sends require a `Native` asset amount",
-                handler.name
-            ));
-        };
-        if transfer.asset != "Native" {
-            return reject(format!(
-                "handler `{}` sends asset `{}` on the native route; EVM queued sends support only the `Native` asset",
-                handler.name, transfer.asset
-            ));
-        }
-        if !declared_assets.contains("Native") {
-            return reject(format!(
-                "handler `{}` sends `Native`; the contract must declare a `Native` asset",
-                handler.name
-            ));
-        }
-        let (recipient_code, recipient_ty) = ctx.operand(&send.recipient)?;
-        if recipient_ty != SolType::Address {
-            return reject(format!(
-                "handler `{}` native send recipient must be address-typed, found {}",
-                handler.name,
-                recipient_ty.base()
-            ));
-        }
-        let (amount_code, amount_ty) = ctx.operand(&transfer.amount)?;
-        if amount_ty != SolType::Uint128 {
-            return reject(format!(
-                "handler `{}` native send amount must be uint128, found {}",
-                handler.name,
-                amount_ty.base()
-            ));
-        }
-        body.push_str(&format!(
-            "        _canvasSendNative({recipient_code}, {amount_code});\n"
-        ));
     }
     let payable = if payable_contract { " payable" } else { "" };
     let lock = if uses_sends && handler_needs_reentrancy_lock(handler) {
@@ -1077,6 +1093,14 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
         .handlers
         .iter()
         .any(|handler| !handler.sends.is_empty());
+    let uses_native_sends = contract
+        .handlers
+        .iter()
+        .any(|handler| handler.sends.iter().any(|send| send.route == "native"));
+    let uses_route_calls = contract
+        .handlers
+        .iter()
+        .any(|handler| handler.sends.iter().any(|send| send.route != "native"));
     for handler in &contract.handlers {
         functions.push_str(&emit_handler(
             &mut generator,
@@ -1149,9 +1173,14 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
         );
     }
     source.push_str(&functions);
-    if uses_sends {
+    if uses_native_sends {
         source.push_str(
             "\n    function _canvasSendNative(address recipient, uint128 amount) internal {\n        (bool ok, ) = payable(recipient).call{value: uint256(amount)}(\"\");\n        require(ok, \"native send failed\");\n    }\n",
+        );
+    }
+    if uses_route_calls {
+        source.push_str(
+            "\n    function _canvasCallRoute(address recipient, bytes4 selector) internal {\n        (bool ok, ) = recipient.call(abi.encodePacked(selector));\n        require(ok, \"call failed\");\n    }\n",
         );
     }
     source.push_str(

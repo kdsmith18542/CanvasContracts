@@ -583,7 +583,8 @@ signatures never satisfy `--trusted-signers`.
   (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
   `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
   `by role <Role>` handlers and `by actor <Actor>` handlers, native `Native`
-  sends with locked write handlers, typed contract typestate (declared states indexed into
+  sends and value-less `CallContract` route calls with locked write handlers,
+  typed contract typestate (declared states indexed into
   `uint256 _canvasState`, constructor initial state, `in_state` require,
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
@@ -620,8 +621,12 @@ signatures never satisfy `--trusted-signers`.
   `_canvasSendNative` (recipient failure reverts `"native send failed"`);
   contracts with sends add `_canvasNonReentrant` to write/send/next_state/
   PutStorage/SetState handlers using lock slot keccak256("canvas.reentrancy.lock")
-  while read-only handlers stay open; non-native routes, value-less sends,
-  non-Native assets and text recipients refused,
+  while read-only handlers stay open; value-less non-native route calls use
+  `_canvasCallRoute(recipient, bytes4(keccak256("<route>()")))` (address
+  recipient, identifier route, both ends agree on no-arg selector convention,
+  revert `"call failed"` on receiver failure, same write lock); custom routes
+  with value, invalid routes, text recipients, value-less native messages,
+  non-Native assets and text native recipients refused,
   `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
@@ -647,8 +652,9 @@ signatures never satisfy `--trusted-signers`.
   receipts. Library API: `evm::{package_evm_artifact, prepare_evm_artifact,
   write_evm_artifact, verify_evm_artifact, read_evm_artifact_manifest}`.
   No Tauri, production EVM deployment node or solc bytecode/ABI packaging
-  pipeline yet; `CallContract`/non-native sends, composite types,
-  `VerifySignature` are refused with reasons.
+  pipeline yet; value-bearing non-native routes, typed cross-contract
+  arguments/return values, composite types and `VerifySignature` are refused
+  with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
@@ -668,8 +674,10 @@ signatures never satisfy `--trusted-signers`.
   refusal with a CoreIR role named `canvas.actor:buyer`;
   `native_send_generates_helper_lock_and_write_modifiers` checks `_canvasSendNative`,
   modifier/lock placement (write handler locked, read query unlocked), no-lock
-  plain contracts, and refusals for non-native route, value-less send,
-  non-Native asset, text recipient and missing Native declaration.
+  plain contracts, valid value-less route call (`_canvasCallRoute` + selector
+  helper, no native helper), and refusals for value-bearing custom route,
+  invalid route name, text route recipient, value-less native send,
+  non-Native asset, text native recipient and missing Native declaration.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
@@ -715,7 +723,13 @@ signatures never satisfy `--trusted-signers`.
   "read-only query blocked") and emits CallbackResult(true,true); payout 10
   produces Paid(10), nested HeldAmount(40), CallbackResult(true,true); a later
   deposit 5 succeeds proving lock cleared; held slot0=45, contract balance 45,
-  receiver balance 10, CoreIR outcome sends native 10 Native to receiver).
+  receiver balance 10, CoreIR outcome sends native 10 Native to receiver, and
+  value-less CCL CallContract route calls: NotifyCaller `send notify to target`
+  calls auxiliary NotifyTarget `notify()` by selector; pings emit nested
+  Notified(1/2/3), repeat_ping emits Pinged(Alice) before Notified(2), EOA
+  recipient succeeds with no logs; CoreIR outcomes queue route notify with
+  address recipient and no asset/amount; source locks handlers, emits
+  `_canvasCallRoute(p0, bytes4(keccak256("notify()")))` and no native helper).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports

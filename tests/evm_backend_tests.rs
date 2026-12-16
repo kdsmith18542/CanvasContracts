@@ -598,15 +598,52 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
             }])
             .with_handler(bad)
     };
-    let non_native_route = with_send(SendMessage {
-        route: "call".to_string(),
+    let route_call = with_send(SendMessage {
+        route: "notify".to_string(),
         recipient: Operand::Param(0),
         value: None,
     });
-    assert!(compile_core_to_solidity(&non_native_route)
+    let compiled_route = compile_core_to_solidity(&route_call).unwrap();
+    assert!(compiled_route
+        .source
+        .contains("function payout(address p0, uint128 p1) external _canvasNonReentrant {"));
+    assert!(compiled_route
+        .source
+        .contains("_canvasCallRoute(p0, bytes4(keccak256(\"notify()\")));"));
+    assert!(compiled_route
+        .source
+        .contains("function _canvasCallRoute(address recipient, bytes4 selector) internal"));
+    assert!(!compiled_route.source.contains("_canvasSendNative"));
+    let route_with_value = with_send(SendMessage {
+        route: "notify".to_string(),
+        recipient: Operand::Param(0),
+        value: Some(AssetTransfer {
+            asset: "Native".to_string(),
+            amount: Operand::Param(1),
+        }),
+    });
+    assert!(compile_core_to_solidity(&route_with_value)
         .unwrap_err()
         .to_string()
-        .contains("only the `native` route"));
+        .contains("only the `native` route supports value transfers"));
+    let invalid_route = with_send(SendMessage {
+        route: "not a selector".to_string(),
+        recipient: Operand::Param(0),
+        value: None,
+    });
+    assert!(compile_core_to_solidity(&invalid_route)
+        .unwrap_err()
+        .to_string()
+        .contains("send route"));
+    let text_route_recipient = with_send(SendMessage {
+        route: "notify".to_string(),
+        recipient: Operand::Lit(Literal::Text("0xrecipient".to_string())),
+        value: None,
+    });
+    assert!(compile_core_to_solidity(&text_route_recipient)
+        .unwrap_err()
+        .to_string()
+        .contains("route call recipient must be address-typed"));
     let valueless_native = with_send(SendMessage {
         route: "native".to_string(),
         recipient: Operand::Param(0),

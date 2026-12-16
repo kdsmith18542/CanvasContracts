@@ -2172,6 +2172,131 @@ contract ReentrantReceiver {
     );
 }
 
+#[test]
+fn ccl_value_less_call_contract_routes_dispatch_selector_and_match_coreir() {
+    const CALLER_CCL: &str = r#"
+contract NotifyCaller {
+  handler ping(target: Address)
+    by anyone
+    uses send(notify)
+  {
+    send notify to target
+  }
+
+  handler repeat_ping(target: Address)
+    by anyone
+    uses send(notify), emit(Pinged)
+  {
+    emit Pinged(sender)
+    send notify to target
+  }
+}
+"#;
+    const TARGET_SOURCE: &str = r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+contract NotifyTarget {
+    event Notified(uint256 count);
+    uint256 public notifications;
+
+    function notify() external {
+        notifications += 1;
+        emit Notified(notifications);
+    }
+}
+"#;
+    let contract = parse_contract(CALLER_CCL).expect("caller CCL must parse");
+    let core = contract.to_core().expect("caller CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled
+        .source
+        .contains("function ping(address p0) external _canvasNonReentrant {"));
+    assert!(compiled
+        .source
+        .contains("function repeat_ping(address p0) external _canvasNonReentrant {"));
+    assert!(compiled
+        .source
+        .contains("_canvasCallRoute(p0, bytes4(keccak256(\"notify()\")));"));
+    assert!(compiled
+        .source
+        .contains("function _canvasCallRoute(address recipient, bytes4 selector) internal"));
+    assert!(!compiled.source.contains("_canvasSendNative"));
+    let calls = json!([
+        {"name": "ping", "args": ["$aux"], "caller": DEPLOYER},
+        {"name": "repeat_ping", "args": ["$aux"], "caller": ALICE},
+        {"name": "ping", "args": ["$aux"], "caller": BOB},
+        {"name": "ping", "args": [ALICE], "caller": DEPLOYER},
+    ]);
+    let request = json!({
+        "source": compiled.source,
+        "deployCaller": DEPLOYER,
+        "calls": calls,
+        "storageReads": [],
+        "auxSource": TARGET_SOURCE,
+    });
+    let Some(evm) = run_evm_request(&request) else {
+        return;
+    };
+    let aux = evm["auxDeployed"]
+        .as_str()
+        .expect("notify target must be deployed")
+        .to_string();
+    assert_eq!(evm["calls"][0]["ok"], true, "first route call: {evm}");
+    assert_eq!(evm["calls"][0]["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(evm["calls"][0]["logs"][0]["name"], "Notified");
+    assert_eq!(evm["calls"][0]["logs"][0]["values"], json!(["1"]));
+    assert_eq!(evm["calls"][1]["ok"], true, "second route call: {evm}");
+    let second_logs = evm["calls"][1]["logs"].as_array().unwrap();
+    let second_names: Vec<&str> = second_logs
+        .iter()
+        .map(|log| log["name"].as_str().unwrap_or("<unknown>"))
+        .collect();
+    assert_eq!(second_names, vec!["Pinged", "Notified"]);
+    assert_eq!(second_logs[0]["values"], json!([ALICE]));
+    assert_eq!(second_logs[1]["values"], json!(["2"]));
+    assert_eq!(evm["calls"][2]["ok"], true, "third route call: {evm}");
+    assert_eq!(evm["calls"][2]["logs"][0]["values"], json!(["3"]));
+    assert_eq!(
+        evm["calls"][3]["ok"], true,
+        "call to an EOA recipient succeeds with empty return data"
+    );
+    assert!(evm["calls"][3]["logs"].as_array().unwrap().is_empty());
+
+    let mut interpreter = Interpreter::new(core);
+    let deployer = Caller::anyone().with_address(DEPLOYER);
+    let alice = Caller::anyone().with_address(ALICE);
+    let bob = Caller::anyone().with_address(BOB);
+    let ping = interpreter
+        .call("ping", &[Value::Text(aux.clone())], &deployer)
+        .expect("coreir ping must succeed");
+    assert!(ping.events.is_empty());
+    assert_eq!(ping.sends.len(), 1);
+    assert_eq!(ping.sends[0].route, "notify");
+    assert_eq!(ping.sends[0].recipient, Value::Text(aux.clone()));
+    assert!(ping.sends[0].asset.is_none());
+    assert!(ping.sends[0].amount.is_none());
+    let repeat = interpreter
+        .call("repeat_ping", &[Value::Text(aux.clone())], &alice)
+        .expect("coreir repeat_ping must succeed");
+    assert_eq!(repeat.events.len(), 1);
+    assert_eq!(repeat.events[0].event, "Pinged");
+    assert_eq!(repeat.events[0].data, vec![Value::Text(ALICE.to_string())]);
+    assert_eq!(repeat.sends.len(), 1);
+    assert_eq!(repeat.sends[0].route, "notify");
+    assert_eq!(repeat.sends[0].recipient, Value::Text(aux.clone()));
+    let ping_again = interpreter
+        .call("ping", &[Value::Text(aux.clone())], &bob)
+        .expect("coreir ping again must succeed");
+    assert_eq!(ping_again.sends[0].recipient, Value::Text(aux));
+    let eoa_ping = interpreter
+        .call("ping", &[Value::Text(ALICE.to_string())], &deployer)
+        .expect("coreir ping to EOA-address recipient must succeed");
+    assert_eq!(eoa_ping.sends.len(), 1);
+    assert_eq!(eoa_ping.sends[0].route, "notify");
+    assert_eq!(eoa_ping.sends[0].recipient, Value::Text(ALICE.to_string()));
+}
+
 fn hash_contract() -> CoreContract {
     CoreContract::new("Hashes")
         .with_handler(Handler {
