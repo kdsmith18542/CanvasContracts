@@ -206,7 +206,12 @@ fn typed_parameters_amount_storage_take_and_events_compile_with_solc() {
     assert!(compiled
         .source
         .contains("event Moved(address arg0, address arg1, uint128 arg2, uint128 arg3);"));
-    assert!(compiled.source.contains("if (v1 < p1)"));
+    assert!(compiled
+        .source
+        .contains("if (s_balances[v0] < p1) {\n            revert(\"insufficient balance\");"));
+    assert!(compiled
+        .source
+        .contains("s_balances[v0] -= p1;\n        uint128 v1 = p1;"));
     assert!(compiled.source.contains("s_balances[p0] += v1;"));
     assert_solc_compiles("token prototype", &compiled.source);
 }

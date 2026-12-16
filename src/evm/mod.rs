@@ -542,7 +542,7 @@ impl Generator {
                         ));
                     }
                     out.push_str(&format!(
-                        "{pad}uint128 v{id} = {map_name}[{key_code}];\n{pad}if (v{id} < {amount_code}) {{\n{pad}    revert(\"insufficient balance\");\n{pad}}}\n{pad}{map_name}[{key_code}] = v{id} - {amount_code};\n",
+                        "{pad}if ({map_name}[{key_code}] < {amount_code}) {{\n{pad}    revert(\"insufficient balance\");\n{pad}}}\n{pad}{map_name}[{key_code}] -= {amount_code};\n{pad}uint128 v{id} = {amount_code};\n",
                         id = result.0,
                         map_name = info.name
                     ));
