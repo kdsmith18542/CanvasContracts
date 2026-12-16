@@ -661,14 +661,20 @@ signatures never satisfy `--trusted-signers`.
   resolution; helper override `--solc-script`/`CANVAS_EVM_SOLC_SCRIPT`, Node
   `CANVAS_NODE`. Builds compile before writing, refuse non-empty output without
   modifying existing files, and clean up only build-owned directories.
-  `evm verify-build --manifest <FILE> [--json]` (report
-  `canvas.evm-build-verify.v1`, 10 checks) verifies the source artifact, file
-  hashes/shapes and pinned settings, then recompiles to require byte-identical
-  ABI/creation/runtime bytecode (self-consistent hash rewrites are caught by
-  recompilation). The bundle is unsigned, contains no deployment receipt and
-  does not embed imported sources; verification requires Node/solc/OZ.
+  `evm verify-build --manifest <FILE> [--trusted-signers FILE] [--json]`
+  (report `canvas.evm-build-verify.v1`, 10 checks) verifies source/files/settings
+  and recompiles to require byte-identical ABI/creation/runtime bytecode;
+  `evm sign-build` writes/appends a detached hybrid Ed25519+ML-DSA-65
+  `canvas.evm-build.sig.json` (canonical-manifest domain
+  `canvas.evm.build.sig.v1`, bound manifest/contract/source/bytecode/runtime
+  hashes, refuses mixing builds). Trust requires a listed hybrid signer
+  (classical-only never satisfies; unsigned reports omit `signature`); signing
+  does not recompile or broadcast. Bundles remain unsigned by default, carry no
+  deployment receipt and do not embed imports; verification requires Node/solc/OZ.
   Library API: `evm::{build_evm_artifact, verify_evm_build,
-  read_evm_build_manifest, EvmSolcCompiler, EvmSolidityCompiler}`.
+  verify_evm_build_with_trust, sign_evm_build, verify_evm_build_signatures,
+  read_evm_build_manifest, EvmSolcCompiler, EvmSolidityCompiler,
+  EvmBuildSignatureFile}`.
   `evm::compile_graph_to_solidity(&graph, &Config)` / `EvmGraphCompilation`
   is the shared graph-input helper (validation errors, lowering/backend
   refusals, canonical graph hash, CoreIR hash, lowering notes, source) used by
@@ -742,29 +748,13 @@ signatures never satisfy `--trusted-signers`.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (11 tests) compiles `simple_arithmetic`,
-  `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
-  bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
-  installed, plus refusal tests;
-  `asset_mint_requires_matching_role_and_declared_asset` and
-  `asset_burn_requires_matching_role_declared_asset_and_unit_bind` check
-  mismatched capability/guard and undeclared-asset refusals and valid
-  role-guarded mint / uint8 unit-bind source;
-  `payment_generates_payable_handlers_and_msg_value_conversion` checks a
-  Payment handler emits `external payable` + `_toU128(msg.value)` and a
-  non-payment contract has neither `payable` nor `msg.value`;
-  `actor_guards_use_dedicated_access_control_roles` checks actor guard import/
-  inheritance/constructor admin/domain-separated onlyRole source and collision
-  refusal with a CoreIR role named `canvas.actor:buyer`;
-  `native_send_generates_helper_lock_and_write_modifiers` checks `_canvasSendNative`,
-  modifier/lock placement (write handler locked, read query unlocked), no-lock
-  plain contracts, valid value-less route call (`_canvasCallRoute` + selector
-  helper, no native helper), and refusals for value-bearing custom route,
-  invalid route name, text route recipient, value-less native send,
-  non-Native asset, text native recipient and missing Native declaration.
-  `graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source`
-  checks the shared CLI/desktop helper's graph/CoreIR hashes, source/notes,
-  backend refusal and graph-validation errors.
+  `tests/evm_backend_tests.rs` (11 tests) compiles fixtures, typed token,
+  two-state typestate and bounded-map contracts with solc when installed;
+  refusal/source tests cover non-map storage, unsupported types, undeclared
+  states, `VerifySignature`, mismatched capability/guard, undeclared assets,
+  Payment payable/`msg.value`, AccessControl actor guard/domain separation/
+  collision, native send/lock/value-less route shape and refusals, and the
+  shared graph helper's hashes/notes/refusals.
   `tests/evm_execution_tests.rs` (16 tests) compiles with pinned solc and runs
   bytecode on the local ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs`,
   comparing events, storage, revert atomicity/typestate and environment with the
@@ -787,7 +777,7 @@ signatures never satisfy `--trusted-signers`.
   in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
   events, and is a test oracle only. It also accepts prebuilt `bytecode`+`abi`
   instead of `source` and reports additive `deployGasUsed`/`deployedCode`.
-  `tests/evm_cli_tests.rs` (8 tests) covers `evm compile` graph/CCL reports and
+  `tests/evm_cli_tests.rs` (9 tests) covers `evm compile` graph/CCL reports and
   refusal, `evm package` graph+CCL artifact manifests/reports and verification,
   non-empty output refusal, tamper rejection for source, `core.json`,
   `core.cbor`, manifest file names and `contract_name`, and `evm build`/
@@ -796,8 +786,10 @@ signatures never satisfy `--trusted-signers`.
   missing-helper refusal without output, non-empty output preservation, and
   tamper rejection for source/artifact manifest/ABI/bytecode/runtime/fixed
   names/compiler version plus self-consistent ABI/bytecode rewrites caught by
-  recompilation, and `evm plan` local dry-run schema/`broadcast:false`/gas/
-  address/runtime parity, custom/invalid deployer and tampered-build refusal
+  recompilation, `evm sign-build` hybrid sidecar + trusted/untrusted verify,
+  manifest-tamper and classical-only trust refusal, and `evm plan` local
+  dry-run schema/`broadcast:false`/gas/address/runtime parity, custom/invalid
+  deployer and tampered-build refusal
   (skips with a message if pinned solc/Node is unavailable). See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a

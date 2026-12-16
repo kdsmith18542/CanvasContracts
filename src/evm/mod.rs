@@ -29,12 +29,15 @@ pub use artifact::{
 
 mod build;
 pub use build::{
-    build_evm_artifact, default_evm_solc_script, read_evm_build_manifest, verify_evm_build,
-    EvmBuildManifest, EvmBuildVerifyReport, EvmCompilerSettings, EvmSolcCompiler, EvmSolcOutput,
-    EvmSolidityCompiler, EVM_BUILD_ABI_FILE, EVM_BUILD_BYTECODE_FILE, EVM_BUILD_EVM_VERSION,
-    EVM_BUILD_MANIFEST_FILE, EVM_BUILD_NOTES, EVM_BUILD_OPTIMIZER_RUNS, EVM_BUILD_REPORT_SCHEMA,
-    EVM_BUILD_RUNTIME_BYTECODE_FILE, EVM_BUILD_SCHEMA, EVM_BUILD_VERIFY_SCHEMA, EVM_NODE_ENV,
-    EVM_SOLC_SCRIPT_ENV, EVM_SOLC_VERSION_PREFIX,
+    build_evm_artifact, default_evm_solc_script, evm_build_manifest_sha256,
+    evm_build_signing_payload, read_evm_build_manifest, sign_evm_build, verify_evm_build,
+    verify_evm_build_signatures, verify_evm_build_with_trust, EvmBuildManifest,
+    EvmBuildSignatureFile, EvmBuildVerifyReport, EvmCompilerSettings, EvmSolcCompiler,
+    EvmSolcOutput, EvmSolidityCompiler, EVM_BUILD_ABI_FILE, EVM_BUILD_BYTECODE_FILE,
+    EVM_BUILD_EVM_VERSION, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_NOTES, EVM_BUILD_OPTIMIZER_RUNS,
+    EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_RUNTIME_BYTECODE_FILE, EVM_BUILD_SCHEMA, EVM_BUILD_SIG_FILE,
+    EVM_BUILD_SIG_SCHEMA, EVM_BUILD_VERIFY_SCHEMA, EVM_NODE_ENV, EVM_SOLC_SCRIPT_ENV,
+    EVM_SOLC_VERSION_PREFIX,
 };
 
 mod plan;

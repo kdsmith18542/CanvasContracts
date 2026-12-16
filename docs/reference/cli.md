@@ -715,8 +715,9 @@ compiler version/settings, file list, hashes, decoded byte lengths and notes.
 Role/actor AccessControl builds require `@openzeppelin/contracts@5.6.1`
 imports through the helper's node_modules resolver. A missing helper/import or
 solc error creates no output; a non-empty output directory is refused without
-modifying its files. The bundle is unsigned, contains no deployment receipt,
-and does not embed imported sources.
+modifying its files. The build bundle is unsigned by default (sign it with
+`evm sign-build` for a detached hybrid signature sidecar), contains no
+deployment receipt, and does not embed imported sources.
 
 ```bash
 canvas-contracts evm build --input tests/fixtures/storage_rw.json --out dist/StorageRW.build --json
@@ -742,7 +743,10 @@ hash/canonical JSON, creation/runtime bytecode size/hash/hex length, exact
 compiler version, and recompiled ABI/creation/runtime byte-for-byte equality.
 `--json` emits `canvas.evm-build-verify.v1` with `verified: true` and ten
 checks; failures exit non-zero. No transaction is sent and no receipt is
-created.
+created. If a `canvas.evm-build.sig.json` sidecar is present its signatures
+are verified; `--trusted-signers` requires a valid hybrid signature from a
+listed signer. The optional `signature` report field is omitted for an
+unsigned build verified without trust.
 
 ```bash
 canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-build.json --json
@@ -752,7 +756,37 @@ canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-bui
 |--------|-------------|
 | `-m, --manifest <FILE>` | Build manifest (`canvas.evm-build.json`) path |
 | `--solc-script <FILE>` | Node solc helper script (default `CANVAS_EVM_SOLC_SCRIPT` or `frontend/scripts/evm_solc.cjs`) |
+| `--trusted-signers <FILE>` | Trusted signers policy JSON (or `CANVAS_TRUSTED_SIGNERS`); require a valid hybrid signature from a listed signer |
 | `--json` | Emit a `canvas.evm-build-verify.v1` JSON report on stdout |
+
+### `evm sign-build`
+
+Sign an EVM build manifest with Ed25519 + ML-DSA-65 (hybrid by default) and
+write or append to the detached sidecar `canvas.evm-build.sig.json`
+(`canvas.evm-build.sig.v1`) next to the manifest. The signed payload is the
+canonical build manifest under the dedicated `canvas.evm.build.sig.v1` domain;
+the sidecar binds the canonical manifest SHA-256 plus contract/source/bytecode/
+runtime hashes and refuses to mix signatures from a different build. Signing
+does not recompile or prove reproducibility and never signs/broadcasts a
+deployment; verify with `evm verify-build --trusted-signers`. `--classical-only`
+signatures never satisfy trust. Key options match `artifact sign`
+(`--key-file`/`--key-env`, `--pq-key-file`/`--pq-key-env`).
+
+```bash
+canvas-contracts evm sign-build --manifest dist/StorageRW.build/canvas.evm-build.json \
+  --key-file keys/ed25519.key --pq-key-file keys/ml-dsa-65.key
+canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-build.json \
+  --trusted-signers keys/signer.json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Build manifest (`canvas.evm-build.json`) path |
+| `--key-file <FILE>` | Ed25519 signing key file (32-byte seed or 64-byte keypair hex) |
+| `--key-env <VAR>` | Environment variable holding the Ed25519 signing key |
+| `--pq-key-file <FILE>` | ML-DSA-65 signing key file (32-byte seed hex) |
+| `--pq-key-env <VAR>` | Environment variable holding the ML-DSA-65 seed |
+| `--classical-only` | Ed25519-only signature; never satisfies `--trusted-signers` |
 
 ### `evm plan`
 

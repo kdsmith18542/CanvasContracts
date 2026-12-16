@@ -35,7 +35,7 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 
 This is a prototype, not yet a production deployment target. It is available
 through the library API and the `evm compile`/`evm package`/`evm verify`/
-`evm build`/`evm verify-build`/`evm plan` CLI commands. `evm package` emits a verifiable
+`evm build`/`evm verify-build`/`evm sign-build`/`evm plan` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
 (see below). The desktop editor includes a Solidity preview, source artifact
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
@@ -397,7 +397,7 @@ output directory is refused without modifying or deleting its files.
 hashes, decoded lengths and notes.
 
 `evm verify-build --manifest <DIR>/canvas.evm-build.json [--json]
-[--solc-script <FILE>]` requires Node, the pinned solc package and any imports
+[--solc-script <FILE>] [--trusted-signers <FILE>]` requires Node, the pinned solc package and any imports
 needed by `contract.sol`. It runs ten checks:
 
 1. manifest schema/backend/pragma, fixed file names and pinned compiler
@@ -417,11 +417,61 @@ Success emits `canvas.evm-build-verify.v1` with `verified: true` and ten
 bytecode file, build manifest names/settings is rejected; a self-consistent
 manifest rewrite of ABI or bytecode hashes is caught by recompilation.
 `evm verify-build` proves local reproducibility against the pinned compiler
-environment, not publisher authenticity, and it never broadcasts a
-transaction or records a deployment receipt. Rust API:
+environment; publisher authenticity comes from the optional detached
+signatures below. It never broadcasts a transaction or records a deployment
+receipt. Rust API:
 `evm::{build_evm_artifact, verify_evm_build, read_evm_build_manifest,
 EvmSolcCompiler, EvmSolidityCompiler}` with `EVM_BUILD_*` constants and
 manifest/report/settings types.
+
+## Build signing and trust
+
+`evm sign-build --manifest <DIR>/canvas.evm-build.json (--key-file <FILE> |
+--key-env <VAR>) [--pq-key-file <FILE> | --pq-key-env <VAR>]
+[--classical-only]` writes (or appends to) the detached sidecar
+`canvas.evm-build.sig.json` (`canvas.evm-build.sig.v1`) next to the build
+manifest:
+
+- Signatures are hybrid Ed25519 + ML-DSA-65 by default, matching artifact and
+  release signing; `--classical-only` records Ed25519 only, which never
+  satisfies a trust policy.
+- The covered bytes are the canonical EVM build manifest under the dedicated
+  domain `canvas.evm.build.sig.v1\n`, with FIPS 204 context
+  `canvas-evm-build-v1`. This is distinct from contract-manifest,
+  safety-report and release signatures, so signatures cannot be replayed
+  across those protocols.
+- The sidecar records `build_manifest_sha256` (canonical manifest SHA-256) and
+  `contract_name`/`source_sha256`/`bytecode_sha256`/
+  `runtime_bytecode_sha256` bindings. Signing a changed manifest, or copying a
+  sidecar from a different build, is refused (`refusing to mix signatures`);
+  verification reports a different build manifest/bundle. The sidecar is
+  unsigned data itself, but every entry it contains must verify and at least
+  one trusted hybrid signer is required for trust.
+- `sign-build` signs the manifest only; it does not recompile or prove source
+  reproducibility, and it never signs or broadcasts a deployment. Combine it
+  with `evm verify-build --trusted-signers <FILE>`.
+
+`evm verify-build` validates the sidecar whenever it exists: without a trust
+policy valid signatures produce `signature.status: "valid_untrusted"`;
+classical-only signatures report `hybrid_count: 0`. With `--trusted-signers
+<TRUST_FILE>` (or `CANVAS_TRUSTED_SIGNERS`), at least one valid hybrid
+signature from a listed signer is required and `signature.status` is
+`"trusted"`; an unsigned build with a missing sidecar fails closed with
+`EVM build is not signed: missing canvas.evm-build.sig.json`. For an unsigned
+build verified without trust the optional `signature` field is omitted, so
+the existing `canvas.evm-build-verify.v1` report shape is unchanged. Any
+invalid/unknown signature or mismatched sidecar binding fails the whole
+verification.
+
+Rust API: `evm::{sign_evm_build, verify_evm_build_signatures,
+verify_evm_build_with_trust, evm_build_manifest_sha256,
+evm_build_signing_payload, EvmBuildSignatureFile}` with
+`EVM_BUILD_SIG_FILE`/`EVM_BUILD_SIG_SCHEMA`. Unit tests in
+`src/evm/build.rs` cover hybrid round-trip/trust, domain-wrong-payload
+rejection, changed-manifest detection, missing-sidecar fail-closed,
+classical-only trust refusal and mixed-build refusal. `evm_cli_tests` adds a
+9th test covering `sign-build` → `verify-build` (untrusted/trusted/plain),
+manifest tamper rejection and classical-only trust refusal.
 
 ## Local deployment dry-run (`evm plan`)
 
@@ -496,7 +546,7 @@ value-bearing custom routes, invalid route names, text route recipients,
 value-less native messages, non-`Native` assets, text native recipients and
 missing `Native` declaration.
 
-`tests/evm_cli_tests.rs` (8 tests) runs the `evm compile` command for the graph fixture
+`tests/evm_cli_tests.rs` (9 tests) runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract. It also packages graph and CCL artifacts,
@@ -513,8 +563,11 @@ version and self-consistent ABI/bytecode rewrites. It also runs `evm plan`
 against a freshly built artifact, asserting the local-only plan schema,
 `broadcast: false`, default/custom deployer addresses, gas range, runtime-code
 hash/byte parity, no-broadcast notes, invalid-deployer refusal and
-tampered-build refusal. Build tests skip with a message when pinned solc/Node
-are unavailable.
+tampered-build refusal. A 9th test covers `evm sign-build` (hybrid sidecar
+bindings/algorithm), `verify-build` untrusted and `--trusted-signers` reports,
+plain trusted output, signed-manifest tamper rejection and classical-only
+trust refusal. Build tests skip with a message when pinned solc/Node are
+unavailable.
 
 `tests/evm_execution_tests.rs` (16 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,

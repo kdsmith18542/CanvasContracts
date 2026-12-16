@@ -39,11 +39,11 @@ use canvas_contracts::{
     error::{CanvasError, CanvasResult},
     evm::{
         build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
-        package_evm_artifact, plan_evm_deployment, verify_evm_artifact, verify_evm_build,
-        EvmArtifactInput, EvmCompilation, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
-        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA,
-        EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA,
-        SOLIDITY_PRAGMA,
+        package_evm_artifact, plan_evm_deployment, sign_evm_build, verify_evm_artifact,
+        verify_evm_build_with_trust, EvmArtifactInput, EvmCompilation, EvmSolcCompiler,
+        EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE,
+        EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA,
+        EVM_BUILD_SCHEMA, EVM_BUILD_SIG_FILE, SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -312,9 +312,33 @@ enum EvmCommands {
         /// Node solc helper script (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
         #[arg(long)]
         solc_script: Option<String>,
+        /// Trusted signers policy JSON; require a valid hybrid signature from a listed signer
+        #[arg(long)]
+        trusted_signers: Option<String>,
         /// Emit a `canvas.evm-build-verify.v1` JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Sign a built EVM artifact manifest with Ed25519 + ML-DSA-65 (detached sidecar)
+    SignBuild {
+        /// Path to canvas.evm-build.json inside the build directory
+        #[arg(short, long)]
+        manifest: String,
+        /// Ed25519 signing key file (32-byte seed or 64-byte keypair hex)
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Environment variable holding the Ed25519 signing key
+        #[arg(long)]
+        key_env: Option<String>,
+        /// ML-DSA-65 signing key file (32-byte seed hex)
+        #[arg(long)]
+        pq_key_file: Option<String>,
+        /// Environment variable holding the ML-DSA-65 seed
+        #[arg(long)]
+        pq_key_env: Option<String>,
+        /// Ed25519-only signature (never satisfies --trusted-signers)
+        #[arg(long, default_value_t = false)]
+        classical_only: bool,
     },
     /// Dry-run deploying a built EVM artifact on the local ethereumjs EVM (no broadcast)
     Plan {
@@ -1088,8 +1112,33 @@ fn main() -> CanvasResult<()> {
             EvmCommands::VerifyBuild {
                 manifest,
                 solc_script,
+                trusted_signers,
                 json,
-            } => evm_verify_build(manifest, solc_script.as_deref(), *json)?,
+            } => evm_verify_build(
+                manifest,
+                solc_script.as_deref(),
+                trusted_signers.as_deref(),
+                *json,
+            )?,
+            EvmCommands::SignBuild {
+                manifest,
+                key_file,
+                key_env,
+                pq_key_file,
+                pq_key_env,
+                classical_only,
+            } => evm_sign_build(
+                manifest,
+                SigningKeySource {
+                    env: key_env.as_deref(),
+                    file: key_file.as_deref(),
+                },
+                SigningKeySource {
+                    env: pq_key_env.as_deref(),
+                    file: pq_key_file.as_deref(),
+                },
+                *classical_only,
+            )?,
             EvmCommands::Plan {
                 manifest,
                 deployer,
@@ -1637,9 +1686,15 @@ fn evm_build(
     Ok(())
 }
 
-fn evm_verify_build(manifest: &str, solc_script: Option<&str>, json: bool) -> CanvasResult<()> {
+fn evm_verify_build(
+    manifest: &str,
+    solc_script: Option<&str>,
+    trusted_signers: Option<&str>,
+    json: bool,
+) -> CanvasResult<()> {
     let compiler = EvmSolcCompiler::resolve(solc_script)?;
-    let report = verify_evm_build(Path::new(manifest), &compiler)?;
+    let trust = load_trusted_signers(trusted_signers)?;
+    let report = verify_evm_build_with_trust(Path::new(manifest), &compiler, trust.as_ref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1655,7 +1710,38 @@ fn evm_verify_build(manifest: &str, solc_script: Option<&str>, json: bool) -> Ca
             "Creation bytecode: {} bytes; runtime bytecode: {} bytes",
             report.bytecode_bytes, report.runtime_bytecode_bytes
         );
+        if let Some(check) = &report.signature {
+            report_signature_check(check);
+        } else {
+            info!(
+                "Signatures: none (build is unsigned; use `evm sign-build` for a detached hybrid signature)"
+            );
+        }
     }
+    Ok(())
+}
+
+fn evm_sign_build(
+    manifest: &str,
+    ed25519: SigningKeySource<'_>,
+    ml_dsa_65: SigningKeySource<'_>,
+    classical_only: bool,
+) -> CanvasResult<()> {
+    let (ed25519_hex, pq_hex) = resolve_signing_keys(ed25519, ml_dsa_65, classical_only)?;
+    let entry = sign_evm_build(Path::new(manifest), &ed25519_hex, pq_hex.as_deref())?;
+    info!("EVM build manifest signed successfully");
+    info!("Algorithm: {}", entry.algorithm);
+    info!("Ed25519 public key: {}", entry.public_key);
+    if let Some(pq_public_key) = &entry.pq_public_key {
+        info!(
+            "ML-DSA-65 public key: {}...",
+            &pq_public_key[..32.min(pq_public_key.len())]
+        );
+    }
+    info!(
+        "Signed build manifest -> {} ({})",
+        EVM_BUILD_SIG_FILE, entry.algorithm
+    );
     Ok(())
 }
 

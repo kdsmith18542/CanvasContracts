@@ -982,3 +982,194 @@ fn evm_cli_plan_runs_local_deployment_dry_run_without_broadcast() {
     assert_failure_contains(&tampered, "contract.abi.json");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn evm_cli_sign_build_and_verify_with_trusted_hybrid_signature() {
+    if !evm_solc_ready() {
+        eprintln!("skipping EVM build-signing CLI test: pinned solc/Node are unavailable");
+        return;
+    }
+    let dir = temp_dir("sign-build");
+    let bundle = dir.join("build");
+    let fixture = repo_root().join("tests/fixtures/simple_arithmetic.json");
+    let _ = parse_json(&run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&fixture),
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    ));
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let manifest_before = std::fs::read_to_string(&manifest_path).unwrap();
+    let signer = canvas_contracts::artifact::generate_signer("builder");
+    let ed_file = dir.join("builder.ed25519.key");
+    let pq_file = dir.join("builder.ml-dsa-65.key");
+    let trust_file = dir.join("trusted-signers.json");
+    std::fs::write(&ed_file, &signer.ed25519_seed_hex).unwrap();
+    std::fs::write(&pq_file, &signer.ml_dsa_65_seed_hex).unwrap();
+    std::fs::write(
+        &trust_file,
+        serde_json::to_string_pretty(&serde_json::json!({ "signers": [signer.trusted] })).unwrap(),
+    )
+    .unwrap();
+    let signature_path = bundle.join("canvas.evm-build.sig.json");
+
+    let signed = run_evm_subcommand(
+        "sign-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--key-file",
+            &path_string(&ed_file),
+            "--pq-key-file",
+            &path_string(&pq_file),
+        ],
+    );
+    assert!(
+        signed.status.success(),
+        "evm sign-build failed: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let signed_stderr = String::from_utf8_lossy(&signed.stderr);
+    assert!(signed_stderr.contains("EVM build manifest signed successfully"));
+    assert!(signed_stderr.contains("ed25519+ml-dsa-65"));
+    assert!(
+        signature_path.is_file(),
+        "missing detached signature sidecar"
+    );
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(&signature_path).unwrap()).unwrap();
+    assert_eq!(sidecar["schema"], "canvas.evm-build.sig.v1");
+    let signed_manifest = canvas_contracts::evm::read_evm_build_manifest(&manifest_path).unwrap();
+    assert_eq!(
+        sidecar["build_manifest_sha256"],
+        canvas_contracts::evm::evm_build_manifest_sha256(&signed_manifest).unwrap()
+    );
+    assert_eq!(
+        sidecar["signatures"].as_array().unwrap().len(),
+        1,
+        "one hybrid signature expected"
+    );
+    assert_eq!(sidecar["signatures"][0]["algorithm"], "ed25519+ml-dsa-65");
+    assert_eq!(
+        sidecar["signatures"][0]["public_key"],
+        signer.trusted.ed25519
+    );
+    assert_eq!(
+        sidecar["signatures"][0]["pq_public_key"],
+        signer.trusted.ml_dsa_65
+    );
+
+    let untrusted = parse_json(&run_evm_subcommand(
+        "verify-build",
+        &["--manifest", &manifest_arg, "--json"],
+    ));
+    assert_eq!(untrusted["verified"], true);
+    assert_eq!(untrusted["checks"].as_array().unwrap().len(), 10);
+    assert_eq!(untrusted["signature"]["status"], "valid_untrusted");
+    assert_eq!(untrusted["signature"]["signature_count"], 1);
+    assert_eq!(untrusted["signature"]["hybrid_count"], 1);
+    assert_eq!(
+        untrusted["signature"]["trusted_signers"],
+        serde_json::json!([])
+    );
+
+    let trust_arg = path_string(&trust_file);
+    let trusted = parse_json(&run_evm_subcommand(
+        "verify-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--trusted-signers",
+            &trust_arg,
+            "--json",
+        ],
+    ));
+    assert_eq!(trusted["signature"]["status"], "trusted");
+    assert_eq!(
+        trusted["signature"]["trusted_signers"],
+        serde_json::json!(["builder"])
+    );
+    assert_eq!(trusted["signature"]["hybrid_count"], 1);
+    let trusted_plain = run_evm_subcommand(
+        "verify-build",
+        &["--manifest", &manifest_arg, "--trusted-signers", &trust_arg],
+    );
+    assert!(
+        trusted_plain.status.success(),
+        "plain trusted verify failed: {}",
+        String::from_utf8_lossy(&trusted_plain.stderr)
+    );
+    assert!(String::from_utf8_lossy(&trusted_plain.stderr)
+        .contains("Signatures: trusted (Ed25519 + ML-DSA-65) from builder"));
+
+    let mut changed: Value = serde_json::from_str(&manifest_before).unwrap();
+    changed["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("tampered after signing".to_string()));
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&changed).unwrap(),
+    )
+    .unwrap();
+    let tampered = run_evm_subcommand(
+        "verify-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--trusted-signers",
+            &trust_arg,
+            "--json",
+        ],
+    );
+    assert_failure_contains(&tampered, "belongs to a different build manifest");
+    std::fs::write(&manifest_path, &manifest_before).unwrap();
+
+    std::fs::remove_file(&signature_path).unwrap();
+    let classical = run_evm_subcommand(
+        "sign-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--key-file",
+            &path_string(&ed_file),
+            "--classical-only",
+        ],
+    );
+    assert!(
+        classical.status.success(),
+        "classical sign-build failed: {}",
+        String::from_utf8_lossy(&classical.stderr)
+    );
+    assert!(String::from_utf8_lossy(&classical.stderr).contains("Algorithm: ed25519"));
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(&signature_path).unwrap()).unwrap();
+    assert_eq!(sidecar["signatures"][0]["algorithm"], "ed25519");
+    assert!(sidecar["signatures"][0]["pq_signature"].is_null());
+    let classical_report = parse_json(&run_evm_subcommand(
+        "verify-build",
+        &["--manifest", &manifest_arg, "--json"],
+    ));
+    assert_eq!(classical_report["signature"]["status"], "valid_untrusted");
+    assert_eq!(classical_report["signature"]["hybrid_count"], 0);
+    let classical_trusted = run_evm_subcommand(
+        "verify-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--trusted-signers",
+            &trust_arg,
+            "--json",
+        ],
+    );
+    assert_failure_contains(
+        &classical_trusted,
+        "no valid Ed25519 + ML-DSA-65 signature from a trusted signer",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

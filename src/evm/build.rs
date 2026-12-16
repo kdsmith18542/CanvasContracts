@@ -9,7 +9,12 @@ use super::artifact::{
     EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SOURCE_FILE,
 };
 use super::{EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA};
-use crate::artifact::hash::hash_bytes_prefixed;
+use crate::artifact::hash::{canonicalize_json_value, hash_bytes_prefixed, hash_value_prefixed};
+use crate::artifact::manifest::SignatureEntry;
+use crate::artifact::signing::{
+    decode_signing_key, make_signature_entry, verify_signature_entries, PqSigningKey,
+    SignatureCheck, SignatureStatus, TrustedSigners,
+};
 use crate::error::{CanvasError, CanvasResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +30,15 @@ pub const EVM_BUILD_VERIFY_SCHEMA: &str = "canvas.evm-build-verify.v1";
 pub const EVM_BUILD_REPORT_SCHEMA: &str = "canvas.evm-build-report.v1";
 /// Build manifest file inside an EVM build directory.
 pub const EVM_BUILD_MANIFEST_FILE: &str = "canvas.evm-build.json";
+/// Schema identifier for the detached EVM build signature sidecar.
+pub const EVM_BUILD_SIG_SCHEMA: &str = "canvas.evm-build.sig.v1";
+/// Detached hybrid signature sidecar file inside an EVM build directory.
+pub const EVM_BUILD_SIG_FILE: &str = "canvas.evm-build.sig.json";
+/// Domain separation for EVM build signatures; distinct from contract
+/// manifests, safety reports and release manifests.
+const EVM_BUILD_SIG_DOMAIN: &[u8] = b"canvas.evm.build.sig.v1\n";
+/// FIPS 204 context string for ML-DSA-65 EVM build signatures.
+const EVM_BUILD_SIG_PQ_CONTEXT: &[u8] = b"canvas-evm-build-v1";
 /// Canonical pretty-printed ABI JSON file.
 pub const EVM_BUILD_ABI_FILE: &str = "contract.abi.json";
 /// `0x`-prefixed lowercase creation bytecode (no trailing newline).
@@ -44,7 +58,7 @@ pub const EVM_NODE_ENV: &str = "CANVAS_NODE";
 /// Deterministic notes stored in every build manifest.
 pub const EVM_BUILD_NOTES: &[&str] = &[
     "ABI and bytecode are produced by pinned solc 0.8.30 with optimizer disabled, optimizer runs 200, evmVersion cancun; resolving generated imports requires @openzeppelin/contracts@5.6.1 when AccessControl is used.",
-    "The build bundle is unsigned and contains no deployment receipt; evm verify-build recompiles contract.sol locally with Node/solc and the recorded settings.",
+    "The build bundle is unsigned by default and contains no deployment receipt; evm sign-build writes a detached hybrid signature sidecar, and evm verify-build recompiles contract.sol locally with Node/solc and the recorded settings.",
     "Original graph/CCL input is not bundled; recorded graph/CCL provenance hashes are shape-checked by the source artifact verifier only.",
 ];
 
@@ -96,6 +110,23 @@ pub struct EvmBuildManifest {
     pub notes: Vec<String>,
 }
 
+/// Detached hybrid signature sidecar for an EVM build manifest
+/// (`canvas.evm-build.sig.json`, schema `canvas.evm-build.sig.v1`).
+///
+/// The signed payload is the canonical build manifest under a dedicated
+/// `canvas.evm.build.sig.v1` domain. The recorded hashes/bindings make a
+/// sidecar copied from a different build fail with a clear error.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvmBuildSignatureFile {
+    pub schema: String,
+    pub build_manifest_sha256: String,
+    pub contract_name: String,
+    pub source_sha256: String,
+    pub bytecode_sha256: String,
+    pub runtime_bytecode_sha256: String,
+    pub signatures: Vec<SignatureEntry>,
+}
+
 /// Result of `evm verify-build --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmBuildVerifyReport {
@@ -117,6 +148,11 @@ pub struct EvmBuildVerifyReport {
     pub runtime_bytecode_sha256: String,
     pub bytecode_bytes: usize,
     pub runtime_bytecode_bytes: usize,
+    /// Present when the build has a signature sidecar or a trust policy was
+    /// supplied. Omitted from JSON for an unsigned build verified without a
+    /// trust policy, keeping the existing report shape unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureCheck>,
 }
 
 /// Output returned by a Solidity compiler implementation.
@@ -408,12 +444,178 @@ pub fn read_evm_build_manifest(manifest_path: &Path) -> CanvasResult<EvmBuildMan
         .map_err(|error| build_error(format!("invalid canvas.evm-build.json: {error}")))
 }
 
+fn signature_error(message: impl Into<String>) -> CanvasError {
+    CanvasError::Validation(format!(
+        "EVM build signature verification failed: {}",
+        message.into()
+    ))
+}
+
+/// Canonical SHA-256 of an EVM build manifest, independent of file formatting.
+pub fn evm_build_manifest_sha256(manifest: &EvmBuildManifest) -> CanvasResult<String> {
+    let value = serde_json::to_value(manifest).map_err(CanvasError::Serialization)?;
+    hash_value_prefixed(&canonicalize_json_value(&value))
+}
+
+/// Bytes covered by EVM build signatures: a dedicated domain prefix followed
+/// by the canonicalized build manifest. This cannot be replayed as a contract
+/// manifest, safety-report or release signature.
+pub fn evm_build_signing_payload(manifest: &EvmBuildManifest) -> CanvasResult<Vec<u8>> {
+    let value = serde_json::to_value(manifest).map_err(CanvasError::Serialization)?;
+    let canonical = canonicalize_json_value(&value);
+    let mut payload = EVM_BUILD_SIG_DOMAIN.to_vec();
+    payload.extend(serde_json::to_vec(&canonical).map_err(CanvasError::Serialization)?);
+    Ok(payload)
+}
+
+fn signature_file_matches_manifest(
+    file: &EvmBuildSignatureFile,
+    manifest: &EvmBuildManifest,
+    manifest_hash: &str,
+) -> bool {
+    file.build_manifest_sha256 == manifest_hash
+        && file.contract_name == manifest.contract_name
+        && file.source_sha256 == manifest.source_sha256
+        && file.bytecode_sha256 == manifest.bytecode_sha256
+        && file.runtime_bytecode_sha256 == manifest.runtime_bytecode_sha256
+}
+
+/// Signs `manifest_path` and writes/updates `canvas.evm-build.sig.json` next
+/// to it. With `pq_seed_hex` the signature is hybrid Ed25519 + ML-DSA-65;
+/// without it, Ed25519 only (never satisfies a trust policy).
+///
+/// Signing does not recompile or prove the build; run `evm verify-build` for
+/// reproducibility and `evm verify-build --trusted-signers` for authenticity.
+pub fn sign_evm_build(
+    manifest_path: &Path,
+    ed25519_key_hex: &str,
+    pq_seed_hex: Option<&str>,
+) -> CanvasResult<SignatureEntry> {
+    let manifest = read_evm_build_manifest(manifest_path)?;
+    let base_dir = manifest_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let manifest_hash = evm_build_manifest_sha256(&manifest)?;
+    let ed25519_key = decode_signing_key(ed25519_key_hex)?;
+    let pq_key = pq_seed_hex.map(PqSigningKey::from_seed_hex).transpose()?;
+    let payload = evm_build_signing_payload(&manifest)?;
+    let entry = make_signature_entry(
+        &payload,
+        &ed25519_key,
+        pq_key.as_ref(),
+        EVM_BUILD_SIG_PQ_CONTEXT,
+    )?;
+    let sig_path = base_dir.join(EVM_BUILD_SIG_FILE);
+    let mut file = if sig_path.exists() {
+        let existing: EvmBuildSignatureFile =
+            serde_json::from_str(&std::fs::read_to_string(&sig_path).map_err(CanvasError::Io)?)
+                .map_err(|error| {
+                    signature_error(format!("Invalid {EVM_BUILD_SIG_FILE}: {error}"))
+                })?;
+        if existing.schema != EVM_BUILD_SIG_SCHEMA
+            || !signature_file_matches_manifest(&existing, &manifest, &manifest_hash)
+        {
+            return Err(signature_error(format!(
+                "{EVM_BUILD_SIG_FILE} belongs to a different EVM build; refusing to mix signatures"
+            )));
+        }
+        existing
+    } else {
+        EvmBuildSignatureFile {
+            schema: EVM_BUILD_SIG_SCHEMA.to_string(),
+            build_manifest_sha256: manifest_hash,
+            contract_name: manifest.contract_name.clone(),
+            source_sha256: manifest.source_sha256.clone(),
+            bytecode_sha256: manifest.bytecode_sha256.clone(),
+            runtime_bytecode_sha256: manifest.runtime_bytecode_sha256.clone(),
+            signatures: Vec::new(),
+        }
+    };
+    file.signatures.push(entry.clone());
+    let mut json = serde_json::to_string_pretty(&file).map_err(CanvasError::Serialization)?;
+    json.push('\n');
+    std::fs::write(&sig_path, json).map_err(CanvasError::Io)?;
+    Ok(entry)
+}
+
+/// Verifies the detached `canvas.evm-build.sig.json` sidecar when present.
+///
+/// A missing sidecar is `Unsigned` without a trust policy, and an error when
+/// a trust policy is supplied. Any present signature must verify in full;
+/// trust additionally requires a valid hybrid signature from a listed signer.
+pub fn verify_evm_build_signatures(
+    manifest: &EvmBuildManifest,
+    base_dir: &Path,
+    trust: Option<&TrustedSigners>,
+) -> CanvasResult<SignatureCheck> {
+    let sig_path = base_dir.join(EVM_BUILD_SIG_FILE);
+    if !sig_path.exists() {
+        if trust.is_some() {
+            return Err(signature_error(format!(
+                "EVM build is not signed: missing {EVM_BUILD_SIG_FILE}; sign the build with `evm sign-build`"
+            )));
+        }
+        return Ok(SignatureCheck {
+            status: SignatureStatus::Unsigned,
+            signature_count: 0,
+            hybrid_count: 0,
+            trusted_signers: Vec::new(),
+        });
+    }
+    let file: EvmBuildSignatureFile =
+        serde_json::from_str(&std::fs::read_to_string(&sig_path).map_err(CanvasError::Io)?)
+            .map_err(|error| signature_error(format!("Invalid {EVM_BUILD_SIG_FILE}: {error}")))?;
+    if file.schema != EVM_BUILD_SIG_SCHEMA {
+        return Err(signature_error(format!(
+            "Unsupported {EVM_BUILD_SIG_FILE} schema '{}', expected '{}'",
+            file.schema, EVM_BUILD_SIG_SCHEMA
+        )));
+    }
+    let manifest_hash = evm_build_manifest_sha256(manifest)?;
+    if file.build_manifest_sha256 != manifest_hash {
+        return Err(signature_error(format!(
+            "{EVM_BUILD_SIG_FILE} belongs to a different build manifest"
+        )));
+    }
+    if file.contract_name != manifest.contract_name
+        || file.source_sha256 != manifest.source_sha256
+        || file.bytecode_sha256 != manifest.bytecode_sha256
+        || file.runtime_bytecode_sha256 != manifest.runtime_bytecode_sha256
+    {
+        return Err(signature_error(format!(
+            "{EVM_BUILD_SIG_FILE} is bound to a different EVM build"
+        )));
+    }
+    let payload = evm_build_signing_payload(manifest)?;
+    verify_signature_entries(
+        &payload,
+        &file.signatures,
+        trust,
+        EVM_BUILD_SIG_PQ_CONTEXT,
+        "EVM build signature",
+        "EVM build has no valid Ed25519 + ML-DSA-65 signature from a trusted signer",
+    )
+}
+
 /// Verify a solc build directory: source artifact integrity, fixed files,
 /// ABI/bytecode hashes and shapes, then recompile with the recorded compiler
 /// settings and require identical ABI and bytecode.
 pub fn verify_evm_build(
     manifest_path: &Path,
     compiler: &dyn EvmSolidityCompiler,
+) -> CanvasResult<EvmBuildVerifyReport> {
+    verify_evm_build_with_trust(manifest_path, compiler, None)
+}
+
+/// Like [`verify_evm_build`], optionally requiring a valid hybrid signature
+/// from a trusted signer. When the build has a signature sidecar it is
+/// validated even without a trust policy; when a trust policy is supplied an
+/// unsigned or untrusted build fails closed.
+pub fn verify_evm_build_with_trust(
+    manifest_path: &Path,
+    compiler: &dyn EvmSolidityCompiler,
+    trust: Option<&TrustedSigners>,
 ) -> CanvasResult<EvmBuildVerifyReport> {
     let manifest = read_evm_build_manifest(manifest_path)?;
     let dir = manifest_path
@@ -644,6 +846,12 @@ pub fn verify_evm_build(
         "recompiled creation and runtime bytecode match contract.bytecode.hex and contract.runtime.hex".to_string(),
     );
 
+    let signature = if dir.join(EVM_BUILD_SIG_FILE).exists() || trust.is_some() {
+        Some(verify_evm_build_signatures(&manifest, dir, trust)?)
+    } else {
+        None
+    };
+
     Ok(EvmBuildVerifyReport {
         schema: EVM_BUILD_VERIFY_SCHEMA.to_string(),
         manifest_path: manifest_path.display().to_string(),
@@ -663,5 +871,191 @@ pub fn verify_evm_build(
         runtime_bytecode_sha256: manifest.runtime_bytecode_sha256,
         bytecode_bytes: manifest.bytecode_bytes,
         runtime_bytecode_bytes: manifest.runtime_bytecode_bytes,
+        signature,
     })
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    use crate::artifact::signing::{generate_signer, ALG_ED25519, ALG_HYBRID};
+
+    fn fixture_manifest(contract_name: &str) -> EvmBuildManifest {
+        EvmBuildManifest {
+            schema: EVM_BUILD_SCHEMA.to_string(),
+            backend_schema: EVM_BACKEND_SCHEMA.to_string(),
+            artifact_schema: super::super::artifact::EVM_ARTIFACT_SCHEMA.to_string(),
+            contract: "Fixture".to_string(),
+            contract_name: contract_name.to_string(),
+            handlers: vec!["main".to_string()],
+            solidity_pragma: SOLIDITY_PRAGMA.to_string(),
+            compiler: EvmCompilerSettings {
+                name: "solc".to_string(),
+                version: "0.8.30+commit.73712a01.Emscripten.clang".to_string(),
+                optimizer_enabled: false,
+                optimizer_runs: EVM_BUILD_OPTIMIZER_RUNS,
+                evm_version: EVM_BUILD_EVM_VERSION.to_string(),
+            },
+            source_file: EVM_ARTIFACT_SOURCE_FILE.to_string(),
+            source_size_bytes: 10,
+            source_sha256: "sha256:source".to_string(),
+            artifact_manifest_file: EVM_ARTIFACT_MANIFEST_FILE.to_string(),
+            artifact_manifest_sha256: "sha256:artifact".to_string(),
+            abi_file: EVM_BUILD_ABI_FILE.to_string(),
+            abi_size_bytes: 2,
+            abi_sha256: "sha256:abi".to_string(),
+            bytecode_file: EVM_BUILD_BYTECODE_FILE.to_string(),
+            bytecode_size_bytes: 6,
+            bytecode_sha256: "sha256:bytecode".to_string(),
+            bytecode_bytes: 3,
+            runtime_bytecode_file: EVM_BUILD_RUNTIME_BYTECODE_FILE.to_string(),
+            runtime_bytecode_size_bytes: 6,
+            runtime_bytecode_sha256: "sha256:runtime".to_string(),
+            runtime_bytecode_bytes: 3,
+            notes: vec!["fixture".to_string()],
+        }
+    }
+
+    fn write_fixture(dir: &Path, manifest: &EvmBuildManifest) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(EVM_BUILD_MANIFEST_FILE);
+        let mut json = serde_json::to_string_pretty(manifest).unwrap();
+        json.push('\n');
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    fn trust_signer(signer: &crate::artifact::signing::GeneratedSigner) -> TrustedSigners {
+        TrustedSigners {
+            signers: vec![signer.trusted.clone()],
+        }
+    }
+
+    #[test]
+    fn evm_build_signature_roundtrip_domain_and_tamper_rejection() {
+        let dir =
+            std::env::temp_dir().join(format!("canvas-evm-sign-unit-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = fixture_manifest("FixtureA");
+        let path = write_fixture(&dir, &manifest);
+        let signer = generate_signer("builder");
+        let entry = sign_evm_build(
+            &path,
+            &signer.ed25519_seed_hex,
+            Some(&signer.ml_dsa_65_seed_hex),
+        )
+        .unwrap();
+        assert_eq!(entry.algorithm, ALG_HYBRID);
+        assert_eq!(entry.public_key, signer.trusted.ed25519);
+        assert_eq!(
+            entry.pq_public_key.as_deref(),
+            Some(signer.trusted.ml_dsa_65.as_str())
+        );
+        let saved = read_evm_build_manifest(&path).unwrap();
+        let trust = trust_signer(&signer);
+        assert!(evm_build_signing_payload(&saved)
+            .unwrap()
+            .starts_with(EVM_BUILD_SIG_DOMAIN));
+        let untrusted = verify_evm_build_signatures(&saved, &dir, None).unwrap();
+        assert_eq!(untrusted.status, SignatureStatus::ValidUntrusted);
+        assert_eq!(untrusted.signature_count, 1);
+        assert_eq!(untrusted.hybrid_count, 1);
+        assert!(untrusted.trusted_signers.is_empty());
+        let trusted = verify_evm_build_signatures(&saved, &dir, Some(&trust)).unwrap();
+        assert_eq!(trusted.status, SignatureStatus::Trusted);
+        assert_eq!(trusted.trusted_signers, vec!["builder".to_string()]);
+
+        let sig_path = dir.join(EVM_BUILD_SIG_FILE);
+        let mut file: EvmBuildSignatureFile =
+            serde_json::from_str(&std::fs::read_to_string(&sig_path).unwrap()).unwrap();
+        let wrong = make_signature_entry(
+            b"not the EVM build signing payload",
+            &decode_signing_key(&signer.ed25519_seed_hex).unwrap(),
+            Some(&PqSigningKey::from_seed_hex(&signer.ml_dsa_65_seed_hex).unwrap()),
+            b"wrong-context",
+        )
+        .unwrap();
+        file.signatures = vec![wrong];
+        std::fs::write(&sig_path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let error = verify_evm_build_signatures(&saved, &dir, Some(&trust))
+            .expect_err("signatures over another payload must not verify");
+        let message = error.to_string();
+        assert!(message.contains("EVM build signature 0"), "{message}");
+        assert!(message.contains("Ed25519 verification failed"), "{message}");
+
+        let mut changed = saved.clone();
+        changed.notes.push("tampered".to_string());
+        let _ = write_fixture(&dir, &changed);
+        let changed = read_evm_build_manifest(&path).unwrap();
+        let error = verify_evm_build_signatures(&changed, &dir, Some(&trust))
+            .expect_err("changed manifest must not match the signed binding");
+        assert!(
+            error.to_string().contains("different build manifest"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evm_build_signature_classical_never_satisfies_trust_and_mixing_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("canvas-evm-sign-unit-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = fixture_manifest("FixtureB");
+        let path = write_fixture(&dir, &manifest);
+        let signer = generate_signer("builder");
+        let trust = trust_signer(&signer);
+        let saved = read_evm_build_manifest(&path).unwrap();
+        let error = verify_evm_build_signatures(&saved, &dir, Some(&trust))
+            .expect_err("a missing sidecar must fail closed under trust");
+        assert!(error.to_string().contains("not signed: missing"), "{error}");
+        assert_eq!(
+            verify_evm_build_signatures(&saved, &dir, None)
+                .unwrap()
+                .status,
+            SignatureStatus::Unsigned
+        );
+
+        let classical = sign_evm_build(&path, &signer.ed25519_seed_hex, None).unwrap();
+        assert_eq!(classical.algorithm, ALG_ED25519);
+        assert!(classical.pq_public_key.is_none());
+        let untrusted = verify_evm_build_signatures(&saved, &dir, None).unwrap();
+        assert_eq!(untrusted.status, SignatureStatus::ValidUntrusted);
+        assert_eq!(untrusted.hybrid_count, 0);
+        let error = verify_evm_build_signatures(&saved, &dir, Some(&trust))
+            .expect_err("classical-only must never satisfy a trust policy");
+        assert!(
+            error
+                .to_string()
+                .contains("no valid Ed25519 + ML-DSA-65 signature from a trusted signer"),
+            "{error}"
+        );
+
+        let hybrid = sign_evm_build(
+            &path,
+            &signer.ed25519_seed_hex,
+            Some(&signer.ml_dsa_65_seed_hex),
+        )
+        .unwrap();
+        assert_eq!(hybrid.algorithm, ALG_HYBRID);
+        let trusted = verify_evm_build_signatures(&saved, &dir, Some(&trust)).unwrap();
+        assert_eq!(trusted.status, SignatureStatus::Trusted);
+        assert_eq!(trusted.signature_count, 2);
+        assert_eq!(trusted.hybrid_count, 1);
+
+        let mut other = saved.clone();
+        other.source_sha256 = "sha256:different".to_string();
+        let _ = write_fixture(&dir, &other);
+        let error = sign_evm_build(
+            &path,
+            &signer.ed25519_seed_hex,
+            Some(&signer.ml_dsa_65_seed_hex),
+        )
+        .expect_err("must refuse to mix signatures for a different build");
+        assert!(
+            error.to_string().contains("refusing to mix signatures"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
