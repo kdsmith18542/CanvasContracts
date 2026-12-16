@@ -465,7 +465,7 @@ fn main() {
             registry: Mutex::new(Vec::new()),
         })
         .setup(|app| {
-            let config = canvas_contracts::config::Config::default();
+            let config = canvas_contracts::config::Config::from_env().unwrap_or_default();
 
             if let Ok(compiler) = Compiler::new(&config) {
                 *lock_mut(&app.state::<AppState>().compiler).unwrap_or_else(|_| panic!("lock")) =
@@ -604,22 +604,52 @@ async fn query_history(
     state: State<'_, AppState>,
     contract_address: String,
     query_type: String,
+    chain_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let client_guard = lock_mut(&state.chrononode_client)?;
     let client = client_guard
         .as_ref()
         .ok_or("ChronoNode client not initialized")?;
 
+    let chain_id = match chain_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        Some(chain_id) => chain_id,
+        None => match std::env::var("CANVAS_CHRONONODE_CHAIN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(chain_id) => chain_id,
+            None => {
+                let chains = client
+                    .list_chains(Some(1), Some(100))
+                    .map_err(|error| error.to_string())?;
+                chains
+                    .as_array()
+                    .and_then(|chains| chains.first())
+                    .and_then(|chain| chain.get("chain_id"))
+                    .and_then(|chain| chain.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        "ChronoNode has no indexed chains; set CANVAS_CHRONONODE_CHAIN"
+                            .to_string()
+                    })?
+            }
+        },
+    };
+
     match query_type.as_str() {
         "blocks" => client
-            .get_block_range("baals-local", 0, 100)
-            .map_err(|e| e.to_string()),
+            .get_block_range(&chain_id, 0, 100)
+            .map_err(|error| error.to_string()),
         "transactions" => client
-            .get_tx_by_sender("baals-local", &contract_address)
-            .map_err(|e| e.to_string()),
+            .get_tx_by_sender(&chain_id, &contract_address)
+            .map_err(|error| error.to_string()),
         "events" => client
-            .get_events("baals-local", "DormancyOracleResult")
-            .map_err(|e| e.to_string()),
+            .get_events(&chain_id, "DormancyOracleResult")
+            .map_err(|error| error.to_string()),
         _ => Err("Invalid query type".to_string()),
     }
 }

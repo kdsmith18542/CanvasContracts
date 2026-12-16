@@ -670,6 +670,12 @@ pub struct BaalsNodeManager {
     process: Option<std::process::Child>,
 }
 
+impl Drop for BaalsNodeManager {
+    fn drop(&mut self) {
+        let _ = self.stop_local_node();
+    }
+}
+
 impl BaalsNodeManager {
     pub fn new(config: &Config) -> CanvasResult<Self> {
         Ok(Self {

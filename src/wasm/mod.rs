@@ -26,6 +26,8 @@ struct HostState {
     env_storage: HashMap<Vec<u8>, Vec<u8>>,
     /// Set when the contract calls `env.baals_revert`, as the BaaLS node does.
     reverted: Option<Vec<u8>>,
+    /// Call input bytes returned by `env.baals_get_input_data`.
+    input_data: Vec<u8>,
 }
 
 impl HostState {
@@ -34,10 +36,14 @@ impl HostState {
             events: Vec::new(),
             env_storage: HashMap::new(),
             reverted: None,
+            input_data: Vec::new(),
         }
     }
 
-    fn with_storage(initial: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+    fn with_storage(
+        initial: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        input_data: Vec<u8>,
+    ) -> Self {
         Self {
             events: Vec::new(),
             env_storage: initial
@@ -45,7 +51,19 @@ impl HostState {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             reverted: None,
+            input_data,
         }
+    }
+}
+
+/// Encodes the CLI's JSON `--input` value as bytes for `baals_get_input_data`.
+/// JSON strings are passed as their UTF-8 text; every other value is passed as
+/// compact JSON. `null` means no input data.
+fn input_data_bytes(value: &serde_json::Value) -> Vec<u8> {
+    match value {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::String(text) => text.as_bytes().to_vec(),
+        other => serde_json::to_vec(other).unwrap_or_default(),
     }
 }
 
@@ -201,6 +219,67 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
 
     linker
         .func_wrap("env", "baals_get_block_index", || -> i64 { 1 })
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_get_input_data",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             ptr: i32,
+             len_cap: i32|
+             -> wasmtime::Result<i32> {
+                if len_cap < 0 {
+                    return Ok(-1);
+                }
+                let data = caller.data().input_data.clone();
+                let len = data.len().min(len_cap as usize);
+                if write_guest_bytes(&mut caller, ptr, &data[..len]).is_err() {
+                    return Ok(-1);
+                }
+                Ok(len as i32)
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_memory_grow",
+            |mut caller: wasmtime::Caller<'_, HostState>| -> wasmtime::Result<i32> {
+                let Some(memory) = caller
+                    .get_export("memory")
+                    .and_then(|export| export.into_memory())
+                else {
+                    return Ok(-1);
+                };
+                let size = memory.data_size(&caller);
+                Ok(i32::try_from(size).unwrap_or(i32::MAX))
+            },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_call_contract",
+            |_callee_ptr: i32,
+             _callee_len: i32,
+             _method_ptr: i32,
+             _method_len: i32,
+             _args_ptr: i32,
+             _args_len: i32,
+             _value: i64|
+             -> i32 { -1 },
+        )
+        .map_err(link_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "baals_read_call_result",
+            |_ptr: i32, _len_cap: i32, _call_index: i32| -> i32 { -1 },
+        )
         .map_err(link_err)?;
 
     linker
@@ -488,7 +567,7 @@ impl WasmRuntime {
         wasm_bytes: &[u8],
         method: &str,
         args: &[Vec<u8>],
-        _input_data: serde_json::Value,
+        input_data: serde_json::Value,
         gas_limit: Gas,
         initial_storage: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> CanvasResult<SimulationResult> {
@@ -497,8 +576,11 @@ impl WasmRuntime {
         let module = wasmtime::Module::new(&self.engine, wasm_bytes)
             .map_err(|e| CanvasError::Wasm(format!("Failed to compile WASM module: {}", e)))?;
 
-        let mut store =
-            wasmtime::Store::new(&self.engine, HostState::with_storage(initial_storage));
+        let input_data = input_data_bytes(&input_data);
+        let mut store = wasmtime::Store::new(
+            &self.engine,
+            HostState::with_storage(initial_storage, input_data),
+        );
         store
             .set_fuel(gas_limit)
             .map_err(|e| CanvasError::Wasm(format!("Failed to set fuel: {}", e)))?;
@@ -1872,5 +1954,64 @@ mod tests {
             result.is_err(),
             "Should fail with fuel exhaustion when using only 1 fuel unit"
         );
+    }
+    #[test]
+    fn test_baals_env_get_input_data_and_memory_grow() {
+        let config = Config::default();
+        let runtime = WasmRuntime::new(&config).unwrap();
+
+        use wasm_encoder::*;
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.function([], [ValType::I64]); // type 0: main
+        types.function([ValType::I32, ValType::I32], [ValType::I32]); // type 1: get_input_data
+        types.function([], [ValType::I32]); // type 2: memory_grow
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "baals_get_input_data", EntityType::Function(1));
+        imports.import("env", "baals_memory_grow", EntityType::Function(2));
+        module.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(16),
+            memory64: false,
+            shared: false,
+        });
+        module.section(&memories);
+
+        let mut exports = ExportSection::new();
+        exports.export("main", ExportKind::Func, 2);
+        exports.export("memory", ExportKind::Memory, 0);
+        module.section(&exports);
+
+        let mut codes = CodeSection::new();
+        let mut func = Function::new(vec![]);
+        func.instruction(&Instruction::Call(1));
+        func.instruction(&Instruction::Drop);
+        func.instruction(&Instruction::I32Const(0));
+        func.instruction(&Instruction::I32Const(16));
+        func.instruction(&Instruction::Call(0));
+        func.instruction(&Instruction::I64ExtendI32U);
+        func.instruction(&Instruction::End);
+        codes.function(&func);
+        module.section(&codes);
+
+        let wasm_bytes = module.finish();
+        let result = runtime
+            .simulate(&wasm_bytes, serde_json::json!("hello"), 10_000)
+            .unwrap();
+        assert_eq!(result.output, serde_json::json!({"result": Some(5i64)}));
+
+        let no_input = runtime
+            .simulate(&wasm_bytes, serde_json::Value::Null, 10_000)
+            .unwrap();
+        assert_eq!(no_input.output, serde_json::json!({"result": Some(0i64)}));
     }
 }

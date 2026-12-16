@@ -8,6 +8,7 @@ interface ContractHistoryProps {
 
 export const ContractHistory: React.FC<ContractHistoryProps> = ({ contractAddress }) => {
     const [activeTab, setActiveTab] = useState<'blocks' | 'transactions' | 'events'>('blocks')
+    const [chainId, setChainId] = useState('')
     const [loading, setLoading] = useState(false)
     const [data, setData] = useState<any[]>([])
     const [error, setError] = useState<string | null>(null)
@@ -17,7 +18,7 @@ export const ContractHistory: React.FC<ContractHistoryProps> = ({ contractAddres
         setLoading(true)
         setError(null)
         try {
-            const res = await TauriService.queryHistory(contractAddress, activeTab)
+            const res = await TauriService.queryHistory(contractAddress, activeTab, chainId)
             if (Array.isArray(res)) {
                 setData(res)
             } else if (res && typeof res === 'object') {
@@ -59,6 +60,14 @@ export const ContractHistory: React.FC<ContractHistoryProps> = ({ contractAddres
                 >
                     <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                 </button>
+            </div>
+            <div className="px-3 py-2 border-b border-slate-800 bg-slate-950/30">
+                <input
+                    value={chainId}
+                    onChange={(e) => setChainId(e.target.value)}
+                    placeholder="ChronoNode chain (default: first indexed)"
+                    className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-emerald-600"
+                />
             </div>
 
             <div className="flex border-b border-slate-800 bg-slate-950/50">
@@ -125,31 +134,34 @@ export const ContractHistory: React.FC<ContractHistoryProps> = ({ contractAddres
                                     <span>Block #{item.height}</span>
                                     <span className="text-emerald-500">{item.chain_id}</span>
                                 </div>
-                                <div className="text-[10px] text-slate-500 mt-1 truncate">Hash: {item.hash}</div>
+                                <div className="text-[10px] text-slate-500 mt-1 truncate">Hash: {item.block_hash || item.hash}</div>
                                 <div className="text-[10px] text-slate-500">Time: {new Date(item.timestamp * 1000).toLocaleTimeString()}</div>
+                                {(item.tx_count !== undefined || item.event_count !== undefined) && (
+                                    <div className="text-[10px] text-slate-500">Txs: {item.tx_count ?? 0} · Events: {item.event_count ?? 0}</div>
+                                )}
                             </div>
                         )}
 
                         {activeTab === 'transactions' && (
                             <div>
                                 <div className="flex justify-between font-bold text-slate-300">
-                                    <span>Tx Hash</span>
-                                    <span className="text-sky-500">{item.chain_id}</span>
+                                    <span>Tx #{item.tx_index ?? '?'}</span>
+                                    <span className="text-sky-500">{item.chain_id || (item.block_height !== undefined ? `block ${item.block_height}` : '')}</span>
                                 </div>
-                                <div className="text-[10px] text-slate-400 mt-1 truncate">Hash: {item.hash}</div>
-                                <div className="text-[10px] text-slate-500 mt-0.5 truncate">To: {item.recipient}</div>
-                                <div className="text-[10px] text-slate-500">Value: {item.value} units</div>
+                                <div className="text-[10px] text-slate-400 mt-1 truncate">Hash: {item.tx_hash || item.hash}</div>
+                                <div className="text-[10px] text-slate-500 mt-0.5 truncate">To: {item.recipient || item.to}</div>
+                                <div className="text-[10px] text-slate-500">Value: {item.amount ?? item.value} units</div>
                             </div>
                         )}
 
                         {activeTab === 'events' && (
                             <div>
                                 <div className="flex justify-between font-bold text-emerald-400">
-                                    <span>{item.type || 'Event'}</span>
-                                    <span className="text-slate-500">{item.chain_id}</span>
+                                    <span>{item.event_type || item.type || 'Event'}</span>
+                                    <span className="text-slate-500">{item.chain_id || (item.block_height !== undefined ? `block ${item.block_height}` : '')}</span>
                                 </div>
                                 <div className="text-[10px] text-slate-400 mt-1 bg-slate-900/60 p-1.5 rounded border border-slate-800/80">
-                                    <pre className="overflow-x-auto whitespace-pre-wrap">{JSON.stringify(item.data, null, 2)}</pre>
+                                    <pre className="overflow-x-auto whitespace-pre-wrap">{typeof (item.payload ?? item.data) === 'string' ? (item.payload ?? item.data) : JSON.stringify(item.payload ?? item.data, null, 2)}</pre>
                                 </div>
                             </div>
                         )}

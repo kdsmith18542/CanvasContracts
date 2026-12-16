@@ -9,6 +9,16 @@ Nodes without a BaaLS host function still **validate**, **simulate**
 (`canvas-contracts simulate --graph`) and appear in the editor palette, but
 `compile` / `artifact build` refuses graphs that use them with a clear message.
 
+ChronoNode fetch nodes use the configured ChronoNode client
+(`[chrononode] api_url` / `CANVAS_CHRONONODE_URL`) and fail closed when no
+client is configured; they never fabricate block or checkpoint data.
+`VerifyChronoProof` verifies the `chrononode-proof-v1` leaf hash, Merkle path
+and optional checkpoint signature locally, and requires `data` to match the
+proof's block hash. `VerifyArchiveRange` verifies proofs covering every height
+in `from_height..=to_height` (max 1000 blocks). Resurgence nodes are
+input-driven (no hard-coded scores): missing inputs or invalid ranges error
+instead of returning a default.
+
 Byte-typed values (`VerifySignature` inputs, `DecodeProof` string outputs) are
 passed as `(ptr << 32) | len` descriptors into linear memory; string/hex
 properties become static data segments. `DecodeProof` is folded at compile
@@ -68,31 +78,31 @@ decoding needs a BaaLS host function and is refused at build time.
 
 | Node | Category | Gas | BaaLS build | Description |
 |------|----------|-----|-------------|-------------|
-| `FetchChronoBlock` | ChronoNode | 500 | ❌ (simulate only) | Fetch a ChronoBlock by height/chain |
-| `FetchCheckpoint` | ChronoNode | 300 | ❌ (simulate only) | Fetch a checkpoint for a block range |
-| `VerifyChronoProof` | ChronoNode | 500 | ❌ (simulate only) | Verify a ChronoNode Merkle proof |
-| `ExtractChronoEvent` | ChronoNode | 100 | ❌ (simulate only) | Extract an event from a ChronoBlock |
-| `ExtractTxBySender` | ChronoNode | 200 | ❌ (simulate only) | Filter transactions by sender |
-| `ExtractTxByRecipient` | ChronoNode | 200 | ❌ (simulate only) | Filter transactions by recipient |
-| `VerifyArchiveRange` | ChronoNode | 500 | ❌ (simulate only) | Verify an archived block range |
+| `FetchChronoBlock` | ChronoNode | 500 | ❌ (simulate only) | Fetch a ChronoNode block by `chain_id`/`height` through the configured ChronoNode client |
+| `FetchCheckpoint` | ChronoNode | 300 | ❌ (simulate only) | Fetch a checkpoint by `checkpoint_id` or a chain checkpoint anchor by height |
+| `VerifyChronoProof` | ChronoNode | 500 | ❌ (simulate only) | Verify a ChronoNode block proof locally and check `data` equals its block hash |
+| `ExtractChronoEvent` | ChronoNode | 100 | ❌ (simulate only) | Filter an events array/object (`events`) by `event_type` |
+| `ExtractTxBySender` | ChronoNode | 200 | ❌ (simulate only) | Filter a transactions array/object (`transactions`) by sender/from |
+| `ExtractTxByRecipient` | ChronoNode | 200 | ❌ (simulate only) | Filter a transactions array/object (`transactions`) by recipient/to |
+| `VerifyArchiveRange` | ChronoNode | 500 | ❌ (simulate only) | Verify contiguous ChronoNode block proofs for a chain/range |
 
 ## `@canvas/resurgence-dormancy` (7)
 
 | Node | Category | Gas | BaaLS build | Description |
 |------|----------|-----|-------------|-------------|
-| `CheckTokenAge` | Resurgence | 50 | ❌ (simulate only) | Time since last token activity |
-| `CheckTokenActivityWindow` | Resurgence | 100 | ❌ (simulate only) | Activity inside a time window |
-| `CheckLiquidityDormancy` | Resurgence | 100 | ❌ (simulate only) | Pool liquidity dormancy |
+| `CheckTokenAge` | Resurgence | 50 | ❌ (simulate only) | `current_block - last_activity_block` (requires both inputs) |
+| `CheckTokenActivityWindow` | Resurgence | 100 | ❌ (simulate only) | Whether `last_activity_block` falls inside `[window_start, window_end]` |
+| `CheckLiquidityDormancy` | Resurgence | 100 | ❌ (simulate only) | Compare `liquidity` to `liquidity_threshold`; score is the deficit percentage |
 | `CalculateDormancyScore` | Resurgence | 50 | ✅ | Weighted dormancy score `(age*4 + liquidity*3 + governance*3)/10` with defaults 80/70/60 (checked `u128` lowering) |
 | `NormalizeDeadCoinRisk` | Resurgence | 30 | ✅ (constant `raw_score`) | Normalize risk score; `raw_score` must be a constant property or default 50 (folded at compile time), connected/dynamic input is refused |
-| `GenerateDormancyProof` | Resurgence | 200 | ❌ (simulate only) | Assemble evidence manifest and hash |
+| `GenerateDormancyProof` | Resurgence | 200 | ❌ (simulate only) | Build canonical `resurgence.dormancy_oracle.v1` manifest and SHA-256 evidence hash (defaults token `0x0`, score 50, empty evidence) |
 | `EmitDormancyOracleResult` | Resurgence | 30 | ✅ | Emit standardized `DormancyOracleResult` event (empty payload); `token` output mirrors `token_address` (default `0x0`) |
 
 ## `@canvas/governance` (1)
 
 | Node | Category | Gas | BaaLS build | Description |
 |------|----------|-----|-------------|-------------|
-| `CheckGovernanceDormancy` | Resurgence | 100 | ❌ (simulate only) | Governance activity dormancy |
+| `CheckGovernanceDormancy` | Resurgence | 100 | ❌ (simulate only) | Elapsed blocks since `last_governance_block` vs `activity_window` (requires `current_block`) |
 
 ## Gas & Security Metadata
 

@@ -13,7 +13,8 @@ src/
   types.rs              VisualGraph, VisualNode, Connection, ExecutionContext, ABI types
   compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
-  proof.rs              shared DormancyProof JSON parser (DecodeProof node + compiler)
+  proof.rs              DormancyProof JSON parser (DecodeProof), full ChronoNode
+                        DormancyProof/block-proof verification, SP1 public values
   release.rs            canvas.release.v1 signed release manifests + verify/trust
   fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
@@ -176,11 +177,29 @@ signatures never satisfy `--trusted-signers`.
   `--chrononode-url` > `CANVAS_CHRONONODE_URL` > `[chrononode] api_url`
   (`resolve_archive_chrononode_url`), erroring when absent and rejecting
   `"mock"`; it never falls back to `baals.node_url`. The library
-  `ChronoNodeClient` takes an explicit API key for `get_dormancy_proof`;
-  `HttpChronoNodeClient` reports non-2xx responses as errors and posts
-  `/v1/proofs/verify` as `{ "proof_json": <proof> }`. `create_chrononode_client`
-  uses `[chrononode] api_url` / `CANVAS_CHRONONODE_URL` when set, falling back
-  to `baals.node_url` for legacy configs; `"mock"` is explicit.
+  `ChronoNodeClient` takes an explicit API key for protected calls
+  (`get_dormancy_proof`, `submit_attestation`, `get_sp1_proof`,
+  `verify_sp1_proof`); `HttpChronoNodeClient` reports non-2xx responses as
+  errors, URL-encodes path/query segments, unwraps `{ "proof": ... }` envelopes
+  for proof/dormancy/SP1 proof endpoints, and covers chains, blocks by
+  hash, checkpoint anchors, attestations, SP1 proofs/verification and
+  dormancy/evidence endpoints. `list_attestations` requires `chain_id`.
+  `create_chrononode_client` uses `[chrononode] api_url` /
+  `CANVAS_CHRONONODE_URL` when set, falling back to `baals.node_url` for legacy
+  configs; `"mock"` is explicit.
+- **ChronoNode/Resurgence graph nodes**: fetch nodes (`FetchChronoBlock`,
+  `FetchCheckpoint`) require a ChronoNode client (`GraphExecutor::
+  with_chrononode_client`; CLI `simulate --graph` attaches one when an explicit
+  non-mock URL is configured) and fail closed otherwise. `VerifyChronoProof`
+  and `VerifyArchiveRange` verify proofs locally with `proof.rs` (leaf hash,
+  Merkle path, optional checkpoint ed25519 signature over the root; `data`
+  must match the block hash). Resurgence nodes are input-driven; missing
+  inputs or invalid ranges error instead of returning hard-coded defaults.
+- **BaaLS env host parity**: the local `WasmRuntime` links
+  `env.baals_get_input_data` (CLI `--input`: strings as UTF-8, other JSON as
+  compact JSON, `null` as empty), `env.baals_memory_grow`, and fail-closed
+  `env.baals_call_contract`/`env.baals_read_call_result` stubs alongside the
+  storage/context/signature/hash/event/revert host functions.
 - **BaaLS HTTP client**: `get_contract_state`, `read_storage`,
   `get_transaction_status` and `get_block_info` all go through
   `read_json_response` (non-2xx becomes `CanvasError::Baals` with the node's
@@ -615,7 +634,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 
 - ChronoNode nodes, network/external Resurgence nodes and dynamic `DecodeProof`
   inputs still lack BaaLS host functions, so graphs using them are
-  simulation-only. Local Resurgence nodes (`CalculateDormancyScore`,
+  simulation-only. ChronoNode fetch/verify and Resurgence simulation nodes are
+  client-backed/input-driven and verify block/dormancy proofs locally via
+  `src/proof.rs`; local Resurgence nodes (`CalculateDormancyScore`,
   constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower
   and build through the CoreIR back end; connected/dynamic `raw_score` is
   refused.

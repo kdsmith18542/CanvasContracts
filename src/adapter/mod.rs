@@ -124,9 +124,24 @@ impl LedgerAdapter for BaaLSAdapter {
     }
 }
 
-/// Trait defining verify historical queries and Merkle proof exploration
+/// Trait for historical ChronoNode queries, proofs and attestations.
+///
+/// Endpoint coverage mirrors the current ChronoNode HTTP API: chain listing,
+/// block/range/hash queries, block Merkle proofs and verification, tx/event
+/// lookups, checkpoints and anchors, address last-seen/dormancy/evidence,
+/// attestations, and protected dormancy/SP1 proof endpoints.
 pub trait ChronoNodeClient: Send + Sync {
+    fn list_chains(
+        &self,
+        page: Option<u64>,
+        per_page: Option<u64>,
+    ) -> CanvasResult<serde_json::Value>;
     fn get_block(&self, chain_id: &str, height: u64) -> CanvasResult<serde_json::Value>;
+    fn get_block_by_hash(
+        &self,
+        chain_id: &str,
+        block_hash: &str,
+    ) -> CanvasResult<serde_json::Value>;
     fn get_block_range(
         &self,
         chain_id: &str,
@@ -143,6 +158,8 @@ pub trait ChronoNodeClient: Send + Sync {
     ) -> CanvasResult<serde_json::Value>;
     fn get_events(&self, chain_id: &str, event_type: &str) -> CanvasResult<serde_json::Value>;
     fn get_checkpoint(&self, checkpoint_id: &str) -> CanvasResult<serde_json::Value>;
+    fn get_checkpoint_anchor(&self, chain_id: &str, height: u64)
+        -> CanvasResult<serde_json::Value>;
     fn get_address_last_seen(
         &self,
         chain_id: &str,
@@ -158,7 +175,14 @@ pub trait ChronoNodeClient: Send + Sync {
         chain_id: &str,
         address: &str,
     ) -> CanvasResult<serde_json::Value>;
-    fn list_attestations(&self, chain_id: Option<&str>) -> CanvasResult<serde_json::Value>;
+    fn list_attestations(&self, chain_id: &str) -> CanvasResult<serde_json::Value>;
+    fn submit_attestation(
+        &self,
+        chain_id: &str,
+        address: &str,
+        evm_wallet: Option<&str>,
+        api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value>;
     fn get_dormancy_proof(
         &self,
         chain_id: &str,
@@ -166,6 +190,36 @@ pub trait ChronoNodeClient: Send + Sync {
         evm_wallet: Option<&str>,
         api_key: Option<&str>,
     ) -> CanvasResult<serde_json::Value>;
+    fn get_sp1_proof(
+        &self,
+        address: &str,
+        recipient: Option<&str>,
+        mock: bool,
+        api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value>;
+    fn verify_sp1_proof(
+        &self,
+        proof_hex: &str,
+        public_inputs_hex: &str,
+        mock: bool,
+        api_key: Option<&str>,
+    ) -> CanvasResult<bool>;
+}
+
+/// Unwraps ChronoNode's `{ "proof": ... }` response envelope (used by the
+/// block/dormancy/SP1 proof endpoints) while leaving already-unwrapped proof
+/// objects untouched.
+fn unwrap_proof_envelope(value: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = value.as_object() {
+        if object.len() == 1 {
+            if let Some(inner) = object.get("proof") {
+                if inner.is_object() || inner.is_array() {
+                    return inner.clone();
+                }
+            }
+        }
+    }
+    value
 }
 
 /// HTTP implementation of the ChronoNode indexer client
@@ -182,6 +236,34 @@ impl HttpChronoNodeClient {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
+    }
+
+    fn endpoint(&self, segments: &[&str], query: &[(&str, String)]) -> CanvasResult<String> {
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|error| {
+            CanvasError::Config(format!(
+                "Invalid ChronoNode URL '{}': {error}",
+                self.base_url
+            ))
+        })?;
+        {
+            let mut path = url.path_segments_mut().map_err(|_| {
+                CanvasError::Config(format!(
+                    "ChronoNode URL '{}' cannot be used as a base URL",
+                    self.base_url
+                ))
+            })?;
+            path.pop_if_empty();
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        Ok(url.to_string())
     }
 
     fn decode_response(
@@ -214,12 +296,68 @@ impl HttpChronoNodeClient {
     fn get(&self, url: &str, context: &str) -> CanvasResult<serde_json::Value> {
         self.decode_response(self.client.get(url).send(), context)
     }
+
+    fn get_with_api_key(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        context: &str,
+    ) -> CanvasResult<serde_json::Value> {
+        let mut request = self.client.get(url);
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            request = request.header("X-API-Key", key);
+        }
+        self.decode_response(request.send(), context)
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        api_key: Option<&str>,
+        context: &str,
+    ) -> CanvasResult<serde_json::Value> {
+        let mut request = self.client.post(url).json(body);
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            request = request.header("X-API-Key", key);
+        }
+        self.decode_response(request.send(), context)
+    }
 }
 
 impl ChronoNodeClient for HttpChronoNodeClient {
+    fn list_chains(
+        &self,
+        page: Option<u64>,
+        per_page: Option<u64>,
+    ) -> CanvasResult<serde_json::Value> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(page) = page {
+            query.push(("page", page.to_string()));
+        }
+        if let Some(per_page) = per_page {
+            query.push(("per_page", per_page.to_string()));
+        }
+        let url = self.endpoint(&["v1", "chains"], &query)?;
+        self.get(&url, "chains query")
+    }
+
     fn get_block(&self, chain_id: &str, height: u64) -> CanvasResult<serde_json::Value> {
-        let url = format!("{}/v1/chains/{}/blocks/{}", self.base_url, chain_id, height);
+        let height = height.to_string();
+        let url = self.endpoint(&["v1", "chains", chain_id, "blocks", &height], &[])?;
         self.get(&url, "block query")
+    }
+
+    fn get_block_by_hash(
+        &self,
+        chain_id: &str,
+        block_hash: &str,
+    ) -> CanvasResult<serde_json::Value> {
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "blocks", "hash", block_hash],
+            &[],
+        )?;
+        self.get(&url, "block-by-hash query")
     }
 
     fn get_block_range(
@@ -228,29 +366,25 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         from: u64,
         to: u64,
     ) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/blocks?from={}&to={}",
-            self.base_url, chain_id, from, to
-        );
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "blocks"],
+            &[("from", from.to_string()), ("to", to.to_string())],
+        )?;
         self.get(&url, "range query")
     }
 
     fn get_proof(&self, chain_id: &str, height: u64) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/proofs/block/{}",
-            self.base_url, chain_id, height
-        );
-        self.get(&url, "proof query")
+        let height = height.to_string();
+        let url = self.endpoint(&["v1", "chains", chain_id, "proofs", "block", &height], &[])?;
+        let response = self.get(&url, "proof query")?;
+        Ok(unwrap_proof_envelope(response))
     }
 
     fn verify_proof(&self, proof: serde_json::Value) -> CanvasResult<bool> {
-        let url = format!("{}/v1/proofs/verify", self.base_url);
+        let url = self.endpoint(&["v1", "proofs", "verify"], &[])?;
         // ChronoNode's `/v1/proofs/verify` expects `{ "proof_json": <value> }`.
         let body = serde_json::json!({ "proof_json": proof });
-        let result = self.decode_response(
-            self.client.post(&url).json(&body).send(),
-            "proof verification",
-        )?;
+        let result = self.post_json(&url, &body, None, "proof verification")?;
         Ok(result
             .get("valid")
             .and_then(|value| value.as_bool())
@@ -258,10 +392,7 @@ impl ChronoNodeClient for HttpChronoNodeClient {
     }
 
     fn get_tx_by_sender(&self, chain_id: &str, sender: &str) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/txs/sender/{}",
-            self.base_url, chain_id, sender
-        );
+        let url = self.endpoint(&["v1", "chains", chain_id, "txs", "sender", sender], &[])?;
         self.get(&url, "tx by sender query")
     }
 
@@ -270,24 +401,34 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         chain_id: &str,
         recipient: &str,
     ) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/txs/recipient/{}",
-            self.base_url, chain_id, recipient
-        );
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "txs", "recipient", recipient],
+            &[],
+        )?;
         self.get(&url, "tx by recipient query")
     }
 
     fn get_events(&self, chain_id: &str, event_type: &str) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/events/{}",
-            self.base_url, chain_id, event_type
-        );
+        let url = self.endpoint(&["v1", "chains", chain_id, "events", event_type], &[])?;
         self.get(&url, "events query")
     }
 
     fn get_checkpoint(&self, checkpoint_id: &str) -> CanvasResult<serde_json::Value> {
-        let url = format!("{}/v1/checkpoints/{}", self.base_url, checkpoint_id);
+        let url = self.endpoint(&["v1", "checkpoints", checkpoint_id], &[])?;
         self.get(&url, "checkpoint query")
+    }
+
+    fn get_checkpoint_anchor(
+        &self,
+        chain_id: &str,
+        height: u64,
+    ) -> CanvasResult<serde_json::Value> {
+        let height = height.to_string();
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "checkpoints", &height, "anchor"],
+            &[],
+        )?;
+        self.get(&url, "checkpoint anchor query")
     }
 
     fn get_address_last_seen(
@@ -295,10 +436,10 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         chain_id: &str,
         address: &str,
     ) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/addresses/{}/last-seen",
-            self.base_url, chain_id, address
-        );
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "addresses", address, "last-seen"],
+            &[],
+        )?;
         self.get(&url, "address last-seen query")
     }
 
@@ -307,10 +448,10 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         chain_id: &str,
         address: &str,
     ) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/addresses/{}/dormancy",
-            self.base_url, chain_id, address
-        );
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "addresses", address, "dormancy"],
+            &[],
+        )?;
         self.get(&url, "address dormancy query")
     }
 
@@ -319,19 +460,37 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         chain_id: &str,
         address: &str,
     ) -> CanvasResult<serde_json::Value> {
-        let url = format!(
-            "{}/v1/chains/{}/addresses/{}/evidence",
-            self.base_url, chain_id, address
-        );
+        let url = self.endpoint(
+            &["v1", "chains", chain_id, "addresses", address, "evidence"],
+            &[],
+        )?;
         self.get(&url, "address evidence query")
     }
 
-    fn list_attestations(&self, chain_id: Option<&str>) -> CanvasResult<serde_json::Value> {
-        let url = match chain_id {
-            Some(chain_id) => format!("{}/v1/attestations?chain_id={chain_id}", self.base_url),
-            None => format!("{}/v1/attestations", self.base_url),
-        };
+    fn list_attestations(&self, chain_id: &str) -> CanvasResult<serde_json::Value> {
+        let url = self.endpoint(
+            &["v1", "attestations"],
+            &[("chain_id", chain_id.to_string())],
+        )?;
         self.get(&url, "attestations query")
+    }
+
+    fn submit_attestation(
+        &self,
+        chain_id: &str,
+        address: &str,
+        evm_wallet: Option<&str>,
+        api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value> {
+        let url = self.endpoint(&["v1", "attestations", "submit"], &[])?;
+        let mut body = serde_json::json!({
+            "chain_id": chain_id,
+            "address": address,
+        });
+        if let Some(wallet) = evm_wallet {
+            body["evm_wallet"] = serde_json::json!(wallet);
+        }
+        self.post_json(&url, &body, api_key, "attestation submit")
     }
 
     fn get_dormancy_proof(
@@ -341,19 +500,63 @@ impl ChronoNodeClient for HttpChronoNodeClient {
         evm_wallet: Option<&str>,
         api_key: Option<&str>,
     ) -> CanvasResult<serde_json::Value> {
-        let mut url = format!(
-            "{}/v1/chains/{}/addresses/{}/dormancy/proof",
-            self.base_url, chain_id, address
-        );
+        let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(wallet) = evm_wallet {
-            url.push_str("?evm_wallet=");
-            url.push_str(wallet);
+            query.push(("evm_wallet", wallet.to_string()));
         }
-        let mut request = self.client.get(&url);
-        if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
-            request = request.header("X-API-Key", key);
+        let url = self.endpoint(
+            &[
+                "v1",
+                "chains",
+                chain_id,
+                "addresses",
+                address,
+                "dormancy",
+                "proof",
+            ],
+            &query,
+        )?;
+        let response = self.get_with_api_key(&url, api_key, "dormancy proof query")?;
+        Ok(unwrap_proof_envelope(response))
+    }
+
+    fn get_sp1_proof(
+        &self,
+        address: &str,
+        recipient: Option<&str>,
+        mock: bool,
+        api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(recipient) = recipient {
+            query.push(("recipient", recipient.to_string()));
         }
-        self.decode_response(request.send(), "dormancy proof query")
+        if mock {
+            query.push(("mock", "true".to_string()));
+        }
+        let url = self.endpoint(&["v1", "proofs", address, "sp1"], &query)?;
+        let response = self.get_with_api_key(&url, api_key, "SP1 proof query")?;
+        Ok(unwrap_proof_envelope(response))
+    }
+
+    fn verify_sp1_proof(
+        &self,
+        proof_hex: &str,
+        public_inputs_hex: &str,
+        mock: bool,
+        api_key: Option<&str>,
+    ) -> CanvasResult<bool> {
+        let url = self.endpoint(&["v1", "proofs", "verify", "sp1"], &[])?;
+        let body = serde_json::json!({
+            "proof_hex": proof_hex,
+            "public_inputs_hex": public_inputs_hex,
+            "mock": mock,
+        });
+        let result = self.post_json(&url, &body, api_key, "SP1 proof verification")?;
+        Ok(result
+            .get("valid")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false))
     }
 }
 
@@ -361,13 +564,39 @@ impl ChronoNodeClient for HttpChronoNodeClient {
 pub struct MockChronoNodeClient;
 
 impl ChronoNodeClient for MockChronoNodeClient {
+    fn list_chains(
+        &self,
+        _page: Option<u64>,
+        _per_page: Option<u64>,
+    ) -> CanvasResult<serde_json::Value> {
+        Ok(serde_json::json!([
+            {"chain_id": "mock", "display_name": "Mock Chain"}
+        ]))
+    }
+
     fn get_block(&self, chain_id: &str, height: u64) -> CanvasResult<serde_json::Value> {
         Ok(serde_json::json!({
             "chain_id": chain_id,
             "height": height,
-            "hash": format!("0x{:064x}", height),
+            "block_hash": format!("0x{:064x}", height),
             "timestamp": 1716500000,
-            "transactions": ["0xabc123"]
+            "tx_count": 1,
+            "event_count": 0
+        }))
+    }
+
+    fn get_block_by_hash(
+        &self,
+        chain_id: &str,
+        block_hash: &str,
+    ) -> CanvasResult<serde_json::Value> {
+        Ok(serde_json::json!({
+            "chain_id": chain_id,
+            "height": 1,
+            "block_hash": block_hash,
+            "timestamp": 1716500000,
+            "tx_count": 0,
+            "event_count": 0
         }))
     }
 
@@ -381,8 +610,10 @@ impl ChronoNodeClient for MockChronoNodeClient {
             {
                 "chain_id": chain_id,
                 "height": from,
-                "hash": format!("0x{:064x}", from),
-                "timestamp": 1716500000
+                "block_hash": format!("0x{:064x}", from),
+                "timestamp": 1716500000,
+                "tx_count": 0,
+                "event_count": 0
             }
         ]))
     }
@@ -449,6 +680,18 @@ impl ChronoNodeClient for MockChronoNodeClient {
         }))
     }
 
+    fn get_checkpoint_anchor(
+        &self,
+        chain_id: &str,
+        height: u64,
+    ) -> CanvasResult<serde_json::Value> {
+        Ok(serde_json::json!({
+            "chain_id": chain_id,
+            "height": height,
+            "arweave_tx_id": format!("mock-anchor-{height}")
+        }))
+    }
+
     fn get_address_last_seen(
         &self,
         chain_id: &str,
@@ -486,13 +729,30 @@ impl ChronoNodeClient for MockChronoNodeClient {
         }))
     }
 
-    fn list_attestations(&self, chain_id: Option<&str>) -> CanvasResult<serde_json::Value> {
+    fn list_attestations(&self, chain_id: &str) -> CanvasResult<serde_json::Value> {
         Ok(serde_json::json!([
             {
-                "chain_id": chain_id.unwrap_or("mock"),
+                "chain_id": chain_id,
                 "status": "mock"
             }
         ]))
+    }
+
+    fn submit_attestation(
+        &self,
+        chain_id: &str,
+        address: &str,
+        evm_wallet: Option<&str>,
+        _api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value> {
+        Ok(serde_json::json!({
+            "status": "mock",
+            "tx_hash": null,
+            "message": "mock attestation submission",
+            "chain_id": chain_id,
+            "address": address,
+            "evm_wallet": evm_wallet
+        }))
     }
 
     fn get_dormancy_proof(
@@ -509,8 +769,50 @@ impl ChronoNodeClient for MockChronoNodeClient {
             "evm_wallet": evm_wallet,
             "dormant_since_block": 1,
             "current_block": 2,
-            "threshold_blocks": 1
+            "threshold_blocks": 1,
+            "signer_pubkey": null,
+            "signature": null,
+            "claim_type": 5,
+            "proof_type": "ed25519",
+            "confidence_tier": 2,
+            "zk_proof_version": 0
         }))
+    }
+
+    fn get_sp1_proof(
+        &self,
+        address: &str,
+        recipient: Option<&str>,
+        mock: bool,
+        _api_key: Option<&str>,
+    ) -> CanvasResult<serde_json::Value> {
+        Ok(serde_json::json!({
+            "version": "chrononode:dormancy:v1",
+            "chain_id": "mock",
+            "address": address,
+            "dormant_since_block": 1,
+            "current_block": 2,
+            "threshold_blocks": 1,
+            "signer_pubkey": null,
+            "signature": null,
+            "evm_wallet": recipient,
+            "claim_type": 8,
+            "proof_type": "sp1_groth16",
+            "zk_proof": mock.then_some("mock"),
+            "public_inputs": mock.then_some("mock"),
+            "confidence_tier": 1,
+            "zk_proof_version": 0
+        }))
+    }
+
+    fn verify_sp1_proof(
+        &self,
+        _proof_hex: &str,
+        _public_inputs_hex: &str,
+        _mock: bool,
+        _api_key: Option<&str>,
+    ) -> CanvasResult<bool> {
+        Ok(true)
     }
 }
 

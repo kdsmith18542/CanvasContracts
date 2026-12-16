@@ -47,6 +47,15 @@ and tooling.
   ChronoNode activity-index roots for v2 proofs; checkpoints are persisted and
   consumed by ChronoNode/Resurgence. Canvas Contracts does not call this
   endpoint directly.
+- **Canvas Contracts ChronoNode adapter:** `ChronoNodeClient` covers the
+  current API: `GET /v1/chains`, block by height/hash/range, block proof +
+  `POST /v1/proofs/verify`, checkpoints and checkpoint anchors, tx/event
+  queries, address last-seen/dormancy/evidence, `GET /v1/attestations`,
+  `POST /v1/attestations/submit`, protected dormancy proof and SP1 proof
+  routes (`GET /v1/proofs/{address}/sp1`, `POST /v1/proofs/verify/sp1`).
+  Proof, dormancy and SP1 responses are unwrapped from `{"proof": ...}`.
+  Local proof verification and DormancyProof/SP1 public-value checks live in
+  `src/proof.rs`; see [ChronoNode proofs and dormancy evidence](chrononode-proofs.md).
 
 ## Local defaults
 

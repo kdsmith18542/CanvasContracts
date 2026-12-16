@@ -757,10 +757,15 @@ fn create_fetch_checkpoint_node() -> NodeDefinition {
     NodeDefinition::new(
         "FetchCheckpoint",
         "Fetch Checkpoint",
-        "Query ChronoNode checkpoint for a block range",
+        "Query a ChronoNode checkpoint by id or checkpoint anchor for a block range",
         "ChronoNode",
     )
     .with_input(Port::new("flow_in", "Flow In", ValueType::Flow).required())
+    .with_input(Port::new(
+        "checkpoint_id",
+        "Checkpoint ID",
+        ValueType::String,
+    ))
     .with_input(Port::new("chain_id", "Chain ID", ValueType::String))
     .with_input(Port::new("from_height", "From Height", ValueType::Integer))
     .with_input(Port::new("to_height", "To Height", ValueType::Integer))
@@ -792,7 +797,7 @@ fn create_verify_chrono_proof_node() -> NodeDefinition {
     NodeDefinition::new(
         "VerifyChronoProof",
         "Verify Chrono Proof",
-        "Verify a Merkle proof from ChronoNode",
+        "Verify a ChronoNode block Merkle proof and that `data` matches its block hash",
         "ChronoNode",
     )
     .with_input(Port::new("flow_in", "Flow In", ValueType::Flow).required())
@@ -907,7 +912,7 @@ fn create_verify_archive_range_node() -> NodeDefinition {
     NodeDefinition::new(
         "VerifyArchiveRange",
         "Verify Archive Range",
-        "Verify a range of archived blocks",
+        "Verify ChronoNode block proofs covering every height in a range",
         "ChronoNode",
     )
     .with_input(Port::new("flow_in", "Flow In", ValueType::Flow).required())
@@ -962,6 +967,11 @@ fn create_check_token_age_node() -> NodeDefinition {
         "Current Block",
         ValueType::Integer,
     ))
+    .with_input(Port::new(
+        "last_activity_block",
+        "Last Activity Block",
+        ValueType::Integer,
+    ))
     .with_output(Port::new("flow_out", "Flow Out", ValueType::Flow))
     .with_output(Port::new("age_blocks", "Age (Blocks)", ValueType::Integer))
     .with_config_schema(serde_json::json!({
@@ -1001,6 +1011,11 @@ fn create_check_token_activity_window_node() -> NodeDefinition {
         ValueType::Integer,
     ))
     .with_input(Port::new("window_end", "Window End", ValueType::Integer))
+    .with_input(Port::new(
+        "last_activity_block",
+        "Last Activity Block",
+        ValueType::Integer,
+    ))
     .with_output(Port::new("flow_out", "Flow Out", ValueType::Flow))
     .with_output(Port::new("active", "Active", ValueType::Boolean))
     .with_config_schema(serde_json::json!({
@@ -1035,6 +1050,7 @@ fn create_check_liquidity_dormancy_node() -> NodeDefinition {
         "Liquidity Threshold",
         ValueType::Integer,
     ))
+    .with_input(Port::new("liquidity", "Liquidity", ValueType::Integer))
     .with_output(Port::new("flow_out", "Flow Out", ValueType::Flow))
     .with_output(Port::new("dormant", "Dormant", ValueType::Boolean))
     .with_output(Port::new(
@@ -1076,6 +1092,16 @@ fn create_check_governance_dormancy_node() -> NodeDefinition {
     .with_input(Port::new(
         "activity_window",
         "Activity Window",
+        ValueType::Integer,
+    ))
+    .with_input(Port::new(
+        "current_block",
+        "Current Block",
+        ValueType::Integer,
+    ))
+    .with_input(Port::new(
+        "last_governance_block",
+        "Last Governance Block",
         ValueType::Integer,
     ))
     .with_output(Port::new("flow_out", "Flow Out", ValueType::Flow))
@@ -1188,10 +1214,11 @@ fn create_generate_dormancy_proof_node() -> NodeDefinition {
     NodeDefinition::new(
         "GenerateDormancyProof",
         "Generate Dormancy Proof",
-        "Assemble evidence manifest and hash",
+        "Assemble canonical evidence manifest and SHA-256 evidence hash",
         "Resurgence",
     )
     .with_input(Port::new("flow_in", "Flow In", ValueType::Flow).required())
+    .with_input(Port::new("chain_id", "Chain ID", ValueType::String))
     .with_input(Port::new(
         "token_address",
         "Token Address",
@@ -1236,7 +1263,7 @@ fn create_emit_dormancy_oracle_result_node() -> NodeDefinition {
     NodeDefinition::new(
         "EmitDormancyOracleResult",
         "Emit Dormancy Oracle Result",
-        "Emit standardized dormancy oracle event",
+        "Emit standardized dormancy oracle event (empty payload; token output mirrors token_address)",
         "Resurgence",
     )
     .with_input(Port::new("flow_in", "Flow In", ValueType::Flow).required())
@@ -1253,6 +1280,7 @@ fn create_emit_dormancy_oracle_result_node() -> NodeDefinition {
     .with_input(Port::new("risk_label", "Risk Label", ValueType::String))
     .with_input(Port::new("proof_hash", "Proof Hash", ValueType::Bytes))
     .with_output(Port::new("flow_out", "Flow Out", ValueType::Flow))
+    .with_output(Port::new("token", "Token", ValueType::String))
     .with_config_schema(serde_json::json!({
         "type": "object",
         "properties": {}

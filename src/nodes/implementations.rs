@@ -857,21 +857,117 @@ impl Node for TransferValueNode {
 
 // ChronoNode Proof Node Implementations
 
+fn node_string_input(
+    context: &crate::nodes::NodeContext,
+    port: &str,
+    node_name: &str,
+) -> CanvasResult<String> {
+    context
+        .get_input(&port.to_string())
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            CanvasError::Node(format!(
+                "{node_name} requires a non-empty string input '{port}'"
+            ))
+        })
+}
+
+fn node_u64_input(
+    context: &crate::nodes::NodeContext,
+    port: &str,
+    node_name: &str,
+) -> CanvasResult<u64> {
+    let value = context
+        .get_input(&port.to_string())
+        .ok_or_else(|| CanvasError::Node(format!("{node_name} requires integer input '{port}'")))?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+        .ok_or_else(|| {
+            CanvasError::Node(format!(
+                "{node_name} input '{port}' must be a non-negative integer"
+            ))
+        })
+}
+
+fn parse_chrono_block_proof_value(
+    value: &serde_json::Value,
+) -> Result<crate::proof::ChronoBlockProof, String> {
+    match value {
+        serde_json::Value::String(text) => {
+            crate::proof::ChronoBlockProof::parse(text).map_err(|error| error.to_string())
+        }
+        serde_json::Value::Object(_) => crate::proof::ChronoBlockProof::from_value(value.clone())
+            .map_err(|error| error.to_string()),
+        _ => Err("proof must be a JSON object or JSON string".to_string()),
+    }
+}
+
+fn value_matches_block_hash(
+    proof: &crate::proof::ChronoBlockProof,
+    data: &serde_json::Value,
+) -> bool {
+    let Some(expected) = proof.block_hash_bytes() else {
+        return false;
+    };
+    match data {
+        serde_json::Value::String(text) => {
+            let trimmed = text
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            hex::decode(trimmed)
+                .map(|bytes| bytes == expected)
+                .unwrap_or(false)
+        }
+        serde_json::Value::Array(bytes) => {
+            let mut decoded = Vec::with_capacity(bytes.len());
+            for byte in bytes {
+                let Some(value) = byte.as_u64().filter(|value| *value <= 255) else {
+                    return false;
+                };
+                decoded.push(value as u8);
+            }
+            decoded == expected
+        }
+        serde_json::Value::Object(object) => object
+            .get("block_hash")
+            .or_else(|| object.get("hash"))
+            .and_then(|value| value.as_str())
+            .map(|hash| {
+                let trimmed = hash
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
+                hex::decode(trimmed)
+                    .map(|bytes| bytes == expected)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub struct FetchChronoBlockNode;
 impl Node for FetchChronoBlockNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(500)?;
-        let chain_id = context
-            .get_input(&"chain_id".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("local")
-            .to_string();
-        let height = context
-            .get_input(&"height".to_string())
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let chain_id = node_string_input(context, "chain_id", "FetchChronoBlock")?;
+        let height = node_u64_input(context, "height", "FetchChronoBlock")?;
+        let client = context.chrononode_client().ok_or_else(|| {
+            CanvasError::Node(
+                "FetchChronoBlock requires a configured ChronoNode client ([chrononode] api_url or CANVAS_CHRONONODE_URL); local simulation cannot invent block data"
+                    .to_string(),
+            )
+        })?;
+        let block = client
+            .get_block(&chain_id, height)
+            .map_err(|error| CanvasError::Node(format!("FetchChronoBlock failed: {error}")))?;
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert("block_data".to_string(), serde_json::json!({"chain_id": chain_id, "height": height, "hash": format!("0x{:064x}", height)}));
+        outputs.insert("block_data".to_string(), block);
         Ok(NodeResult::success(outputs, 500))
     }
     fn node_type(&self) -> &str {
@@ -886,19 +982,30 @@ pub struct FetchCheckpointNode;
 impl Node for FetchCheckpointNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(300)?;
-        let from = context
-            .get_input(&"from_height".to_string())
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let to = context
-            .get_input(&"to_height".to_string())
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100);
+        let client = context.chrononode_client().ok_or_else(|| {
+            CanvasError::Node(
+                "FetchCheckpoint requires a configured ChronoNode client ([chrononode] api_url or CANVAS_CHRONONODE_URL); local simulation cannot invent checkpoint data"
+                    .to_string(),
+            )
+        })?;
+        let checkpoint = if let Some(checkpoint_id) = context
+            .get_input(&"checkpoint_id".to_string())
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            client
+                .get_checkpoint(checkpoint_id)
+                .map_err(|error| CanvasError::Node(format!("FetchCheckpoint failed: {error}")))?
+        } else {
+            let chain_id = node_string_input(context, "chain_id", "FetchCheckpoint")?;
+            let height = node_u64_input(context, "to_height", "FetchCheckpoint")?;
+            client
+                .get_checkpoint_anchor(&chain_id, height)
+                .map_err(|error| CanvasError::Node(format!("FetchCheckpoint failed: {error}")))?
+        };
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert(
-            "checkpoint".to_string(),
-            serde_json::json!({"from": from, "to": to, "root": format!("0x{:064x}", to)}),
-        );
+        outputs.insert("checkpoint".to_string(), checkpoint);
         Ok(NodeResult::success(outputs, 300))
     }
     fn node_type(&self) -> &str {
@@ -914,16 +1021,20 @@ impl Node for VerifyChronoProofNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(500)?;
 
-        let _proof = context.get_input(&"proof".to_string()).ok_or_else(|| {
+        let proof_value = context.get_input(&"proof".to_string()).ok_or_else(|| {
             CanvasError::Node("Missing proof input for VerifyChronoProof".to_string())
         })?;
-        let _data = context.get_input(&"data".to_string()).ok_or_else(|| {
+        let data = context.get_input(&"data".to_string()).ok_or_else(|| {
             CanvasError::Node("Missing data input for VerifyChronoProof".to_string())
         })?;
 
+        let valid = match parse_chrono_block_proof_value(proof_value) {
+            Ok(proof) => proof.verify() && value_matches_block_hash(&proof, data),
+            Err(_) => false,
+        };
+
         let mut outputs = std::collections::HashMap::new();
-        // Fail closed: local execution cannot validate ChronoNode proofs cryptographically.
-        outputs.insert("valid".to_string(), serde_json::Value::Bool(false));
+        outputs.insert("valid".to_string(), serde_json::Value::Bool(valid));
         Ok(NodeResult::success(outputs, 500))
     }
     fn node_type(&self) -> &str {
@@ -938,15 +1049,47 @@ pub struct ExtractChronoEventNode;
 impl Node for ExtractChronoEventNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(100)?;
-        let event_type = context
-            .get_input(&"event_type".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("transfer");
+        let block_data = context
+            .get_input(&"block_data".to_string())
+            .ok_or_else(|| {
+                CanvasError::Node("ExtractChronoEvent requires input 'block_data'".to_string())
+            })?;
+        let event_type = node_string_input(context, "event_type", "ExtractChronoEvent")?;
+        let events = match block_data {
+            serde_json::Value::Array(items) => items.clone(),
+            serde_json::Value::Object(object) => object
+                .get("events")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .ok_or_else(|| {
+                    CanvasError::Node(
+                        "ExtractChronoEvent requires block_data to be an events array or an object with an 'events' array"
+                            .to_string(),
+                    )
+                })?,
+            _ => {
+                return Err(CanvasError::Node(
+                    "ExtractChronoEvent requires block_data to be an events array or an object with an 'events' array"
+                        .to_string(),
+                ))
+            }
+        };
+        let matched = events
+            .into_iter()
+            .find(|event| {
+                event
+                    .get("event_type")
+                    .or_else(|| event.get("type"))
+                    .and_then(|value| value.as_str())
+                    == Some(event_type.as_str())
+            })
+            .ok_or_else(|| {
+                CanvasError::Node(format!(
+                    "ExtractChronoEvent found no event of type '{event_type}'"
+                ))
+            })?;
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert(
-            "event_data".to_string(),
-            serde_json::json!({"type": event_type, "data": {}}),
-        );
+        outputs.insert("event_data".to_string(), matched);
         Ok(NodeResult::success(outputs, 100))
     }
     fn node_type(&self) -> &str {
@@ -957,18 +1100,62 @@ impl Node for ExtractChronoEventNode {
     }
 }
 
+fn normalize_hex_address(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_lowercase()
+}
+
+fn chrono_transactions_from_value(
+    block_data: &serde_json::Value,
+) -> CanvasResult<Vec<serde_json::Value>> {
+    match block_data {
+        serde_json::Value::Array(items) => Ok(items.clone()),
+        serde_json::Value::Object(object) => object
+            .get("transactions")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .ok_or_else(|| {
+                CanvasError::Node(
+                    "Chrono transaction extraction requires block_data to be a transactions array or an object with a 'transactions' array"
+                        .to_string(),
+                )
+            }),
+        _ => Err(CanvasError::Node(
+            "Chrono transaction extraction requires block_data to be a transactions array or an object with a 'transactions' array"
+                .to_string(),
+        )),
+    }
+}
+
 pub struct ExtractTxBySenderNode;
 impl Node for ExtractTxBySenderNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(200)?;
-        let sender = context
-            .get_input(&"sender".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
+        let block_data = context
+            .get_input(&"block_data".to_string())
+            .ok_or_else(|| {
+                CanvasError::Node("ExtractTxBySender requires input 'block_data'".to_string())
+            })?;
+        let sender =
+            normalize_hex_address(&node_string_input(context, "sender", "ExtractTxBySender")?);
+        let transactions = chrono_transactions_from_value(block_data)?
+            .into_iter()
+            .filter(|tx| {
+                tx.get("sender")
+                    .or_else(|| tx.get("from"))
+                    .and_then(|value| value.as_str())
+                    .map(normalize_hex_address)
+                    .as_deref()
+                    == Some(sender.as_str())
+            })
+            .collect::<Vec<_>>();
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "transactions".to_string(),
-            serde_json::json!([{"from": sender, "hash": "0x123"}]),
+            serde_json::Value::Array(transactions),
         );
         Ok(NodeResult::success(outputs, 200))
     }
@@ -984,15 +1171,31 @@ pub struct ExtractTxByRecipientNode;
 impl Node for ExtractTxByRecipientNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(200)?;
-        let recipient = context
-            .get_input(&"recipient".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x0")
-            .to_string();
+        let block_data = context
+            .get_input(&"block_data".to_string())
+            .ok_or_else(|| {
+                CanvasError::Node("ExtractTxByRecipient requires input 'block_data'".to_string())
+            })?;
+        let recipient = normalize_hex_address(&node_string_input(
+            context,
+            "recipient",
+            "ExtractTxByRecipient",
+        )?);
+        let transactions = chrono_transactions_from_value(block_data)?
+            .into_iter()
+            .filter(|tx| {
+                tx.get("recipient")
+                    .or_else(|| tx.get("to"))
+                    .and_then(|value| value.as_str())
+                    .map(normalize_hex_address)
+                    .as_deref()
+                    == Some(recipient.as_str())
+            })
+            .collect::<Vec<_>>();
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "transactions".to_string(),
-            serde_json::json!([{"to": recipient, "hash": "0x123", "value": 100}]),
+            serde_json::Value::Array(transactions),
         );
         Ok(NodeResult::success(outputs, 200))
     }
@@ -1009,24 +1212,60 @@ impl Node for VerifyArchiveRangeNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(500)?;
 
-        let _chain_id = context.get_input(&"chain_id".to_string()).ok_or_else(|| {
-            CanvasError::Node("Missing chain_id input for VerifyArchiveRange".to_string())
-        })?;
-        let _from_height = context
-            .get_input(&"from_height".to_string())
-            .ok_or_else(|| {
-                CanvasError::Node("Missing from_height input for VerifyArchiveRange".to_string())
-            })?;
-        let _to_height = context.get_input(&"to_height".to_string()).ok_or_else(|| {
-            CanvasError::Node("Missing to_height input for VerifyArchiveRange".to_string())
-        })?;
-        let _proof = context.get_input(&"proof".to_string()).ok_or_else(|| {
+        let chain_id = node_string_input(context, "chain_id", "VerifyArchiveRange")?;
+        let from_height = node_u64_input(context, "from_height", "VerifyArchiveRange")?;
+        let to_height = node_u64_input(context, "to_height", "VerifyArchiveRange")?;
+        if to_height < from_height {
+            return Err(CanvasError::Node(
+                "VerifyArchiveRange requires to_height >= from_height".to_string(),
+            ));
+        }
+        let span = to_height - from_height + 1;
+        if span > 1000 {
+            return Err(CanvasError::Node(
+                "VerifyArchiveRange supports at most 1000 blocks per range".to_string(),
+            ));
+        }
+        let proof_value = context.get_input(&"proof".to_string()).ok_or_else(|| {
             CanvasError::Node("Missing proof input for VerifyArchiveRange".to_string())
         })?;
 
+        let parsed: Result<Vec<crate::proof::ChronoBlockProof>, String> = match proof_value {
+            serde_json::Value::Array(items) => {
+                items.iter().map(parse_chrono_block_proof_value).collect()
+            }
+            serde_json::Value::String(text) => {
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(serde_json::Value::Array(items)) => {
+                        items.iter().map(parse_chrono_block_proof_value).collect()
+                    }
+                    Ok(value) => parse_chrono_block_proof_value(&value).map(|proof| vec![proof]),
+                    Err(error) => Err(format!("proof is not valid JSON: {error}")),
+                }
+            }
+            value => parse_chrono_block_proof_value(value).map(|proof| vec![proof]),
+        };
+
+        let valid = match parsed {
+            Ok(proofs) => {
+                if proofs.len() as u64 != span {
+                    false
+                } else {
+                    let mut heights = std::collections::BTreeSet::new();
+                    proofs.iter().all(|proof| {
+                        proof.verify()
+                            && proof.chain_id == chain_id
+                            && proof.height >= from_height
+                            && proof.height <= to_height
+                            && heights.insert(proof.height)
+                    }) && heights.len() as u64 == span
+                }
+            }
+            Err(_) => false,
+        };
+
         let mut outputs = std::collections::HashMap::new();
-        // Fail closed: local execution cannot validate archive proofs cryptographically.
-        outputs.insert("valid".to_string(), serde_json::Value::Bool(false));
+        outputs.insert("valid".to_string(), serde_json::Value::Bool(valid));
         Ok(NodeResult::success(outputs, 500))
     }
     fn node_type(&self) -> &str {
@@ -1043,11 +1282,14 @@ pub struct CheckTokenAgeNode;
 impl Node for CheckTokenAgeNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(50)?;
-        let current = context
-            .get_input(&"current_block".to_string())
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1000);
-        let last_activity = current - 100;
+        let _token = node_string_input(context, "token_address", "CheckTokenAge")?;
+        let current = node_u64_input(context, "current_block", "CheckTokenAge")?;
+        let last_activity = node_u64_input(context, "last_activity_block", "CheckTokenAge")?;
+        if last_activity > current {
+            return Err(CanvasError::Node(
+                "CheckTokenAge requires last_activity_block <= current_block".to_string(),
+            ));
+        }
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "age_blocks".to_string(),
@@ -1067,8 +1309,19 @@ pub struct CheckTokenActivityWindowNode;
 impl Node for CheckTokenActivityWindowNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(100)?;
+        let _token = node_string_input(context, "token_address", "CheckTokenActivityWindow")?;
+        let window_start = node_u64_input(context, "window_start", "CheckTokenActivityWindow")?;
+        let window_end = node_u64_input(context, "window_end", "CheckTokenActivityWindow")?;
+        if window_end < window_start {
+            return Err(CanvasError::Node(
+                "CheckTokenActivityWindow requires window_end >= window_start".to_string(),
+            ));
+        }
+        let last_activity =
+            node_u64_input(context, "last_activity_block", "CheckTokenActivityWindow")?;
+        let active = last_activity >= window_start && last_activity <= window_end;
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert("active".to_string(), serde_json::Value::Bool(false));
+        outputs.insert("active".to_string(), serde_json::Value::Bool(active));
         Ok(NodeResult::success(outputs, 100))
     }
     fn node_type(&self) -> &str {
@@ -1083,11 +1336,22 @@ pub struct CheckLiquidityDormancyNode;
 impl Node for CheckLiquidityDormancyNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(100)?;
+        let _pool = node_string_input(context, "pool_address", "CheckLiquidityDormancy")?;
+        let liquidity = node_u64_input(context, "liquidity", "CheckLiquidityDormancy")?;
+        let threshold = node_u64_input(context, "liquidity_threshold", "CheckLiquidityDormancy")?;
+        if threshold == 0 {
+            return Err(CanvasError::Node(
+                "CheckLiquidityDormancy requires liquidity_threshold > 0".to_string(),
+            ));
+        }
+        let dormant = liquidity < threshold;
+        let deficit = threshold.saturating_sub(liquidity) as u128;
+        let score = ((deficit * 100) / threshold as u128).min(100) as u64;
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert("dormant".to_string(), serde_json::Value::Bool(true));
+        outputs.insert("dormant".to_string(), serde_json::Value::Bool(dormant));
         outputs.insert(
             "liquidity_score".to_string(),
-            serde_json::Value::Number(80u64.into()),
+            serde_json::Value::Number(score.into()),
         );
         Ok(NodeResult::success(outputs, 100))
     }
@@ -1103,11 +1367,34 @@ pub struct CheckGovernanceDormancyNode;
 impl Node for CheckGovernanceDormancyNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         context.use_gas(100)?;
+        let _token = node_string_input(context, "token_address", "CheckGovernanceDormancy")?;
+        let activity_window =
+            node_u64_input(context, "activity_window", "CheckGovernanceDormancy")?;
+        let current = node_u64_input(context, "current_block", "CheckGovernanceDormancy")?;
+        let last_governance =
+            node_u64_input(context, "last_governance_block", "CheckGovernanceDormancy")?;
+        if last_governance > current {
+            return Err(CanvasError::Node(
+                "CheckGovernanceDormancy requires last_governance_block <= current_block"
+                    .to_string(),
+            ));
+        }
+        let elapsed = current - last_governance;
+        let dormant = elapsed > activity_window;
+        let score = if activity_window == 0 {
+            if elapsed > 0 {
+                100
+            } else {
+                0
+            }
+        } else {
+            ((elapsed as u128 * 100) / activity_window as u128).min(100) as u64
+        };
         let mut outputs = std::collections::HashMap::new();
-        outputs.insert("dormant".to_string(), serde_json::Value::Bool(true));
+        outputs.insert("dormant".to_string(), serde_json::Value::Bool(dormant));
         outputs.insert(
             "governance_score".to_string(),
-            serde_json::Value::Number(75u64.into()),
+            serde_json::Value::Number(score.into()),
         );
         Ok(NodeResult::success(outputs, 100))
     }
@@ -1125,17 +1412,17 @@ impl Node for CalculateDormancyScoreNode {
         context.use_gas(50)?;
         let age = context
             .get_input(&"age_score".to_string())
-            .and_then(|v| v.as_u64())
+            .and_then(|value| value.as_u64())
             .unwrap_or(80);
-        let liq = context
+        let liquidity = context
             .get_input(&"liquidity_score".to_string())
-            .and_then(|v| v.as_u64())
+            .and_then(|value| value.as_u64())
             .unwrap_or(70);
-        let gov = context
+        let governance = context
             .get_input(&"governance_score".to_string())
-            .and_then(|v| v.as_u64())
+            .and_then(|value| value.as_u64())
             .unwrap_or(60);
-        let score = (age * 4 + liq * 3 + gov * 3) / 10;
+        let score = (age * 4 + liquidity * 3 + governance * 3) / 10;
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "dormancy_score".to_string(),
@@ -1157,7 +1444,7 @@ impl Node for NormalizeDeadCoinRiskNode {
         context.use_gas(30)?;
         let raw = context
             .get_input(&"raw_score".to_string())
-            .and_then(|v| v.as_u64())
+            .and_then(|value| value.as_u64())
             .unwrap_or(50);
         let normalized = raw.min(100);
         let label = if normalized > 80 {
@@ -1191,24 +1478,92 @@ impl Node for GenerateDormancyProofNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
         use sha2::{Digest, Sha256};
         context.use_gas(200)?;
+        let chain_id = context
+            .get_input(&"chain_id".to_string())
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let token = context
             .get_input(&"token_address".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("0x0")
+            .to_string();
         let score = context
             .get_input(&"dormancy_score".to_string())
-            .and_then(|v| v.as_u64())
+            .and_then(|value| value.as_u64())
             .unwrap_or(50);
-        let hash = Sha256::digest(format!("{}:{}", token, score).as_bytes());
+        let evidence_items =
+            match context.get_input(&"evidence_sources".to_string()) {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(items)) => items.clone(),
+                Some(_) => return Err(CanvasError::Node(
+                    "GenerateDormancyProof input 'evidence_sources' must be an array of strings"
+                        .to_string(),
+                )),
+            };
+        let mut evidence_sources = Vec::with_capacity(evidence_items.len());
+        for item in &evidence_items {
+            let source = item.as_str().ok_or_else(|| {
+                CanvasError::Node(
+                    "GenerateDormancyProof input 'evidence_sources' must contain only strings"
+                        .to_string(),
+                )
+            })?;
+            if source.trim().is_empty() {
+                return Err(CanvasError::Node(
+                    "GenerateDormancyProof evidence sources must be non-empty".to_string(),
+                ));
+            }
+            evidence_sources.push(source.trim().to_string());
+        }
+        evidence_sources.sort();
+        evidence_sources.dedup();
+
+        let mut manifest = serde_json::Map::new();
+        manifest.insert(
+            "schema".to_string(),
+            serde_json::Value::String("resurgence.dormancy_oracle.v1".to_string()),
+        );
+        if let Some(chain_id) = chain_id {
+            manifest.insert("chain_id".to_string(), serde_json::Value::String(chain_id));
+        }
+        manifest.insert(
+            "token_address".to_string(),
+            serde_json::Value::String(token),
+        );
+        manifest.insert(
+            "dormancy_score".to_string(),
+            serde_json::Value::Number(score.into()),
+        );
+        manifest.insert(
+            "evidence_sources".to_string(),
+            serde_json::Value::Array(
+                evidence_sources
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        let canonical =
+            serde_json::to_vec(&serde_json::Value::Object(manifest.clone())).map_err(|error| {
+                CanvasError::Node(format!("manifest serialization failed: {error}"))
+            })?;
+        let hash = Sha256::digest(&canonical);
+        let proof_hash = hex::encode(hash);
+        manifest.insert(
+            "evidence_hash".to_string(),
+            serde_json::Value::String(format!("0x{proof_hash}")),
+        );
+
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "proof_hash".to_string(),
-            serde_json::Value::String(hex::encode(hash)),
+            serde_json::Value::String(proof_hash),
         );
-        outputs.insert(
-            "manifest".to_string(),
-            serde_json::json!({"token": token, "score": score}),
-        );
+        outputs.insert("manifest".to_string(), serde_json::Value::Object(manifest));
         Ok(NodeResult::success(outputs, 200))
     }
     fn node_type(&self) -> &str {
@@ -1225,12 +1580,8 @@ impl Node for EmitDormancyOracleResultNode {
         context.use_gas(30)?;
         let token = context
             .get_input(&"token_address".to_string())
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .unwrap_or("0x0");
-        let _label = context
-            .get_input(&"risk_label".to_string())
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown");
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
             "token".to_string(),

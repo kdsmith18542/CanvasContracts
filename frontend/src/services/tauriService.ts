@@ -359,9 +359,17 @@ export class TauriService {
         }
     }
 
-    static async queryHistory(contractAddress: string, queryType: 'blocks' | 'transactions' | 'events'): Promise<any> {
+    static async queryHistory(
+        contractAddress: string,
+        queryType: 'blocks' | 'transactions' | 'events',
+        chainId?: string
+    ): Promise<any> {
         try {
-            return await invoke('query_history', { contractAddress, queryType })
+            return await invoke('query_history', {
+                contractAddress,
+                queryType,
+                chainId: chainId ? chainId.trim() : '',
+            })
         } catch (error) {
             throw new Error(`Query history failed: ${error}`)
         }

@@ -1077,6 +1077,9 @@ fn resolve_constant_proof(
         crate::proof::ProofJsonError::MissingIntegerField(field) => {
             format!("DecodeProof proof_json is missing integer field '{field}'")
         }
+        crate::proof::ProofJsonError::InvalidField(message) => {
+            format!("DecodeProof proof_json has an invalid field: {message}")
+        }
     })?;
     let dormant_since_block = i64::try_from(proof.dormant_since_block).map_err(|_| {
         "DecodeProof 'dormant_since_block' does not fit in a 64-bit signed integer".to_string()

@@ -85,6 +85,14 @@ raw bytes). `--storage` accepts the `storage` object emitted by a previous
 `--json` simulation, enabling multi-call flows such as typestate transitions.
 `--method`, `--arg`, `--storage` and `--json` apply to `--contract` only.
 
+`-i/--input` is delivered to the contract through `env.baals_get_input_data`
+(a JSON string is passed as UTF-8 bytes; other JSON values are passed as
+compact JSON; `null` or an absent file is empty; a contract can read it with
+pointer/length capacity). For `--graph` simulation, when `[chrononode]
+api_url` or `CANVAS_CHRONONODE_URL` is set to a non-mock endpoint, ChronoNode
+fetch nodes use that client; without one `FetchChronoBlock`/`FetchCheckpoint`
+fail closed instead of fabricating results.
+
 **Examples:**
 ```bash
 # Simulate using wasmtime

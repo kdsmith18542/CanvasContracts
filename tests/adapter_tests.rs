@@ -128,8 +128,25 @@ mod adapter_tests {
             .get_address_evidence("bitcoin", "bc1qexample")
             .unwrap();
         assert!(evidence["evidence"].is_array());
-        let attestations = client.list_attestations(Some("bitcoin")).unwrap();
+        let attestations = client.list_attestations("bitcoin").unwrap();
         assert_eq!(attestations[0]["chain_id"], "bitcoin");
+        let chains = client.list_chains(None, None).unwrap();
+        assert_eq!(chains[0]["chain_id"], "mock");
+        let by_hash = client.get_block_by_hash("bitcoin", "00abc").unwrap();
+        assert_eq!(by_hash["block_hash"], "00abc");
+        let anchor = client.get_checkpoint_anchor("bitcoin", 7).unwrap();
+        assert_eq!(anchor["arweave_tx_id"], "mock-anchor-7");
+        let submitted = client
+            .submit_attestation("bitcoin", "bc1qexample", Some("0xabc"), Some("key"))
+            .unwrap();
+        assert_eq!(submitted["status"], "mock");
+        let sp1 = client
+            .get_sp1_proof("bc1qexample", Some("0xabc"), false, Some("key"))
+            .unwrap();
+        assert_eq!(sp1["proof_type"], "sp1_groth16");
+        assert!(client
+            .verify_sp1_proof("proof", "inputs", false, Some("key"))
+            .unwrap());
         let proof = client
             .get_dormancy_proof("bitcoin", "bc1qexample", Some("0xabc"), Some("key"))
             .unwrap();
@@ -225,5 +242,151 @@ mod adapter_tests {
             request.starts_with("GET /v1/chains/local-chain/blocks/42 "),
             "{request}"
         );
+    }
+
+    #[test]
+    fn http_chrononode_unwraps_proof_envelopes() {
+        let (url, handle) = one_shot_server(
+            r#"{"proof":{"version":"chrononode-proof-v1","chain_id":"luckylode","height":0}}"#,
+        );
+        let client = HttpChronoNodeClient::new(url);
+        let proof = client.get_proof("luckylode", 0).unwrap();
+        assert_eq!(proof["height"], 0);
+        assert_eq!(proof["chain_id"], "luckylode");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/chains/luckylode/proofs/block/0 "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_server(
+            r#"{"proof":{"version":"chrononode:dormancy:v1","chain_id":"bitcoin","address":"bc1qexample","dormant_since_block":1,"current_block":2,"threshold_blocks":1}}"#,
+        );
+        let client = HttpChronoNodeClient::new(url);
+        let proof = client
+            .get_dormancy_proof("bitcoin", "bc1qexample", Some("0xabc"), Some("secret"))
+            .unwrap();
+        assert_eq!(proof["address"], "bc1qexample");
+        assert_eq!(proof["threshold_blocks"], 1);
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with(
+                "GET /v1/chains/bitcoin/addresses/bc1qexample/dormancy/proof?evm_wallet=0xabc "
+            ),
+            "{request}"
+        );
+        assert!(request.to_ascii_lowercase().contains("x-api-key: secret"));
+
+        let (url, handle) = one_shot_server(
+            r#"{"proof":{"version":"chrononode:dormancy:v1","proof_type":"sp1_groth16","zk_proof":"abc","public_inputs":"def"}}"#,
+        );
+        let client = HttpChronoNodeClient::new(url);
+        let proof = client
+            .get_sp1_proof("bc1qexample", Some("0xabc"), true, Some("secret"))
+            .unwrap();
+        assert_eq!(proof["zk_proof"], "abc");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/proofs/bc1qexample/sp1?recipient=0xabc&mock=true "),
+            "{request}"
+        );
+        assert!(request.to_ascii_lowercase().contains("x-api-key: secret"));
+    }
+
+    #[test]
+    fn http_chrononode_new_query_endpoints_match_api_routes() {
+        let (url, handle) = one_shot_server(r#"[{"chain_id":"luckylode"}]"#);
+        let client = HttpChronoNodeClient::new(url);
+        let chains = client.list_chains(Some(2), Some(5)).unwrap();
+        assert_eq!(chains[0]["chain_id"], "luckylode");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/chains?page=2&per_page=5 "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_server(r#"{"block_hash":"abc"}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let block = client.get_block_by_hash("bitcoin", "0000abc").unwrap();
+        assert_eq!(block["block_hash"], "abc");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/chains/bitcoin/blocks/hash/0000abc "),
+            "{request}"
+        );
+
+        let (url, handle) =
+            one_shot_server(r#"{"chain_id":"bitcoin","height":10,"arweave_tx_id":"anchor"}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let anchor = client.get_checkpoint_anchor("bitcoin", 10).unwrap();
+        assert_eq!(anchor["arweave_tx_id"], "anchor");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/chains/bitcoin/checkpoints/10/anchor "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_server(r#"[{"chain_id":"bitcoin","status":"pending"}]"#);
+        let client = HttpChronoNodeClient::new(url);
+        let attestations = client.list_attestations("bitcoin").unwrap();
+        assert_eq!(attestations[0]["status"], "pending");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/attestations?chain_id=bitcoin "),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn http_chrononode_submit_attestation_and_verify_sp1() {
+        let (url, handle) =
+            one_shot_server(r#"{"status":"submitted","tx_hash":"0xdead","message":"ok"}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let result = client
+            .submit_attestation("bitcoin", "bc1qexample", Some("0xabc"), Some("secret"))
+            .unwrap();
+        assert_eq!(result["status"], "submitted");
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/attestations/submit "),
+            "{request}"
+        );
+        assert!(request.to_ascii_lowercase().contains("x-api-key: secret"));
+        assert!(request.contains("\"chain_id\":\"bitcoin\""));
+        assert!(request.contains("\"evm_wallet\":\"0xabc\""));
+
+        let (url, handle) = one_shot_server(r#"{"valid":true}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let valid = client
+            .verify_sp1_proof("proof", "inputs", true, Some("secret"))
+            .unwrap();
+        assert!(valid);
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/proofs/verify/sp1 "),
+            "{request}"
+        );
+        assert!(request.to_ascii_lowercase().contains("x-api-key: secret"));
+        assert!(request.contains("\"mock\":true"));
+    }
+
+    #[test]
+    fn http_chrononode_encodes_special_path_and_query_characters() {
+        let (url, handle) = one_shot_server(r#"{"chain_id":"a b/c"}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let _ = client.get_block("a b/c", 1).unwrap();
+        let request = handle.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/chains/a%20b%2Fc/blocks/1 "),
+            "{request}"
+        );
+
+        let (url, handle) = one_shot_server(r#"{"ok":true}"#);
+        let client = HttpChronoNodeClient::new(url);
+        let _ = client
+            .get_dormancy_proof("bitcoin", "bc1qexample", Some("0xabc&evil=1"), Some("k"))
+            .unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.contains("evm_wallet=0xabc%26evil%3D1"), "{request}");
     }
 }
