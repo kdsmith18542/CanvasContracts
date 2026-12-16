@@ -10,7 +10,10 @@
 //!   decoded from BaaLS's bincode `Vec<Vec<u8>>` arguments at
 //!   `(args_ptr, args_len)` (canonical bytes described below);
 //! - storage maps keyed by `text`, `address`, `bytes`, `u128` or `bool` with
-//!   value types `u128`/asset, `text`/address, `bool` or `bytes`;
+//!   value types `u128`/asset, `text`/address, `bool`, `bytes` or `unit`,
+//!   including bounded `Map<K, V, N>` maps (`max_entries` enforcement uses
+//!   reserved per-map count and presence keys because the host cannot count
+//!   or test key existence directly);
 //! - handler typestate (`states`, `initial_state`, `in_state`, `next_state`
 //!   and `SetState`), stored under the reserved NUL-prefixed storage key
 //!   `b"\0canvas.typestate"`;
@@ -34,6 +37,15 @@
 //! addition; `StorageTake` subtracts with checked underflow, removes entries
 //! that reach zero through `env.baals_storage_remove` and yields the taken
 //! amount; scalar maps overwrite and return typed defaults when missing.
+//! Bounded maps (`max_entries: Some(N)`) additionally maintain a reserved
+//! NUL-prefixed 4-byte little-endian entry count
+//! (`\0canvas.map_count\0<map name>`) and one non-empty 1-byte presence marker
+//! per occupied entry (`\0canvas.map_present\0<map name> 0x00 <encoded key>`).
+//! `PutStorage` of a new key traps when the count is already at least `N`,
+//! updates to existing keys do not change the count, and `StorageTake`
+//! removing an entry deletes its marker and decrements the count so the slot
+//! can be reused. Markers are necessary because `baals_storage_read` returns
+//! `0` both for a missing key and for a stored empty value (empty text/bytes).
 //! Typestate guards and transitions use `$state_check`/`$state_set` against
 //! the reserved state key; a wrong or undeclared state traps.
 //!
@@ -77,6 +89,16 @@ const EVENT_BUF_CAP: u32 = 0x2000;
 const SLOT_BASE: u32 = 0x1A800;
 const SLOT_SIZE: u32 = 24;
 const MAX_MEMORY_BYTES: u32 = 16 * 65_536;
+
+/// Reserved per-entry presence-marker buffer. Bounded maps need a non-empty
+/// marker because `baals_storage_read` returns `0` both for a missing key and
+/// for a stored empty value (for example an empty `text` scalar), and the host
+/// exposes no key-existence or map-size primitive.
+const MAP_KEY_BUF: u32 = 0x4000;
+const MAP_KEY_BUF_CAP: u32 = 0x1000;
+const MAP_PRESENT_PREFIX: &[u8] = b"\0canvas.map_present\0";
+const MAP_COUNT_PREFIX: &[u8] = b"\0canvas.map_count\0";
+const MAP_COUNT_BYTES: i32 = 4;
 
 const TAG_UNIT: i32 = 0;
 const TAG_BOOL: i32 = 1;
@@ -182,6 +204,11 @@ struct StorageInfo {
     is_amount: bool,
     name_ptr: u32,
     name_len: u32,
+    max_entries: Option<u32>,
+    /// Reserved key holding this bounded map's 4-byte little-endian entry
+    /// count. Always zero/unused for unbounded maps.
+    count_key_ptr: u32,
+    count_key_len: u32,
 }
 
 /// Compiles a CoreIR contract into a `baals-wasm-v1` WASM module.
@@ -249,6 +276,11 @@ struct Backend<'a> {
     hosts: BTreeSet<HostFn>,
     storage_used: bool,
     typed_keys_used: bool,
+    bounded_put_used: bool,
+    bounded_take_used: bool,
+    bounded_storage_used: bool,
+    present_prefix_ptr: u32,
+    present_prefix_len: u32,
     compare_used: bool,
     take_used: bool,
     int_used: bool,
@@ -277,6 +309,11 @@ impl<'a> Backend<'a> {
             hosts: BTreeSet::new(),
             storage_used: false,
             typed_keys_used: false,
+            bounded_put_used: false,
+            bounded_take_used: false,
+            bounded_storage_used: false,
+            present_prefix_ptr: 0,
+            present_prefix_len: 0,
             compare_used: false,
             take_used: false,
             int_used: false,
@@ -418,12 +455,20 @@ impl<'a> Backend<'a> {
                     ))
                 }
             };
-            if max_entries.is_some() {
-                return self.error(format!(
-                    "CoreIR WASM back end does not enforce Map max_entries (field `{}`)",
-                    field.name
-                ));
-            }
+            let (count_key_ptr, count_key_len) = if max_entries.is_some() {
+                if !self.bounded_storage_used {
+                    self.present_prefix_ptr = self.intern_blob(MAP_PRESENT_PREFIX)?;
+                    self.present_prefix_len = MAP_PRESENT_PREFIX.len() as u32;
+                    self.bounded_storage_used = true;
+                }
+                let mut count_key = Vec::with_capacity(MAP_COUNT_PREFIX.len() + field.name.len());
+                count_key.extend_from_slice(MAP_COUNT_PREFIX);
+                count_key.extend_from_slice(field.name.as_bytes());
+                let ptr = self.intern_blob(&count_key)?;
+                (ptr, count_key.len() as u32)
+            } else {
+                (0, 0)
+            };
             let key_code = match key.as_ref() {
                 CoreType::Text | CoreType::Address { .. } => KEY_TEXT,
                 CoreType::Bytes => KEY_BYTES,
@@ -473,6 +518,9 @@ impl<'a> Backend<'a> {
                     is_amount,
                     name_ptr,
                     name_len,
+                    max_entries,
+                    count_key_ptr,
+                    count_key_len,
                 },
             );
         }
@@ -562,9 +610,12 @@ impl<'a> Backend<'a> {
                 self.scan_expr(expr)
             }
             Stmt::PutStorage { map, key, value } => {
-                if !self.storage.contains_key(map) {
+                let Some(info) = self.storage.get(map) else {
                     return self
                         .error(format!("PutStorage targets undeclared storage map `{map}`"));
+                };
+                if info.max_entries.is_some() {
+                    self.bounded_put_used = true;
                 }
                 self.storage_used = true;
                 self.hosts.insert(HostFn::StorageRead);
@@ -694,8 +745,12 @@ impl<'a> Backend<'a> {
                         "StorageTake requires an amount map (map `{map}` holds non-amount values)"
                     ));
                 }
+                let bounded = info.max_entries.is_some();
                 self.storage_used = true;
                 self.take_used = true;
+                if bounded {
+                    self.bounded_take_used = true;
+                }
                 self.hosts.insert(HostFn::StorageRead);
                 self.hosts.insert(HostFn::StorageWrite);
                 self.hosts.insert(HostFn::StorageRemove);
@@ -799,6 +854,11 @@ impl<'a> Backend<'a> {
         wat.push_str(&wat_helpers(
             self.storage_used,
             self.typed_keys_used,
+            self.bounded_put_used,
+            self.bounded_take_used,
+            self.bounded_storage_used,
+            self.present_prefix_ptr,
+            self.present_prefix_len,
             self.compare_used,
             self.take_used,
             self.int_used,
@@ -1035,10 +1095,19 @@ impl<'a> Backend<'a> {
                 let key_addr = self.operand_addr(key)?;
                 let value_addr = self.operand_addr(value)?;
                 let key_build = self.key_build_wat(&pad, info, key_addr);
-                out.push_str(&format!(
-                    "{key_build}{pad}local.set $t0\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {value_addr}\n{pad}i32.const {}\n{pad}call $storage_put\n",
-                    info.ty_code
-                ));
+                if let Some(max_entries) = info.max_entries {
+                    out.push_str(&format!(
+                        "{key_build}{pad}local.set $t0\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {value_addr}\n{pad}i32.const {}\n{pad}i32.const {max_entries}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $bounded_put\n",
+                        info.ty_code,
+                        info.count_key_ptr,
+                        info.count_key_len,
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{key_build}{pad}local.set $t0\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {value_addr}\n{pad}i32.const {}\n{pad}call $storage_put\n",
+                        info.ty_code
+                    ));
+                }
             }
             Stmt::Emit { event, data } => {
                 let event_ptr = self.blob_ptr(event.as_bytes());
@@ -1287,9 +1356,17 @@ impl<'a> Backend<'a> {
                 let key_addr = self.operand_addr(key)?;
                 let amount_addr = self.operand_addr(amount)?;
                 let key_build = self.key_build_wat(&pad, info, key_addr);
-                out.push_str(&format!(
-                    "{key_build}{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {amount_addr}\n{pad}call $storage_take\n"
-                ));
+                if info.max_entries.is_some() {
+                    out.push_str(&format!(
+                        "{key_build}{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {amount_addr}\n{pad}i32.const {}\n{pad}i32.const {}\n{pad}call $bounded_storage_take\n",
+                        info.count_key_ptr,
+                        info.count_key_len,
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{key_build}{pad}local.set $t0\n{pad}i32.const {dest}\n{pad}i32.const {KEY_BUF}\n{pad}local.get $t0\n{pad}i32.const {amount_addr}\n{pad}call $storage_take\n"
+                    ));
+                }
             }
             ExprKind::AssetMerge { left, right, .. } => {
                 let a = self.operand_addr(left)?;
@@ -1337,6 +1414,11 @@ fn align_up(value: u32, align: u32) -> u32 {
 fn wat_helpers(
     storage: bool,
     typed_keys: bool,
+    bounded_put: bool,
+    bounded_take: bool,
+    bounded_storage: bool,
+    present_prefix_ptr: u32,
+    present_prefix_len: u32,
     compare: bool,
     take: bool,
     int_used: bool,
@@ -3114,6 +3196,240 @@ fn wat_helpers(
 "#
         ));
     }
+    if bounded_put || bounded_take {
+        debug_assert!(bounded_storage);
+        out.push_str(&format!(
+            r#"  (func $build_present_key (param $key_ptr i32) (param $key_len i32) (result i32)
+    (local $total i32)
+    i32.const {present_prefix_len}
+    local.get $key_len
+    i32.add
+    local.tee $total
+    i32.const {MAP_KEY_BUF_CAP}
+    i32.gt_u
+    if
+      unreachable
+    end
+    i32.const {MAP_KEY_BUF}
+    i32.const {present_prefix_ptr}
+    i32.const {present_prefix_len}
+    call $copy
+    i32.const {MAP_KEY_BUF}
+    i32.const {present_prefix_len}
+    i32.add
+    local.get $key_ptr
+    local.get $key_len
+    call $copy
+    local.get $total
+  )
+  (func $marker_present (param $key_ptr i32) (param $key_len i32) (result i32)
+    (local $ret i32)
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {READ_BUF}
+    i32.const 1
+    call $storage_read
+    local.tee $ret
+    i32.const 0
+    i32.lt_s
+    if
+      unreachable
+    end
+    local.get $ret
+    i32.eqz
+    if
+      i32.const 0
+      return
+    end
+    local.get $ret
+    i32.const 1
+    i32.ne
+    if
+      unreachable
+    end
+    i32.const {READ_BUF}
+    i32.load8_u
+    i32.const 1
+    i32.ne
+    if
+      unreachable
+    end
+    i32.const 1
+  )
+  (func $map_count_read (param $key_ptr i32) (param $key_len i32) (result i32)
+    (local $ret i32)
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {READ_BUF}
+    i32.const {MAP_COUNT_BYTES}
+    call $storage_read
+    local.tee $ret
+    i32.eqz
+    if
+      i32.const 0
+      return
+    end
+    local.get $ret
+    i32.const {MAP_COUNT_BYTES}
+    i32.ne
+    if
+      unreachable
+    end
+    i32.const {READ_BUF}
+    i32.load
+  )
+  (func $map_count_write (param $key_ptr i32) (param $key_len i32) (param $count i32)
+    i32.const {TEMP_SLOT}
+    local.get $count
+    i32.store
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {TEMP_SLOT}
+    i32.const {MAP_COUNT_BYTES}
+    call $storage_write
+    if
+      unreachable
+    end
+  )
+"#
+        ));
+    }
+    if bounded_put {
+        out.push_str(&format!(
+            r#"  (func $bounded_put (param $key_ptr i32) (param $key_len i32) (param $value_ptr i32) (param $ty i32) (param $max i32) (param $count_key_ptr i32) (param $count_key_len i32)
+    (local $present i32) (local $marker_len i32) (local $count i32)
+    local.get $key_ptr
+    local.get $key_len
+    call $build_present_key
+    local.set $marker_len
+    i32.const {MAP_KEY_BUF}
+    local.get $marker_len
+    call $marker_present
+    local.set $present
+    local.get $present
+    i32.eqz
+    if
+      local.get $count_key_ptr
+      local.get $count_key_len
+      call $map_count_read
+      local.tee $count
+      local.get $max
+      i32.ge_u
+      if
+        unreachable
+      end
+      local.get $count_key_ptr
+      local.get $count_key_len
+      local.get $count
+      i32.const 1
+      i32.add
+      call $map_count_write
+      i32.const {TEMP_SLOT}
+      i32.const 1
+      i32.store8
+      i32.const {MAP_KEY_BUF}
+      local.get $marker_len
+      i32.const {TEMP_SLOT}
+      i32.const 1
+      call $storage_write
+      if
+        unreachable
+      end
+    end
+    local.get $key_ptr
+    local.get $key_len
+    local.get $value_ptr
+    local.get $ty
+    call $storage_put
+  )
+"#
+        ));
+    }
+    if bounded_take {
+        out.push_str(&format!(
+            r#"  (func $bounded_storage_take (param $dst i32) (param $key_ptr i32) (param $key_len i32) (param $amount_slot i32) (param $count_key_ptr i32) (param $count_key_len i32)
+    (local $present i32) (local $marker_len i32) (local $count i32)
+    local.get $amount_slot
+    i32.load offset=16
+    i32.const {TAG_UINT}
+    i32.ne
+    if
+      unreachable
+    end
+    local.get $key_ptr
+    local.get $key_len
+    call $build_present_key
+    local.set $marker_len
+    i32.const {MAP_KEY_BUF}
+    local.get $marker_len
+    call $marker_present
+    local.set $present
+    i32.const {TEMP_SLOT}
+    local.get $key_ptr
+    local.get $key_len
+    i32.const {TAG_UINT}
+    call $storage_get
+    i32.const {TAKE_SLOT}
+    i32.const {TEMP_SLOT}
+    local.get $amount_slot
+    call $u128_sub
+    i32.const {TAKE_SLOT}
+    i64.load
+    i32.const {TAKE_SLOT}
+    i64.load offset=8
+    i64.or
+    i64.eqz
+    if
+      local.get $present
+      if
+        local.get $key_ptr
+        local.get $key_len
+        call $storage_remove
+        if
+          unreachable
+        end
+        i32.const {MAP_KEY_BUF}
+        local.get $marker_len
+        call $storage_remove
+        if
+          unreachable
+        end
+        local.get $count_key_ptr
+        local.get $count_key_len
+        call $map_count_read
+        local.tee $count
+        i32.eqz
+        if
+          unreachable
+        end
+        local.get $count_key_ptr
+        local.get $count_key_len
+        local.get $count
+        i32.const 1
+        i32.sub
+        call $map_count_write
+      end
+    else
+      local.get $key_ptr
+      local.get $key_len
+      i32.const {TAKE_SLOT}
+      i32.const 16
+      call $storage_write
+      if
+        unreachable
+      end
+    end
+    local.get $dst
+    local.get $amount_slot
+    i32.const 16
+    call $copy
+    local.get $dst
+    i32.const {TAG_UINT}
+    i32.store offset=16
+  )
+"#
+        ));
+    }
     out
 }
 
@@ -3208,6 +3524,39 @@ mod tests {
                 max_entries: None,
             },
         }
+    }
+
+    fn bounded_map(name: &str, value: CoreType, max_entries: u32) -> StorageField {
+        let mut field = map(name, value);
+        let CoreType::Map {
+            max_entries: bound, ..
+        } = &mut field.ty
+        else {
+            unreachable!("map helper builds a Map")
+        };
+        *bound = Some(max_entries);
+        field
+    }
+
+    fn map_count_key(map: &str) -> Vec<u8> {
+        let mut key = MAP_COUNT_PREFIX.to_vec();
+        key.extend_from_slice(map.as_bytes());
+        key
+    }
+
+    fn map_present_key(map: &str, key: &str) -> Vec<u8> {
+        let mut marker = MAP_PRESENT_PREFIX.to_vec();
+        marker.extend_from_slice(map.as_bytes());
+        marker.push(0);
+        marker.extend_from_slice(key.as_bytes());
+        marker
+    }
+
+    fn map_count(storage: &BTreeMap<Vec<u8>, Vec<u8>>, map: &str) -> u32 {
+        let bytes = storage
+            .get(&map_count_key(map))
+            .unwrap_or_else(|| panic!("missing count key for bounded map `{map}`"));
+        u32::from_le_bytes(bytes.as_slice().try_into().expect("4-byte map count"))
     }
 
     fn handler(body: Vec<Stmt>) -> Handler {
@@ -5115,6 +5464,242 @@ mod tests {
     }
 
     #[test]
+    fn bounded_maps_enforce_capacity_across_puts_updates_and_takes() {
+        let contract = CoreContract::new("BoundedWasm")
+            .with_storage(vec![
+                bounded_map("amounts", CoreType::UInt { bits: 128 }, 2),
+                bounded_map("labels", CoreType::Text, 1),
+            ])
+            .with_handler(named_handler(
+                "seed",
+                vec![
+                    constant(0, Literal::UInt(1)),
+                    put("amounts", "k1", var(0)),
+                    constant(1, Literal::UInt(2)),
+                    put("amounts", "k2", var(1)),
+                    constant(2, Literal::Text(String::new())),
+                    put("labels", "x", var(2)),
+                ],
+            ))
+            .with_handler(named_handler(
+                "overflow_amount",
+                vec![constant(0, Literal::UInt(3)), put("amounts", "k3", var(0))],
+            ))
+            .with_handler(named_handler(
+                "overflow_label",
+                vec![
+                    constant(0, Literal::Text("second".to_string())),
+                    put("labels", "y", var(0)),
+                ],
+            ))
+            .with_handler(named_handler(
+                "update_existing",
+                vec![
+                    constant(0, Literal::UInt(4)),
+                    put("amounts", "k1", var(0)),
+                    constant(1, Literal::UInt(7)),
+                    put("amounts", "k1", var(1)),
+                    constant(2, Literal::Text("updated".to_string())),
+                    put("labels", "x", var(2)),
+                ],
+            ))
+            .with_handler(named_handler(
+                "take_k1",
+                vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: true,
+                        expr: ExprKind::StorageTake {
+                            map: "amounts".to_string(),
+                            key: Operand::Lit(Literal::Text("k1".to_string())),
+                            amount: Operand::Lit(Literal::UInt(12)),
+                        },
+                    },
+                    Stmt::Emit {
+                        event: "Taken".to_string(),
+                        data: vec![var(0)],
+                    },
+                ],
+            ))
+            .with_handler(named_handler(
+                "take_missing_zero",
+                vec![Stmt::Bind {
+                    result: ValueId(0),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "amounts".to_string(),
+                        key: Operand::Lit(Literal::Text("missing".to_string())),
+                        amount: Operand::Lit(Literal::UInt(0)),
+                    },
+                }],
+            ))
+            .with_handler(named_handler(
+                "insert_k3_after_take",
+                vec![constant(0, Literal::UInt(3)), put("amounts", "k3", var(0))],
+            ));
+
+        let empty = BTreeMap::new();
+        let seeded = call_with_storage(&contract, "seed", &[], &empty).unwrap();
+        assert_eq!(map_count(&seeded.env_storage, "amounts"), 2);
+        assert_eq!(map_count(&seeded.env_storage, "labels"), 1);
+        assert!(
+            seeded
+                .env_storage
+                .contains_key(&map_present_key("amounts", "k1")),
+            "missing expected marker; stored keys: {:?}",
+            seeded
+                .env_storage
+                .keys()
+                .map(|key| String::from_utf8_lossy(key))
+                .collect::<Vec<_>>()
+        );
+        assert!(seeded
+            .env_storage
+            .contains_key(&map_present_key("amounts", "k2")));
+        // An empty scalar value still occupies a bounded-map entry.
+        assert_eq!(
+            seeded
+                .env_storage
+                .get(b"labels\0x".as_slice())
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(seeded
+            .env_storage
+            .contains_key(&map_present_key("labels", "x")));
+
+        // A new key at capacity fails closed; existing keys remain updatable.
+        assert!(call_with_storage(&contract, "overflow_amount", &[], &seeded.env_storage).is_err());
+        assert!(call_with_storage(&contract, "overflow_label", &[], &seeded.env_storage).is_err());
+        let updated =
+            call_with_storage(&contract, "update_existing", &[], &seeded.env_storage).unwrap();
+        assert_eq!(map_count(&updated.env_storage, "amounts"), 2);
+        assert_eq!(map_count(&updated.env_storage, "labels"), 1);
+        let amount = updated
+            .env_storage
+            .get(b"amounts\0k1".as_slice())
+            .expect("updated amount");
+        assert_eq!(
+            u128::from_le_bytes(amount.as_slice().try_into().unwrap()),
+            12
+        );
+        assert_eq!(
+            updated.env_storage.get(b"labels\0x".as_slice()).unwrap(),
+            b"updated"
+        );
+
+        let taken = call_with_storage(&contract, "take_k1", &[], &updated.env_storage).unwrap();
+        assert_eq!(taken.events.len(), 1);
+        let payload = event_data(&taken, 0);
+        assert_eq!(payload[0], TAG_UINT as u8);
+        assert_eq!(u128::from_le_bytes(payload[1..17].try_into().unwrap()), 12);
+        assert!(!taken.env_storage.contains_key(b"amounts\0k1".as_slice()));
+        assert!(!taken
+            .env_storage
+            .contains_key(&map_present_key("amounts", "k1")));
+        assert_eq!(map_count(&taken.env_storage, "amounts"), 1);
+
+        // Taking zero from a missing key must not decrement the count or
+        // remove another entry; freeing a key makes room again.
+        let unchanged =
+            call_with_storage(&contract, "take_missing_zero", &[], &taken.env_storage).unwrap();
+        assert_eq!(unchanged.env_storage, taken.env_storage);
+        let refilled = call_with_storage(
+            &contract,
+            "insert_k3_after_take",
+            &[],
+            &unchanged.env_storage,
+        )
+        .unwrap();
+        assert_eq!(map_count(&refilled.env_storage, "amounts"), 2);
+        assert!(refilled
+            .env_storage
+            .contains_key(&map_present_key("amounts", "k3")));
+        let amount = refilled
+            .env_storage
+            .get(b"amounts\0k3".as_slice())
+            .expect("inserted amount");
+        assert_eq!(
+            u128::from_le_bytes(amount.as_slice().try_into().unwrap()),
+            3
+        );
+    }
+
+    #[test]
+    fn bounded_zero_entries_count_until_taken_and_zero_capacity_refuses_inserts() {
+        let contract = CoreContract::new("BoundedZero")
+            .with_storage(vec![
+                bounded_map("amounts", CoreType::UInt { bits: 128 }, 1),
+                bounded_map("never", CoreType::Text, 0),
+            ])
+            .with_handler(named_handler(
+                "put_zero",
+                vec![constant(0, Literal::UInt(0)), put("amounts", "k", var(0))],
+            ))
+            .with_handler(named_handler(
+                "take_zero",
+                vec![Stmt::Bind {
+                    result: ValueId(0),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "amounts".to_string(),
+                        key: Operand::Lit(Literal::Text("k".to_string())),
+                        amount: Operand::Lit(Literal::UInt(0)),
+                    },
+                }],
+            ))
+            .with_handler(named_handler(
+                "put_other",
+                vec![
+                    constant(0, Literal::UInt(9)),
+                    put("amounts", "other", var(0)),
+                ],
+            ))
+            .with_handler(named_handler(
+                "put_never",
+                vec![
+                    constant(0, Literal::Text("x".to_string())),
+                    put("never", "x", var(0)),
+                ],
+            ));
+
+        let empty = BTreeMap::new();
+        assert!(call_with_storage(&contract, "put_never", &[], &empty).is_err());
+        // `put(k, 0)` still inserts an entry in the reference interpreter, so
+        // it fills this one-entry map until a zero take removes it.
+        let zero = call_with_storage(&contract, "put_zero", &[], &empty).unwrap();
+        assert_eq!(map_count(&zero.env_storage, "amounts"), 1);
+        assert_eq!(
+            zero.env_storage.get(b"amounts\0k".as_slice()).unwrap(),
+            &[0u8; 16]
+        );
+        assert!(call_with_storage(&contract, "put_other", &[], &zero.env_storage).is_err());
+        let removed = call_with_storage(&contract, "take_zero", &[], &zero.env_storage).unwrap();
+        assert!(!removed.env_storage.contains_key(b"amounts\0k".as_slice()));
+        assert!(!removed
+            .env_storage
+            .contains_key(&map_present_key("amounts", "k")));
+        assert_eq!(map_count(&removed.env_storage, "amounts"), 0);
+        let room = call_with_storage(&contract, "put_other", &[], &removed.env_storage).unwrap();
+        assert_eq!(map_count(&room.env_storage, "amounts"), 1);
+        let other = room.env_storage.get(b"amounts\0other".as_slice()).unwrap();
+        assert_eq!(u128::from_le_bytes(other.as_slice().try_into().unwrap()), 9);
+
+        // Declaring a bounded map without touching it must not emit dangling
+        // helper references or require storage imports.
+        let unused = CoreContract::new("UnusedBounded")
+            .with_storage(vec![bounded_map("m", CoreType::Text, 4)])
+            .with_handler(handler(vec![]));
+        let unused_module = compile_core_contract(&unused).unwrap();
+        assert!(
+            unused_module.imports.is_empty(),
+            "{:?}",
+            unused_module.imports
+        );
+    }
+
+    #[test]
     fn unsupported_coreir_forms_are_refused_with_reasons() {
         let base = || CoreContract::new("Test").with_handler(handler(vec![]));
 
@@ -5216,20 +5801,6 @@ mod tests {
         assert!(compile_core_contract(&unsupported_key)
             .unwrap_err()
             .contains("does not support storage key type"));
-
-        let bounded = CoreContract::new("Test")
-            .with_storage(vec![StorageField {
-                name: "storage".to_string(),
-                ty: CoreType::Map {
-                    key: Box::new(CoreType::Text),
-                    value: Box::new(CoreType::UInt { bits: 128 }),
-                    max_entries: Some(4),
-                },
-            }])
-            .with_handler(handler(vec![]));
-        assert!(compile_core_contract(&bounded)
-            .unwrap_err()
-            .contains("max_entries"));
 
         let scalar = CoreContract::new("Test")
             .with_storage(vec![StorageField {

@@ -174,8 +174,11 @@ rules that the Lean semantics will define:
   `map_full` when the map already holds `max` entries); updates to an existing
   key are allowed at capacity, and `StorageTake` freeing an entry makes room
   again. CCL spells bounded maps `Map<K, V, N>`. Rust and Lean interpreters
-  enforce this in lockstep; the WASM back end refuses `max_entries` because
-  the BaaLS host exposes no map-size primitive.
+  enforce this in lockstep, and the CoreIR WASM back end enforces the same
+  rule with reserved count/presence keys (see
+  [`WASM back end`](#wasm-back-end-baals-wasm-v1)); a capacity violation traps
+  the WASM call (atomic rollback), while the reference interpreters return
+  `MapFull { map, max }` / `map_full`.
 - **Conditionals:** `Stmt::If { condition, then_body, else_body }` evaluates a
   boolean operand and executes one branch with the same frame (storage,
   typestate, events, env); a non-boolean condition aborts with `type_mismatch`.
@@ -442,8 +445,7 @@ supported subset is:
 - storage maps with key types `text`/`address` (UTF-8), `bytes` (raw),
   `u128`/`int` (16-byte little-endian; `int` keys are two's complement),
   or `bool` (one byte), values `u128`/asset, `int`, `text`/address, `bool`,
-  `bytes` or `unit`, and no `max_entries` (refused: BaaLS has no map-size host
-  function);
+  `bytes` or `unit`, including bounded `Map<K, V, N>` maps (`max_entries`);
 - handler typestate: `states`/`initial_state`, `in_state` guards, `next_state`
   and `SetState` transitions persisted under the reserved key
   `\0canvas.typestate` (UTF-8 state names); wrong or undeclared states trap;
@@ -474,8 +476,22 @@ byte). Scalar `int` maps overwrite (default zero, encoded as 16 zero bytes) and
 read-modify-write with checked
 addition; `StorageTake` subtracts with checked underflow, deletes the key with
 `env.baals_storage_remove` when the remaining balance is zero, and yields the
-taken amount; scalar maps overwrite and return typed defaults when missing. Values
-encode as 16-byte little-endian u128, one byte bool, or raw text/bytes. Events
+taken amount; scalar maps overwrite and return typed defaults when missing.
+Values encode as 16-byte little-endian u128, one byte bool, or raw text/bytes.
+
+Bounded maps maintain two internal NUL-prefixed reserved keys because the BaaLS
+host exposes no key-existence, map-size or iteration primitive:
+`\0canvas.map_count\0<map name>` stores a 4-byte little-endian entry count, and
+`\0canvas.map_present\0<map name> 0x00 <encoded key>` stores a non-empty 1-byte
+presence marker for each occupied key. `PutStorage` of a new key checks the
+count against `max_entries` before writing (trapping when full), increments the
+count and writes the marker; updates to existing keys leave the count
+unchanged. `StorageTake` deleting a zero-balance entry also deletes its marker
+and decrements the count. The marker distinguishes a stored empty scalar
+(`""` or empty bytes) from a missing key. These keys are internal to the WASM
+back end and do not change CoreIR storage snapshots, which contain only the
+declared maps. The helpers are emitted only for bounded-map operations, so
+unbounded maps and existing golden WASM stay unchanged. Events
 use the UTF-8 event name as topic and tag-prefixed operands as data (`tag`,
 then 16 bytes uint/int, 1 byte bool, a 4-byte little-endian length followed by
 raw text/bytes, or no payload for unit). `Revert` calls `env.baals_revert` and returns from the handler
@@ -501,15 +517,15 @@ bounds overflow, or arguments overlapping the static data region; `text` and
 
 Address reads (`CallerAddress`/`ContractId`) hex-encode the 32 bytes written by
 the host into 64-character text. Unsupported CoreIR forms (`AssetMint`,
-`AssetBurn`, `Payment`, non-`anyone` guards, sends, `max_entries`,
-decimal/unsupported keys/values, unsupported parameter types) are refused with
-reasons. The module
+`AssetBurn`, `Payment`, non-`anyone` guards, sends, decimal/unsupported
+keys/values, unsupported parameter types) are refused with reasons. The module
 uses fixed buffers, a bump allocator and the 16-page `baals-wasm-v1` memory
 cap. Unit tests run compiled modules through wasmtime for multi-handler
 dispatch and the fail-closed fallback, parameter decoding and arity/width/bool
 traps, unsigned and signed arithmetic, `int`/`unit` storage/keys/params/events,
 typed storage (including linear `StorageTake`/`AssetMerge` and typed map
-keys),
+keys), bounded-map capacity across inserts, updates, zero values and
+take/refill,
 typestate guards/transitions, branches, logic, environment reads, hashing,
 events, revert and refusal cases.
 

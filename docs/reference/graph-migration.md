@@ -333,7 +333,8 @@ migrated contract's canonical CBOR. It also checks the refusal reason for
   parameters (`uint`/`int`/`bool`/`text`/`address`/`bytes`), linear amount
   operations (`StorageTake`/`AssetMerge`), typestate (`in_state`/`next_state`/
   `SetState`), `int`/`unit` values and keys, and `text`/`address`/`bytes`/
-  `u128`/`int`/`bool` storage keys, but still refuses `AssetMint`, non-`anyone`
-  guards, queued sends, `max_entries` and unsupported parameter/key/value
-  types. CLI `compile` uses the CoreIR back end for lowerable graphs and keeps
-  the legacy path for the rest.
+  `u128`/`int`/`bool` storage keys, including bounded `Map<K, V, N>` maps
+  (`max_entries` enforced with reserved count/presence keys), but still refuses
+  `AssetMint`, non-`anyone` guards, queued sends and unsupported
+  parameter/key/value types. CLI `compile` uses the CoreIR back end for
+  lowerable graphs and keeps the legacy path for the rest.

@@ -218,7 +218,12 @@ signatures never satisfy `--trusted-signers`.
   `map_full` once it holds `N` entries; existing-key updates and inserts after
   `StorageTake` frees a key still work. CCL spells bounded maps
   `Map<K, V, N>`; Rust and Lean interpreters enforce capacity in lockstep and
-  the WASM back end still refuses `max_entries`.
+  the WASM back end traps on a new-key insert at capacity using reserved
+  `\0canvas.map_count\0<map>` (4-byte LE count) and
+  `\0canvas.map_present\0<map> 0x00 <encoded key>` (1-byte presence marker)
+  keys. Markers keep empty scalar values distinct from missing keys;
+  `StorageTake` removing an entry also deletes its marker and decrements the
+  count, and existing-key updates do not increment it.
 - **Lean proofs**: `lean/CanvasCore/Proofs.lean` (imported by
   `CanvasCore.lean`, checked by `lake build`) proves capability provenance for
   `authorize` (`by role` only; `anyone`/actor grant none), declared-asset and
@@ -415,7 +420,10 @@ signatures never satisfy `--trusted-signers`.
   sends; handler params `uint`/`int`/`bool`/`text`/`address`/`bytes`; storage
   maps with `text`/`address` (UTF-8), `bytes` (raw), `u128`/`int` (16-byte LE;
   `int` keys two's complement) or `bool` (one byte) keys and `u128 | asset |
-  int | text | address | bool | bytes | unit` values (no `max_entries`);
+  int | text | address | bool | bytes | unit` values, including bounded maps
+  with `max_entries` (`$bounded_put`/`$bounded_storage_take` plus reserved
+  count/presence keys; unbounded-map code paths and golden WASM stay
+  unchanged);
   signed `int` helpers (`$i128_add`/`sub`/`mul`/`divrem`/`cmp`) check i128
   overflow/underflow/div-by-zero/`MIN op -1`; unit values have tag 0 and only
   support equality; handler typestate (`states`/`initial_state`/`in_state`/
@@ -641,8 +649,8 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   lower only to CoreIR forms the WASM back end
   refuses (e.g. `CallContract`/`TransferValue` queued sends, since
   `baals-wasm-v1` has no send/transfer host function; `AssetMint`,
-  non-`anyone` guards, `max_entries`, unsupported parameter types and
-  decimal keys/values are also refused) fail artifact build with a back-end
+  non-`anyone` guards, unsupported parameter types and decimal keys/values are
+  also refused) fail artifact build with a back-end
   reason. Handler parameters and multiple handlers are supported by the CoreIR
   WASM backend and `ccl compile`; `int`/`unit` values, literals, keys,
   parameters and signed arithmetic are supported too. `core_cli` is not

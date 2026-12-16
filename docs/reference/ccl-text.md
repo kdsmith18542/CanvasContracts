@@ -249,8 +249,11 @@ rule:
 - storage operations need matching `uses` effects: `get`/`take` require
   `read(map)` or `write(map)`, `put` requires `write(map)`, `emit` requires
   `emit(Event)`, `send` requires `send(route)`;
-- bounded maps (`Map<K, V, N>`) enforce `max_entries = N` at run time in both
-  the Rust and Lean interpreters, aborting new-key inserts with `map_full`;
+- bounded maps (`Map<K, V, N>`) enforce `max_entries = N` at run time in the
+  Rust and Lean interpreters (aborting new-key inserts with `map_full`) and in
+  the CoreIR WASM back end (trapping the call atomically) using reserved
+  count/presence keys; existing-key updates at capacity and inserts after
+  `take` frees an entry are allowed;
 - `send ... <- <expr>` needs a linear asset value; `send ... asset
   Asset(<amount>)` needs a declared asset and a non-linear `u128` amount;
   value-less sends only need the `send(route)` effect;
