@@ -21,6 +21,7 @@
         "zustand": "^4.4.0"
     },
     "devDependencies": {
+        "@ethereumjs/block": "10.1.3",
         "@ethereumjs/common": "10.1.3",
         "@ethereumjs/evm": "10.1.3",
         "@ethereumjs/statemanager": "10.1.3",

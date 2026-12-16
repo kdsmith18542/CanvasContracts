@@ -32,17 +32,25 @@ fn harness_available() -> bool {
             .exists()
 }
 
-fn run_evm(source: &str, calls: &[JsonValue], storage_reads: &[JsonValue]) -> Option<JsonValue> {
+fn run_evm_with_options(
+    source: &str,
+    calls: &[JsonValue],
+    storage_reads: &[JsonValue],
+    block: Option<JsonValue>,
+) -> Option<JsonValue> {
     if !harness_available() {
         eprintln!("skipping EVM execution check: frontend npm dependencies are not installed");
         return None;
     }
-    let request = json!({
+    let mut request = json!({
         "source": source,
         "deployCaller": DEPLOYER,
         "calls": calls,
         "storageReads": storage_reads,
     });
+    if let Some(block) = block {
+        request["block"] = block;
+    }
     let mut child = Command::new("node")
         .arg(repo_root().join("frontend/scripts/evm_harness.cjs"))
         .current_dir(repo_root().join("frontend"))
@@ -64,6 +72,10 @@ fn run_evm(source: &str, calls: &[JsonValue], storage_reads: &[JsonValue]) -> Op
         String::from_utf8_lossy(&output.stderr)
     );
     Some(serde_json::from_slice(&output.stdout).expect("harness stdout must be JSON"))
+}
+
+fn run_evm(source: &str, calls: &[JsonValue], storage_reads: &[JsonValue]) -> Option<JsonValue> {
+    run_evm_with_options(source, calls, storage_reads, None)
 }
 
 fn value_json(value: &Value) -> JsonValue {
@@ -908,6 +920,85 @@ fn bounded_scalar_map_zero_value_entry_is_present_and_blocks_new_keys() {
     assert_eq!(evm["storage"][2]["value"], true, "alice presence marker");
     assert_eq!(evm["storage"][3]["value"], false, "bob presence marker");
     assert_eq!(evm["storage"][4]["value"], "1", "scalar map entry count");
+}
+
+fn environment_contract() -> CoreContract {
+    CoreContract::new("Environment")
+        .with_handler(Handler {
+            name: "env_ids".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Addresses".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(0, ExprKind::ContractId),
+                bind(1, ExprKind::CallerAddress),
+                Stmt::Emit {
+                    event: "Addresses".to_string(),
+                    data: vec![Operand::Var(ValueId(0)), Operand::Var(ValueId(1))],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "env_clock".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Now, Effect::Emit("Clock".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                bind(0, ExprKind::BlockHeight),
+                bind(1, ExprKind::Now),
+                Stmt::Emit {
+                    event: "Clock".to_string(),
+                    data: vec![Operand::Var(ValueId(0)), Operand::Var(ValueId(1))],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn contract_id_block_height_and_timestamp_match_evm_header() {
+    let contract = environment_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled.source.contains("address(this)"));
+    let calls = json!([
+        {"name": "env_ids", "args": [], "caller": ALICE},
+        {"name": "env_clock", "args": []},
+    ]);
+    let block = json!({"number": "12345", "timestamp": "1700000000"});
+    let Some(evm) = run_evm_with_options(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        &[],
+        Some(block),
+    ) else {
+        return;
+    };
+    let deployed = evm["deployed"].as_str().unwrap().to_string();
+    let mut interpreter = Interpreter::new(contract);
+    let caller = Caller::anyone()
+        .with_address(ALICE)
+        .with_contract_id(&deployed)
+        .with_block_height(12345)
+        .with_block_timestamp(1_700_000_000);
+    let outcome = interpreter.call("env_ids", &[], &caller).unwrap();
+    assert_eq!(evm["calls"][0]["ok"], true, "{evm}");
+    assert_same_events(&evm["calls"][0], &outcome.events, "env_ids");
+    assert_eq!(
+        evm["calls"][0]["logs"][0]["values"],
+        json!([deployed, ALICE])
+    );
+    let outcome = interpreter.call("env_clock", &[], &caller).unwrap();
+    assert_eq!(evm["calls"][1]["ok"], true, "{evm}");
+    assert_same_events(&evm["calls"][1], &outcome.events, "env_clock");
+    assert_eq!(
+        evm["calls"][1]["logs"][0]["values"],
+        json!(["12345", "1700000000"])
+    );
 }
 
 fn hash_contract() -> CoreContract {

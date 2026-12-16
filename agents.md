@@ -594,7 +594,9 @@ signatures never satisfy `--trusted-signers`.
   present, and bounded `StorageTake` clears the marker/decrements count when a
   present entry reaches zero (including take-zero); take-zero on a missing key
   leaves the count unchanged. Checked arithmetic, comparisons, logic,
-  `CallerAddress`, checked block height/time conversion, `AssetMerge`,
+  `CallerAddress`, `ContractId` (`address(this)`, Solidity `address`), checked
+  block height/time conversion via `_toU128(block.number)` / `_toU128(block.timestamp)`,
+  `AssetMerge`,
   `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
@@ -608,10 +610,10 @@ signatures never satisfy `--trusted-signers`.
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
   yet; non-`anyone` guards, sends,
-  composite types, `Payment`, `ContractId`,
+  composite types, `Payment`,
   `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
-  `@ethereumjs/{evm,common,statemanager,util}@10.1.3` and
+  `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3` and
   `@noble/hashes@2.5.0`;
   `tests/evm_backend_tests.rs` (5 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
@@ -626,10 +628,12 @@ signatures never satisfy `--trusted-signers`.
   SHA-256 of UTF-8/empty/non-ASCII text and empty/arbitrary bytes against
   CoreIR events and known digest vectors, checked u128/i128 add/sub/mul/div/rem
   values + unsigned/signed overflow/underflow/divide-by-zero abort outcomes,
-  all six comparison flags, eager boolean And/Or/Not, and runtime If branches
-  with branch-local events). The harness decodes ABI bool words properly,
-  sign-extends negative int128 arguments to 256-bit ABI words, and is a test
-  oracle only. See
+  all six comparison flags, eager boolean And/Or/Not, runtime If branches
+  with branch-local events, and ContractId/CallerAddress/BlockHeight/Now
+  against explicit EVM block header 12345/1700000000 and deployed address).
+  The harness decodes ABI bool words properly, sign-extends negative int128
+  arguments to 256-bit ABI words, accepts an optional `block` request header
+  built with `@ethereumjs/block`, and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

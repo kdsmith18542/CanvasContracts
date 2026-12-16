@@ -389,9 +389,7 @@ impl Generator {
             ExprKind::Const { value } => literal_code(value),
             ExprKind::Param { index } => Ok((format!("p{index}"), ctx.param_type(*index)?)),
             ExprKind::CallerAddress => Ok(("msg.sender".to_string(), SolType::Address)),
-            ExprKind::ContractId => reject(
-                "ExprKind::ContractId is not supported yet (EVM address/text representation differs)",
-            ),
+            ExprKind::ContractId => Ok(("address(this)".to_string(), SolType::Address)),
             ExprKind::BlockHeight => Ok(("_toU128(block.number)".to_string(), SolType::Uint128)),
             ExprKind::Now => Ok(("_toU128(block.timestamp)".to_string(), SolType::Uint128)),
             ExprKind::Payment => reject(

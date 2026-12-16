@@ -8,6 +8,7 @@ const fs = require('fs');
 const solc = require('solc');
 const { createEVM } = require('@ethereumjs/evm');
 const { Common, Hardfork, Mainnet } = require('@ethereumjs/common');
+const { createBlock } = require('@ethereumjs/block');
 const {
   bytesToHex,
   hexToBytes,
@@ -191,13 +192,14 @@ function toBytes(value) {
   return hexToBytes(value.startsWith('0x') ? value : '0x' + value);
 }
 
-async function runCall(evm, caller, to, data, value = 0n) {
+async function runCall(evm, caller, to, data, value = 0n, block = undefined) {
   const result = await evm.runCall({
     caller,
     to,
     value,
     data,
     gasLimit: GAS,
+    ...(block ? { block } : {}),
   });
   const execResult = result.execResult;
   const failed = execResult.exceptionError !== undefined;
@@ -245,6 +247,18 @@ async function main() {
   const request = JSON.parse(fs.readFileSync(0, 'utf8'));
   const compiled = compile(request.source);
   const common = new Common({ chain: Mainnet, hardfork: Hardfork.Cancun });
+  const block = request.block
+    ? createBlock(
+        {
+          header: {
+            number: BigInt(request.block.number),
+            timestamp: BigInt(request.block.timestamp),
+            gasLimit: GAS,
+          },
+        },
+        { common, skipConsensusFormatValidation: true },
+      )
+    : undefined;
   const evm = await createEVM({ common });
   evm._abi = compiled.abi;
   const deployer = createAddressFromString(request.deployCaller || '0x00000000000000000000000000000000000000ee');
@@ -254,6 +268,7 @@ async function main() {
     caller: deployer,
     data: hexToBytes(compiled.bytecode),
     gasLimit: 10_000_000n,
+    ...(block ? { block } : {}),
   });
   if (deployResult.execResult.exceptionError) {
     throw new Error('deployment failed: ' + deployResult.execResult.exceptionError.error + ' ' + hex(deployResult.execResult.returnValue));
@@ -269,7 +284,7 @@ async function main() {
     const argsHex = encodeArgs(types, call.args || []);
     const caller = createAddressFromString(call.caller || request.deployCaller || '0x00000000000000000000000000000000000000ee');
     const data = toBytes(selectorHex + argsHex);
-    const { output } = await runCall(evm, caller, deployed, data);
+    const { output } = await runCall(evm, caller, deployed, data, 0n, block);
     calls.push({ name: call.name, ...output });
   }
   const storage = [];
