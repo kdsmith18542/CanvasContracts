@@ -581,8 +581,9 @@ signatures never satisfy `--trusted-signers`.
   WASM back end refuses fail with the back-end reason (no silent fallback).
 - **EVM Solidity prototype**: `src/evm/mod.rs`
   (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
-  `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers
-  and `by role <Role>` handlers, no sends, typed contract typestate (declared states indexed into
+  `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
+  `by role <Role>` handlers and `by actor <Actor>` handlers, no sends, typed
+  contract typestate (declared states indexed into
   `uint256 _canvasState`, constructor initial state, `in_state` require,
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
@@ -606,7 +607,10 @@ signatures never satisfy `--trusted-signers`.
   declared and handler guard is exactly `by role <cap>` (onlyRole enforces
   membership; expression lowers to checked uint128 amount, no supply tracking),
   `AssetBurn { asset, cap, value }` under matching `by role <cap>` and declared
-  asset with a uint128 value operand (returns unit), `unit` represented as
+  asset with a uint128 value operand (returns unit), `by actor <Actor>` mapped
+  to dedicated AccessControl roles `keccak256("canvas.actor:<Actor>")` with
+  onlyRole guards and admin grant/revoke/rebind (collision with a declared or
+  used CoreIR role name `canvas.actor:<Actor>` is refused), `unit` represented as
   Solidity `uint8(0)` for literals/binds/event payloads with equality/inequality
   supported (ordering on unit/bool refused), `Payment` as `_toU128(msg.value)`
   with all handlers of a payment-using contract generated `payable` (zero-value
@@ -623,12 +627,12 @@ signatures never satisfy `--trusted-signers`.
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
-  yet; `by actor` guards, sends,
-  composite types, `VerifySignature` are refused with reasons.
+  yet; queued sends, composite types, `VerifySignature` are refused with
+  reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (8 tests) compiles `simple_arithmetic`,
+  `tests/evm_backend_tests.rs` (9 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
   installed, plus refusal tests;
@@ -638,7 +642,10 @@ signatures never satisfy `--trusted-signers`.
   role-guarded mint / uint8 unit-bind source;
   `payment_generates_payable_handlers_and_msg_value_conversion` checks a
   Payment handler emits `external payable` + `_toU128(msg.value)` and a
-  non-payment contract has neither `payable` nor `msg.value`.
+  non-payment contract has neither `payable` nor `msg.value`;
+  `actor_guards_use_dedicated_access_control_roles` checks actor guard import/
+  inheritance/constructor admin/domain-separated onlyRole source and collision
+  refusal with a CoreIR role named `canvas.actor:buyer`.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
@@ -665,7 +672,12 @@ signatures never satisfy `--trusted-signers`.
   further burn, and a CCL Vault executes Payment as msg.value with explicit
   value-bearing calls, zero-value deposits, value sent to the non-reading
   payable balance handler, CoreIR with_payment parity, and final text-keyed
-  escrow amount 126 via keccak256(raw_key . slot)).
+  escrow amount 126 via keccak256(raw_key . slot), and actor guards map to
+  dedicated AccessControl roles: buyer_only fails before grant, deployer grants
+  keccak256("canvas.actor:buyer") to Alice, Alice succeeds matching CoreIR
+  actor binding, Bob fails while CoreIR binding points to Alice, non-admin
+  grant fails without assigning, revoke blocks Alice while anyone stays open,
+  and admin rebinding lets Bob succeed matching CoreIR).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports

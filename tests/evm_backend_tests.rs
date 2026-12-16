@@ -492,6 +492,40 @@ fn payment_generates_payable_handlers_and_msg_value_conversion() {
 }
 
 #[test]
+fn actor_guards_use_dedicated_access_control_roles() {
+    let mut actor_handler = empty_handler("deposit");
+    actor_handler.by = CallerSpec::Actor("buyer".to_string());
+    let compiled =
+        compile_core_to_solidity(&CoreContract::new("ActorGate").with_handler(actor_handler))
+            .unwrap();
+    assert!(compiled
+        .source
+        .contains("import \"@openzeppelin/contracts/access/AccessControl.sol\";"));
+    assert!(compiled
+        .source
+        .contains("contract CanvasActorGate is AccessControl {"));
+    assert!(compiled
+        .source
+        .contains("_grantRole(DEFAULT_ADMIN_ROLE, msg.sender);"));
+    assert!(compiled
+        .source
+        .contains("onlyRole(keccak256(bytes(\"canvas.actor:buyer\")))"));
+
+    let mut actor_handler = empty_handler("deposit");
+    actor_handler.by = CallerSpec::Actor("buyer".to_string());
+    let mut role_handler = empty_handler("mint");
+    role_handler.by = CallerSpec::Role("canvas.actor:buyer".to_string());
+    let colliding = CoreContract::new("Collision")
+        .with_roles(&["canvas.actor:buyer"])
+        .with_handler(actor_handler)
+        .with_handler(role_handler);
+    assert!(compile_core_to_solidity(&colliding)
+        .unwrap_err()
+        .to_string()
+        .contains("rename the actor or the colliding role"));
+}
+
+#[test]
 fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
     let scalar = CoreContract::new("ScalarStorage")
         .with_storage(vec![StorageField {
@@ -504,13 +538,16 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
         .to_string()
         .contains("not a Map"));
 
-    let mut actor_handler = empty_handler("act");
-    actor_handler.by = CallerSpec::Actor("buyer".to_string());
-    let guarded = CoreContract::new("Guarded").with_handler(actor_handler);
-    assert!(compile_core_to_solidity(&guarded)
+    let mut decimal_handler = empty_handler("main");
+    decimal_handler.params = vec![Param {
+        name: "amount".to_string(),
+        ty: CoreType::Decimal { digits: 18 },
+    }];
+    let unsupported = CoreContract::new("Unsupported").with_handler(decimal_handler);
+    assert!(compile_core_to_solidity(&unsupported)
         .unwrap_err()
         .to_string()
-        .contains("by-actor guard"));
+        .contains("Decimal<18>"));
 
     let mut state_handler = empty_handler("open");
     state_handler.in_state = Some("Open".to_string());

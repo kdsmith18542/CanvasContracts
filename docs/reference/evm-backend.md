@@ -37,8 +37,8 @@ local EVM execution harness is a test oracle only.
 
 ## Supported CoreIR subset
 
-- one or more handlers with `by anyone` or `by role <Role>`, and no queued
-  sends;
+- one or more handlers with `by anyone`, `by role <Role>` or `by actor <Actor>`,
+  and no queued sends;
 - `CallerSpec::Role(role)` handlers inherit OpenZeppelin `AccessControl`
   (`contract Canvas... is AccessControl`) and receive an
   `onlyRole(keccak256(bytes("<role>")))` modifier. The generated constructor
@@ -50,6 +50,18 @@ local EVM execution harness is a test oracle only.
   `AccessControl` functions (`hasRole`, `getRoleAdmin`, `grantRole`,
   `revokeRole`, `renounceRole`, `supportsInterface`) are refused when roles
   are used;
+- `CallerSpec::Actor(actor)` handlers map each actor name to a dedicated
+  OpenZeppelin `AccessControl` role with id
+  `keccak256("canvas.actor:<actor>")` and receive an `onlyRole(...)` modifier.
+  The deployer (default admin) grants that role to the intended actor address
+  using `grantRole(keccak256("canvas.actor:<actor>"), addr)`, can revoke it,
+  and can rebind it to another address. Actor roles are domain-separated from
+  CoreIR role ids; if a declared/used role name equals `canvas.actor:<actor>`
+  compilation is refused with a rename reason. Actor-guarded contracts import
+  and inherit `AccessControl` and grant `DEFAULT_ADMIN_ROLE` to the deployer
+  just like role-guarded contracts; CoreIR `Caller.actors` explicit
+  actor-to-address bindings are represented by this membership grant rather
+  than constructor immutables;
 - `ExprKind::AssetMint { asset, cap, amount }` is generated only when the
   handler is guarded by `by role <cap>` and the asset is declared. The inherited
   `onlyRole` modifier enforces role membership on every EVM call; the mint
@@ -130,7 +142,6 @@ local EVM execution harness is a test oracle only.
 
 ## Refused with a reason
 
-- `by actor` guards (actor-to-address resolution is not generated yet);
 - queued sends (`CallContract`/`TransferValue`);
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`);
@@ -141,15 +152,15 @@ local EVM execution harness is a test oracle only.
 ## Storage layout caveat
 
 Generated storage variables are declared directly in the derived contract, not
-under ERC-7201 namespaces. Role-guarded contracts inherit OpenZeppelin
-`AccessControl`, whose base state (its `_roles` mapping) occupies slot 0 before
-generated fields; for example, the CCL Token execution test's `balances` map is
-at slot 1. Treat raw slot numbers as a prototype detail; this is not yet an
-upgrade-safe storage layout.
+under ERC-7201 namespaces. `AccessControl`-guarded contracts (role or actor
+guards) inherit OpenZeppelin `AccessControl`, whose base state (its `_roles`
+mapping) occupies slot 0 before generated fields; for example, the CCL Token
+execution test's `balances` map is at slot 1. Treat raw slot numbers as a
+prototype detail; this is not yet an upgrade-safe storage layout.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` (8 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (9 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
@@ -159,8 +170,8 @@ installed (it is a dev dependency), the test runs `solc` and requires
 successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
 check but still checks the generated source shape. Refusal tests cover
-non-map storage, `by actor` guards, undeclared state references and
-`VerifySignature`;
+non-map storage, unsupported `Decimal` parameter types, undeclared state
+references and `VerifySignature`;
 `asset_mint_requires_matching_role_and_declared_asset` and
 `asset_burn_requires_matching_role_declared_asset_and_unit_bind` cover
 mismatched capability/guard and undeclared-asset refusals plus valid
@@ -168,13 +179,17 @@ role-guarded mint and `uint8` unit-bind source.
 `payment_generates_payable_handlers_and_msg_value_conversion` checks a
 Payment handler emits `external payable` and `_toU128(msg.value)` while a
 contract without Payment has neither `payable` nor `msg.value`.
+`actor_guards_use_dedicated_access_control_roles` checks actor guards import/
+inherit AccessControl, receive the domain-separated actor role modifier,
+grant admin in the constructor, and refuse a CoreIR role name colliding with
+the actor mapping.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (12 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (13 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -244,6 +259,15 @@ the same call sequences with the CoreIR reference `Interpreter`:
   with explicit `with_payment(...)` callers; the amount-map value keyed by
   text `"escrow"` is read at slot 0 using Solidity's
   `keccak256(raw_key . slot)` mapping slot formula and equals 126.
+- actor guards use dedicated OpenZeppelin AccessControl roles: a
+  `by actor buyer` handler fails before grant; the deployer grants
+  `keccak256("canvas.actor:buyer")` to Alice and `hasRole` is true; Alice
+  succeeds matching a CoreIR caller whose actor binding points to Alice; Bob
+  fails while the CoreIR binding points to Alice, and a non-admin grant fails
+  without assigning; after revoking Alice's role the handler fails again while
+  `by anyone` remains open; the admin can rebind the actor role to Bob and
+  Bob then succeeds matching CoreIR's rebinding. The EVM role id matches the
+  precomputed `keccak256("canvas.actor:buyer")`.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -262,8 +286,8 @@ key bytes (the earlier double-hash for dynamic keys was fixed after the Vault
 payment test exposed it).
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, `by actor` guards, queued sends, signature parity, broader
-edge-case execution vectors (including richer unit usage),
+deployment path, queued sends, signature parity, broader edge-case execution
+vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

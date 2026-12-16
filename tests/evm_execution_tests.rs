@@ -1210,6 +1210,143 @@ fn role_guards_match_access_control_membership_and_admin() {
 }
 
 #[test]
+fn actor_guards_map_to_dedicated_access_control_roles() {
+    const ACTOR_ROLE: &str = "0xe780941ef12e6bdde6267f22407d0cc9eaa1fc602bc589fce373c9b5be0e39ef";
+    const ACTOR_CCL: &str = r#"
+contract ActorGate {
+  handler buyer_only()
+    by actor buyer
+    uses emit(Buyer)
+  {
+    emit Buyer(sender)
+  }
+
+  handler anyone()
+    by anyone
+    uses emit(Open)
+  {
+    emit Open(sender)
+  }
+}
+"#;
+    let contract = parse_contract(ACTOR_CCL).expect("actor CCL must parse");
+    let core = contract.to_core().expect("actor CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled
+        .source
+        .contains("import \"@openzeppelin/contracts/access/AccessControl.sol\";"));
+    assert!(compiled
+        .source
+        .contains("contract CanvasActorGate is AccessControl {"));
+    assert!(compiled
+        .source
+        .contains("_grantRole(DEFAULT_ADMIN_ROLE, msg.sender);"));
+    assert!(compiled
+        .source
+        .contains("onlyRole(keccak256(bytes(\"canvas.actor:buyer\")))"));
+    let calls = json!([
+        {"name": "buyer_only", "args": [], "caller": ALICE},
+        {"name": "grantRole", "args": [ACTOR_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "hasRole", "args": [ACTOR_ROLE, ALICE]},
+        {"name": "buyer_only", "args": [], "caller": ALICE},
+        {"name": "buyer_only", "args": [], "caller": BOB},
+        {"name": "anyone", "args": [], "caller": BOB},
+        {"name": "grantRole", "args": [ACTOR_ROLE, BOB], "caller": ALICE},
+        {"name": "hasRole", "args": [ACTOR_ROLE, BOB]},
+        {"name": "revokeRole", "args": [ACTOR_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "buyer_only", "args": [], "caller": ALICE},
+        {"name": "anyone", "args": [], "caller": ALICE},
+        {"name": "grantRole", "args": [ACTOR_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "buyer_only", "args": [], "caller": BOB},
+    ]);
+    let Some(evm) = run_evm(&compiled.source, calls.as_array().unwrap(), &[]) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(core);
+    let no_mapping = |address: &str| Caller::anyone().with_address(address);
+    let mapped = |address: &str, expected: &str| {
+        let mut caller = Caller::anyone().with_address(address);
+        caller
+            .actors
+            .insert("buyer".to_string(), expected.to_string());
+        caller
+    };
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "buyer_only",
+        &[],
+        &no_mapping(ALICE),
+        "actor guard before grant",
+    );
+    for index in [1usize, 8, 11] {
+        assert_eq!(evm["calls"][index]["ok"], true, "admin call {index}: {evm}");
+    }
+    assert_eq!(
+        evm["calls"][2]["returnValue"],
+        format!("0x{}1", "0".repeat(63)),
+        "actor role grant is visible through hasRole"
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][3],
+        "buyer_only",
+        &[],
+        &mapped(ALICE, ALICE),
+        "buyer is alice",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "buyer_only",
+        &[],
+        &mapped(BOB, ALICE),
+        "bob is not the mapped buyer",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "anyone",
+        &[],
+        &no_mapping(BOB),
+        "anyone remains open",
+    );
+    assert_eq!(
+        evm["calls"][6]["ok"], false,
+        "non-admin cannot grant actor role"
+    );
+    assert_eq!(
+        evm["calls"][7]["returnValue"],
+        format!("0x{}", "0".repeat(64)),
+        "failed actor grant must not assign the role"
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][9],
+        "buyer_only",
+        &[],
+        &no_mapping(ALICE),
+        "actor role after revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][10],
+        "anyone",
+        &[],
+        &no_mapping(ALICE),
+        "anyone after revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][12],
+        "buyer_only",
+        &[],
+        &mapped(BOB, BOB),
+        "admin can rebind actor role to bob",
+    );
+}
+
+#[test]
 fn ccl_token_role_mint_and_transfer_execute_on_evm() {
     const MINTER_ROLE: &str = "0x6e58ad548d72b425ea94c15f453bf26caddb061d82b2551db7fdd3cefe0e9940";
     const TOKEN_CCL: &str = r#"
