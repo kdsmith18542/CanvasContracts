@@ -635,6 +635,29 @@ canvas-contracts ccl prove --input contract.ccl [--json]
 | `-i, --input <FILE>` | Input CCL file |
 | `--json` | Emit a `canvas.ccl-spec.v1` JSON report on stdout |
 
+### `evm compile`
+
+Lower a visual graph JSON file (or CCL text with `--ccl`) to CoreIR and emit
+prototype Solidity source for the conservative EVM subset described in
+[EVM / Solidity back end](evm-backend.md). Graph inputs are
+validated and lowered first; unsupported lowering or Solidity generation is
+refused without writing `--out`. `--json` emits
+`canvas.evm-compile-report.v1` with contract/handler names, graph/CoreIR/CCL
+hashes, backend schema, pragma, output path, source byte count and a
+`sha256:`-prefixed Solidity source hash.
+
+```bash
+canvas-contracts evm compile --input tests/fixtures/storage_rw.json --out StorageRW.sol --json
+canvas-contracts evm compile --input contract.ccl --ccl --out Contract.sol
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON, or CCL text when `--ccl` is given |
+| `-o, --out <FILE>` | Output Solidity source file |
+| `--ccl` | Interpret the input as CCL text instead of graph JSON |
+| `--json` | Emit a `canvas.evm-compile-report.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the

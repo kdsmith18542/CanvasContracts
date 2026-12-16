@@ -2,6 +2,17 @@
 
 `src/evm/mod.rs` contains the first conservative CoreIR → Solidity translation:
 
+```bash
+canvas-contracts evm compile --input storage_rw.json --out StorageRW.sol --json
+canvas-contracts evm compile --input contract.ccl --ccl --out Contract.sol
+```
+
+Graph input is lowered with `graph_lowering::lower_graph` first; `--ccl` parses
+and lowers CCL text to CoreIR. Refusals return a non-zero exit and do not write
+the output file. `--json` emits `canvas.evm-compile-report.v1` with contract/
+handler names, CoreIR/graph/CCL hashes, the backend schema, pragma, output
+path, source size and `sha256:`-prefixed Solidity hash.
+
 ```rust
 let lowered = canvas_contracts::core::graph_lowering::lower_graph(&graph)?;
 let compiled = canvas_contracts::evm::compile_core_to_solidity(&lowered.contract)?;
@@ -13,10 +24,11 @@ the sanitized `contract_name` and the generated Solidity `source`. Generated
 files start with `pragma solidity ^0.8.30;`. The integration test toolchain pins
 the npm `solc` package to `0.8.30` (`frontend/package.json` dev dependency).
 
-This is a prototype, not yet a production deployment target. It is a library
-API only for now: there is no EVM CLI subcommand, artifact bundle emission,
-Tauri command, deployment path, OpenZeppelin/ERC-7201 layout, proxy/UUPS
-wrapper or EVM runtime differential harness.
+This is a prototype, not yet a production deployment target. It is available
+through the library API and the `evm compile` CLI command, but there is no
+artifact bundle emission, Tauri command, deployment path,
+OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or EVM runtime differential
+harness.
 
 ## Supported CoreIR subset
 
@@ -70,8 +82,13 @@ Without the npm install, the test prints a skip message for the semantic compile
 check but still checks the generated source shape. Refusal tests cover bounded
 maps, role guards, typestate and `Payment`.
 
+`tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
+(JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
+amount-map take/publish Solidity), and a refusal case proving no output is
+written for an unsupported contract.
+
 Remaining EVM work is substantial: an EVM execution/differential harness
-(same inputs/outcomes as the reference interpreter), CLI/artifact/Tauri
+(same inputs/outcomes as the reference interpreter), artifact/Tauri
 integration, access control and account/capability modeling, typestate and
 bounded-map storage, hash/signature/environment parity, OpenZeppelin and
 upgradeable storage layout, and audit/native-tool integration (solc is only

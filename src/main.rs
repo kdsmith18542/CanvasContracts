@@ -26,6 +26,7 @@ use canvas_contracts::{
     compiler::{Compiler, GraphExecutor},
     config::{Config, ConfigManager},
     core::{
+        graph_lowering::lower_graph,
         lean_checker::{locate_core_cli, run_lean_checker},
         schema::check_schema_compatibility,
         wasm_backend::compile_core_contract,
@@ -36,6 +37,7 @@ use canvas_contracts::{
         RolloutReceipt, RolloutSlot, RolloutState, StagedRollout,
     },
     error::{CanvasError, CanvasResult},
+    evm::{compile_core_to_solidity, EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA},
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
@@ -211,6 +213,12 @@ enum Commands {
         action: CclCommands,
     },
 
+    /// Compile a graph or CCL contract to prototype EVM Solidity source
+    Evm {
+        #[command(subcommand)]
+        action: EvmCommands,
+    },
+
     /// Create, sign, verify and inspect signed release manifests
     Release {
         #[command(subcommand)]
@@ -227,6 +235,25 @@ enum Commands {
     Monitor {
         #[command(subcommand)]
         action: MonitorCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvmCommands {
+    /// Lower a graph or CCL contract and write prototype Solidity source
+    Compile {
+        /// Input file: canvas graph JSON by default, or CCL text with --ccl
+        #[arg(short, long)]
+        input: String,
+        /// Output Solidity source file
+        #[arg(short, long)]
+        out: String,
+        /// Interpret the input as CCL text instead of a graph JSON file
+        #[arg(long, default_value_t = false)]
+        ccl: bool,
+        /// Emit a JSON report (hashes, contract name, source size) on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -951,6 +978,15 @@ fn main() -> CanvasResult<()> {
             }
         },
 
+        Some(Commands::Evm { action }) => match action {
+            EvmCommands::Compile {
+                input,
+                out,
+                ccl,
+                json,
+            } => evm_compile(input, out, *ccl, *json, &config_manager)?,
+        },
+
         Some(Commands::Release { action }) => match action {
             ReleaseCommands::Manifest {
                 version,
@@ -1199,6 +1235,83 @@ fn ccl_compile(
         if lean_checked {
             info!("Lean CoreIR checker: accepted");
         }
+    }
+    Ok(())
+}
+
+fn evm_compile(
+    input: &str,
+    out: &str,
+    ccl: bool,
+    json: bool,
+    config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+    let mut graph_hash: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+    let mut ccl_text_hash: Option<String> = None;
+    let core = if ccl {
+        let contract = parse_contract(&content)
+            .map_err(|error| CanvasError::Validation(format!("CCL parse failed: {error}")))?;
+        ccl_text_hash = Some(contract.text_hash());
+        contract
+            .to_core()
+            .map_err(|error| CanvasError::Validation(format!("CCL lowering failed: {error}")))?
+    } else {
+        let graph: VisualGraph =
+            serde_json::from_str(&content).map_err(CanvasError::Serialization)?;
+        let compiler = Compiler::new(config_manager.config())?;
+        let validation = compiler.validator()?.validate(&graph)?;
+        if !validation.is_valid {
+            return Err(CanvasError::Validation(format!(
+                "Graph validation failed with {} error(s): {}",
+                validation.errors.len(),
+                validation.errors.join("; ")
+            )));
+        }
+        graph_hash = Some(canonical_graph_hash(&graph)?);
+        let lowered = lower_graph(&graph)
+            .map_err(|error| CanvasError::Validation(format!("Graph lowering failed: {error}")))?;
+        notes = lowered.notes;
+        lowered.contract
+    };
+    let core_ir_hash = core
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("CoreIR hashing failed: {error}")))?;
+    let compiled = compile_core_to_solidity(&core)?;
+    let solidity_hash = hash_bytes_prefixed(compiled.source.as_bytes());
+    std::fs::write(out, &compiled.source).map_err(CanvasError::Io)?;
+    if json {
+        let handlers: Vec<&str> = core
+            .handlers
+            .iter()
+            .map(|handler| handler.name.as_str())
+            .collect();
+        let report = serde_json::json!({
+            "schema": "canvas.evm-compile-report.v1",
+            "backend_schema": EVM_BACKEND_SCHEMA,
+            "input_kind": if ccl { "ccl" } else { "graph" },
+            "contract": core.name,
+            "contract_name": compiled.contract_name,
+            "handlers": handlers,
+            "solidity_pragma": SOLIDITY_PRAGMA,
+            "solidity_path": out,
+            "solidity_size_bytes": compiled.source.len(),
+            "solidity_sha256": solidity_hash,
+            "core_ir_hash": core_ir_hash,
+            "graph_hash": graph_hash,
+            "ccl_text_hash": ccl_text_hash,
+            "lowering_notes": notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!(
+            "Compiled EVM Solidity contract '{}' to {}",
+            compiled.contract_name, out
+        );
+        info!("CoreIR hash: {}", core_ir_hash);
+        info!("Solidity hash: {}", solidity_hash);
+        info!("Solidity size: {} bytes", compiled.source.len());
     }
     Ok(())
 }

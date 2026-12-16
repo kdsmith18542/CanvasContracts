@@ -587,8 +587,12 @@ signatures never satisfy `--trusted-signers`.
   scalar maps overwrite), checked arithmetic, comparisons, logic,
   `CallerAddress`, checked block height/time conversion, `AssetMerge`,
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
-  codegen and run-time `If`. It is library-only (no CLI/artifact/Tauri or EVM
-  runtime differential harness yet); non-`anyone` guards, sends, typestate,
+  codegen and run-time `If`. It is available from the library and
+  `canvas-contracts evm compile --input <graph.json|file.ccl> --out <file.sol>
+  [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
+  lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
+  output). No artifact/Tauri or EVM runtime differential harness yet;
+  non-`anyone` guards, sends, typestate,
   bounded maps, composite types, `Payment`, `ContractId`, `HashSha256`,
   `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependency `solc@0.8.30`;
