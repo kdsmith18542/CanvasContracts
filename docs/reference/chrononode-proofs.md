@@ -92,8 +92,15 @@ verifier/ELF.
   client. `GraphExecutor::with_chrononode_client` attaches one; CLI
   `simulate --graph` attaches `[chrononode] api_url` / `CANVAS_CHRONONODE_URL`
   when it is a non-mock URL. Without a client they fail closed.
-- Resurgence nodes are deterministic and input-driven; missing inputs or
-  invalid windows/ranges return errors instead of fabricated scores.
+- Network/external Resurgence nodes (`CheckTokenAge`,
+  `CheckTokenActivityWindow`, `CheckLiquidityDormancy`,
+  `CheckGovernanceDormancy`) are deterministic and input-driven; missing
+  inputs or invalid windows/ranges return errors instead of fabricated scores.
+  The local Resurgence nodes keep their documented defaults matching CoreIR
+  lowering (`CalculateDormancyScore` 80/70/60 with fixed 4/3/3 weights;
+  `NormalizeDeadCoinRisk` default 50; `EmitDormancyOracleResult` default token
+  `0x0` with empty event payload). `GenerateDormancyProof` builds the canonical
+  manifest with defaults (`0x0`, 50, empty evidence) when inputs are absent.
 - `tests/chrononode_integration.rs` is ignored by default and runs against a
   live ChronoNode when `CANVAS_CHRONONODE_URL` is set (chain discovery, block
   by height/hash/range, proof envelope unwrap + verify round-trip, tx/event and

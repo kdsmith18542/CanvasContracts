@@ -193,8 +193,11 @@ signatures never satisfy `--trusted-signers`.
   non-mock URL is configured) and fail closed otherwise. `VerifyChronoProof`
   and `VerifyArchiveRange` verify proofs locally with `proof.rs` (leaf hash,
   Merkle path, optional checkpoint ed25519 signature over the root; `data`
-  must match the block hash). Resurgence nodes are input-driven; missing
-  inputs or invalid ranges error instead of returning hard-coded defaults.
+  must match the block hash). Network/external Resurgence nodes are
+  input-driven (missing inputs or invalid ranges error instead of fabricated
+  defaults); the local Resurgence nodes keep their CoreIR-lowering-compatible
+  defaults (80/70/60 with fixed 4/3/3 weights; default `raw_score` 50; default
+  token `0x0` and empty `DormancyOracleResult` payload).
 - **BaaLS env host parity**: the local `WasmRuntime` links
   `env.baals_get_input_data` (CLI `--input`: strings as UTF-8, other JSON as
   compact JSON, `null` as empty), `env.baals_memory_grow`, and fail-closed

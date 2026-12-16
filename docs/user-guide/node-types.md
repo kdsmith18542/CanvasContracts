@@ -15,9 +15,14 @@ client is configured; they never fabricate block or checkpoint data.
 `VerifyChronoProof` verifies the `chrononode-proof-v1` leaf hash, Merkle path
 and optional checkpoint signature locally, and requires `data` to match the
 proof's block hash. `VerifyArchiveRange` verifies proofs covering every height
-in `from_height..=to_height` (max 1000 blocks). Resurgence nodes are
-input-driven (no hard-coded scores): missing inputs or invalid ranges error
-instead of returning a default.
+in `from_height..=to_height` (max 1000 blocks). Network/external Resurgence
+nodes (`CheckTokenAge`, `CheckTokenActivityWindow`, `CheckLiquidityDormancy`,
+`CheckGovernanceDormancy`) are input-driven: missing inputs or invalid ranges
+error instead of returning fabricated defaults. The local Resurgence nodes keep
+their documented defaults so GraphExecutor and CoreIR lowering stay in
+lockstep (`CalculateDormancyScore`: 80/70/60 with fixed 4/3/3 weights;
+`NormalizeDeadCoinRisk`: `raw_score` default 50; `EmitDormancyOracleResult`:
+default token `0x0` with an empty `DormancyOracleResult` payload).
 
 Byte-typed values (`VerifySignature` inputs, `DecodeProof` string outputs) are
 passed as `(ptr << 32) | len` descriptors into linear memory; string/hex
