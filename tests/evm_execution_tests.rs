@@ -910,6 +910,114 @@ fn bounded_scalar_map_zero_value_entry_is_present_and_blocks_new_keys() {
     assert_eq!(evm["storage"][4]["value"], "1", "scalar map entry count");
 }
 
+fn hash_contract() -> CoreContract {
+    CoreContract::new("Hashes")
+        .with_handler(Handler {
+            name: "hash_text".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Digest".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "value".to_string(),
+                ty: CoreType::Text,
+            }],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::HashSha256 {
+                        input: Operand::Param(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Digest".to_string(),
+                    data: vec![Operand::Var(ValueId(0))],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "hash_bytes".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Digest".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "value".to_string(),
+                ty: CoreType::Bytes,
+            }],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::HashSha256 {
+                        input: Operand::Param(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Digest".to_string(),
+                    data: vec![Operand::Var(ValueId(0))],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn hash_sha256_text_and_bytes_match_coreir_and_evm_precompile() {
+    let contract = hash_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled
+        .source
+        .contains("_canvasSha256(bytes memory data) internal pure returns (bytes memory)"));
+    let calls = json!([
+        {"name": "hash_text", "args": ["hello"]},
+        {"name": "hash_text", "args": [""]},
+        {"name": "hash_text", "args": ["héllo ✓"]},
+        {"name": "hash_bytes", "args": ["0x68656c6c6f"]},
+        {"name": "hash_bytes", "args": ["0x"]},
+        {"name": "hash_bytes", "args": ["0x000102ff"]},
+    ]);
+    let Some(evm) = run_evm(&compiled.source, calls.as_array().unwrap(), &[]) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(contract);
+    let text = ["hello", "", "héllo ✓"];
+    for (index, value) in text.iter().enumerate() {
+        check_call(
+            &mut interpreter,
+            &evm,
+            index,
+            "hash_text",
+            &[Value::Text(value.to_string())],
+            DEPLOYER,
+            "hash_text",
+        );
+    }
+    let raw = ["68656c6c6f", "", "000102ff"];
+    for (index, value) in raw.iter().enumerate() {
+        let bytes = hex::decode(value).unwrap();
+        check_call(
+            &mut interpreter,
+            &evm,
+            index + 3,
+            "hash_bytes",
+            &[Value::Bytes(bytes)],
+            DEPLOYER,
+            "hash_bytes",
+        );
+    }
+    assert_eq!(
+        evm["calls"][0]["logs"][0]["values"][0],
+        "0x2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "EVM sha256 precompile must hash UTF-8 text"
+    );
+    let empty = "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert_eq!(evm["calls"][1]["logs"][0]["values"][0], empty);
+    assert_eq!(evm["calls"][4]["logs"][0]["values"][0], empty);
+}
+
 fn gate_contract() -> CoreContract {
     let mut contract = CoreContract::new("Gate")
         .with_states(&["Open", "Closed"])

@@ -72,6 +72,12 @@ local EVM execution harness is a test oracle only.
   `BlockHeight`/`Now` via a checked `_toU128` conversion, `AssetMerge` as
   checked addition, `StorageGet`/`StorageTake`/`PutStorage`, events `Emit`,
   `Revert`, bindings and run-time `If`;
+- `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
+  `bytes` operands: generated code calls the helper `_canvasSha256(bytes
+  memory)` which runs the EVM `sha256` precompile and returns a 32-byte
+  `bytes` value (`abi.encodePacked(sha256(data))`). `address` operands are
+  refused because CoreIR hashes the address's hex text and no address-to-hex
+  conversion helper is generated yet;
 - `Stmt::Emit` becomes a Solidity event declaration using the same event name
   and operand types (the same event name must have one consistent signature).
   Events are declared even when the emit is inside a branch;
@@ -87,9 +93,8 @@ local EVM execution harness is a test oracle only.
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`, `unit`);
 - `Payment` (payable value handling), `ContractId` (EVM address/text
-  representation differs), `HashSha256` (bytes/string conversion pending),
-  `VerifySignature` (no Ed25519 EVM precompile), `AssetMint`/`AssetBurn`
-  (capability mapping pending);
+  representation differs), `VerifySignature` (no Ed25519 EVM precompile),
+  `AssetMint`/`AssetBurn` (capability mapping pending);
 - Solidity reserved words or invalid identifiers for handlers/events/storage
   suffixes; contract names are sanitized with a `Canvas` prefix.
 
@@ -112,7 +117,7 @@ non-map storage, role guards, undeclared state references and `Payment`.
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (5 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (6 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -135,7 +140,11 @@ the same call sequences with the CoreIR reference `Interpreter`:
   zero-valued entry on take-zero, rejects an overdraw atomically, and matches
   final balances, presence markers and entry count; a one-entry bounded scalar
   map distinguishes a stored `false` from a missing key and allows overwriting
-  while full.
+  while full;
+- SHA-256 hashing of UTF-8 text (including empty and non-ASCII text) and raw
+  bytes (including empty and arbitrary byte sequences) through the EVM
+  `sha256` precompile emits digests matching CoreIR events and known SHA-256
+  vectors.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -143,7 +152,7 @@ source-shape tests still run.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
 deployment path, access control and account/capability modeling,
-hash/signature/environment parity, broader arithmetic/logic/branching
+signature/environment parity, broader arithmetic/logic/branching
 execution-parity vectors, OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

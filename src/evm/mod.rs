@@ -466,9 +466,20 @@ impl Generator {
                 }
                 Ok((format!("(!{code})"), SolType::Bool))
             }
-            ExprKind::HashSha256 { .. } => reject(
-                "ExprKind::HashSha256 is not supported yet (EVM bytes/string conversion is pending)",
-            ),
+            ExprKind::HashSha256 { input } => {
+                let (input_code, input_ty) = ctx.operand(input)?;
+                let data = match input_ty {
+                    SolType::String => format!("abi.encodePacked({input_code})"),
+                    SolType::Bytes => input_code,
+                    other => {
+                        return reject(format!(
+                            "HashSha256 accepts text or bytes input, found {} (address-to-hex text conversion is not generated)",
+                            other.base()
+                        ))
+                    }
+                };
+                Ok((format!("_canvasSha256({data})"), SolType::Bytes))
+            }
             ExprKind::VerifySignature { .. } => reject(
                 "ExprKind::VerifySignature is not supported yet (Ed25519 has no EVM precompile)",
             ),
@@ -733,6 +744,7 @@ fn infer_expr_type(
         ExprKind::Param { index } => ctx.param_type(*index),
         ExprKind::CallerAddress => Ok(SolType::Address),
         ExprKind::BlockHeight | ExprKind::Now => Ok(SolType::Uint128),
+        ExprKind::HashSha256 { .. } => Ok(SolType::Bytes),
         ExprKind::CheckedBinOp { left, right, .. } | ExprKind::AssetMerge { left, right, .. } => {
             let left = infer_operand_type(ctx, left)?;
             let right = infer_operand_type(ctx, right)?;
@@ -765,7 +777,6 @@ fn infer_expr_type(
         }
         ExprKind::ContractId
         | ExprKind::Payment
-        | ExprKind::HashSha256 { .. }
         | ExprKind::VerifySignature { .. }
         | ExprKind::AssetMint { .. }
         | ExprKind::AssetBurn { .. } => {
@@ -916,6 +927,9 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     source.push_str(&functions);
     source.push_str(
         "\n    function _toU128(uint256 value) internal pure returns (uint128) {\n        require(value <= type(uint128).max, \"u128 overflow\");\n        return uint128(value);\n    }\n",
+    );
+    source.push_str(
+        "\n    function _canvasSha256(bytes memory data) internal pure returns (bytes memory) {\n        return abi.encodePacked(sha256(data));\n    }\n",
     );
     source.push_str("}\n");
     Ok(EvmCompilation {

@@ -595,6 +595,9 @@ signatures never satisfy `--trusted-signers`.
   present entry reaches zero (including take-zero); take-zero on a missing key
   leaves the count unchanged. Checked arithmetic, comparisons, logic,
   `CallerAddress`, checked block height/time conversion, `AssetMerge`,
+  `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
+  calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
+  operands refused until CoreIR's hex-text hashing is mirrored),
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
   codegen and run-time `If`. `StorageTake` checks affordability, subtracts
   the requested amount, reverts `"insufficient balance"` if short, and binds
@@ -605,7 +608,7 @@ signatures never satisfy `--trusted-signers`.
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
   yet; non-`anyone` guards, sends,
-  composite types, `Payment`, `ContractId`, `HashSha256`,
+  composite types, `Payment`, `ContractId`,
   `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util}@10.1.3` and
@@ -619,7 +622,9 @@ signatures never satisfy `--trusted-signers`.
   events, storage slots, revert reasons/atomicity and typestate with the
   CoreIR interpreter (fixtures, token transfer + insufficient balance, gate
   guards/transitions/SetState, bounded amount map capacity/updates/free-after-
-  take/zero entries, bounded scalar zero-value entries and updates while full).
+  take/zero entries, bounded scalar zero-value entries and updates while full,
+  SHA-256 of UTF-8/empty/non-ASCII text and empty/arbitrary bytes against
+  CoreIR events and known digest vectors).
   The harness decodes ABI bool words properly and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
