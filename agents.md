@@ -581,8 +581,8 @@ signatures never satisfy `--trusted-signers`.
   WASM back end refuses fail with the back-end reason (no silent fallback).
 - **EVM Solidity prototype**: `src/evm/mod.rs`
   (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
-  `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
-  no sends, typed contract typestate (declared states indexed into
+  `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers
+  and `by role <Role>` handlers, no sends, typed contract typestate (declared states indexed into
   `uint256 _canvasState`, constructor initial state, `in_state` require,
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
@@ -596,7 +596,12 @@ signatures never satisfy `--trusted-signers`.
   leaves the count unchanged. Checked arithmetic, comparisons, logic,
   `CallerAddress`, `ContractId` (`address(this)`, Solidity `address`), checked
   block height/time conversion via `_toU128(block.number)` / `_toU128(block.timestamp)`,
-  `AssetMerge`,
+  `AssetMerge`, role guards via OpenZeppelin `AccessControl`
+  (`contract Canvas... is AccessControl`, handler modifier
+  `onlyRole(keccak256(bytes("<role>")))`, constructor grants
+  `DEFAULT_ADMIN_ROLE` to deployer `msg.sender`; admin uses inherited
+  `grantRole`/`revokeRole`/`hasRole`; role id is keccak256 of UTF-8 role name;
+  inherited AccessControl function names are refused as handler names),
   `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
@@ -609,12 +614,12 @@ signatures never satisfy `--trusted-signers`.
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
-  yet; non-`anyone` guards, sends,
-  composite types, `Payment`,
-  `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
+  yet; `by actor` guards, sends,
+  composite types, `Payment`, `VerifySignature`, capability-gated
+  `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
-  `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3` and
-  `@noble/hashes@2.5.0`;
+  `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
+  `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
   `tests/evm_backend_tests.rs` (5 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
@@ -629,11 +634,16 @@ signatures never satisfy `--trusted-signers`.
   CoreIR events and known digest vectors, checked u128/i128 add/sub/mul/div/rem
   values + unsigned/signed overflow/underflow/divide-by-zero abort outcomes,
   all six comparison flags, eager boolean And/Or/Not, runtime If branches
-  with branch-local events, and ContractId/CallerAddress/BlockHeight/Now
-  against explicit EVM block header 12345/1700000000 and deployed address).
+  with branch-local events, ContractId/CallerAddress/BlockHeight/Now against
+  explicit EVM block header 12345/1700000000 and deployed address, and role
+  guards: unauthenticated calls fail, deployer admin grantRole/revokeRole and
+  hasRole, granting roles matches CoreIR callers, revoking Minter blocks that
+  handler while Guardian remains, non-admin grant fails without assigning,
+  anyone stays open, and role ids match OpenZeppelin RoleGranted hashes).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
-  built with `@ethereumjs/block`, and is a test oracle only. See
+  built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
+  bytes32 ABI args and indexed event topics, and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

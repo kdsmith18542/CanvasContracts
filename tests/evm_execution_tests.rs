@@ -117,17 +117,15 @@ fn expected_revert_reason(abort: &AbortReason) -> Option<String> {
     }
 }
 
-fn run_transfer_call(
+fn compare_call_outcome(
     interpreter: &mut Interpreter,
-    evm_result: &JsonValue,
+    evm_call: &JsonValue,
     name: &str,
     args: &[Value],
-    caller_address: &str,
+    caller: &Caller,
     label: &str,
 ) {
-    let caller = Caller::anyone().with_address(caller_address);
-    let outcome = interpreter.call(name, args, &caller);
-    let evm_call = &evm_result["calls"][evm_result["calls"].as_array().unwrap().len() - 1];
+    let outcome = interpreter.call(name, args, caller);
     assert_eq!(evm_call["name"], name, "{label}");
     match outcome {
         Ok(outcome) => {
@@ -153,6 +151,19 @@ fn run_transfer_call(
             );
         }
     }
+}
+
+fn run_transfer_call(
+    interpreter: &mut Interpreter,
+    evm_result: &JsonValue,
+    name: &str,
+    args: &[Value],
+    caller_address: &str,
+    label: &str,
+) {
+    let caller = Caller::anyone().with_address(caller_address);
+    let evm_call = &evm_result["calls"][evm_result["calls"].as_array().unwrap().len() - 1];
+    compare_call_outcome(interpreter, evm_call, name, args, &caller, label);
 }
 
 fn check_call(
@@ -998,6 +1009,200 @@ fn contract_id_block_height_and_timestamp_match_evm_header() {
     assert_eq!(
         evm["calls"][1]["logs"][0]["values"],
         json!(["12345", "1700000000"])
+    );
+}
+
+fn role_contract() -> CoreContract {
+    CoreContract::new("RoleGate")
+        .with_roles(&["Minter", "Guardian"])
+        .with_handler(Handler {
+            name: "minter_only".to_string(),
+            by: CallerSpec::Role("Minter".to_string()),
+            uses: vec![Effect::Emit("Mined".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "amount".to_string(),
+                ty: CoreType::UInt { bits: 128 },
+            }],
+            body: vec![Stmt::Emit {
+                event: "Mined".to_string(),
+                data: vec![Operand::Param(0)],
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "guardian_only".to_string(),
+            by: CallerSpec::Role("Guardian".to_string()),
+            uses: vec![Effect::Emit("Guarded".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![Stmt::Emit {
+                event: "Guarded".to_string(),
+                data: vec![],
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "anyone".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Emit("Pong".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![Stmt::Emit {
+                event: "Pong".to_string(),
+                data: vec![],
+            }],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn role_guards_match_access_control_membership_and_admin() {
+    const MINTER_ROLE: &str = "0x6e58ad548d72b425ea94c15f453bf26caddb061d82b2551db7fdd3cefe0e9940";
+    const GUARDIAN_ROLE: &str =
+        "0x424560fc12b0242dae8bb63e27dad69d2589059728e8daf9b2ff8557998f3402";
+    let contract = role_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled
+        .source
+        .contains("import \"@openzeppelin/contracts/access/AccessControl.sol\";"));
+    assert!(compiled
+        .source
+        .contains("contract CanvasRoleGate is AccessControl {"));
+    assert!(compiled
+        .source
+        .contains("_grantRole(DEFAULT_ADMIN_ROLE, msg.sender);"));
+    assert!(compiled
+        .source
+        .contains("onlyRole(keccak256(bytes(\"Minter\")))"));
+    assert!(compiled
+        .source
+        .contains("onlyRole(keccak256(bytes(\"Guardian\")))"));
+    let calls = json!([
+        {"name": "minter_only", "args": ["5"], "caller": ALICE},
+        {"name": "guardian_only", "args": [], "caller": ALICE},
+        {"name": "grantRole", "args": [MINTER_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "hasRole", "args": [MINTER_ROLE, ALICE]},
+        {"name": "minter_only", "args": ["5"], "caller": ALICE},
+        {"name": "guardian_only", "args": [], "caller": ALICE},
+        {"name": "grantRole", "args": [GUARDIAN_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "guardian_only", "args": [], "caller": ALICE},
+        {"name": "revokeRole", "args": [MINTER_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "minter_only", "args": ["5"], "caller": ALICE},
+        {"name": "guardian_only", "args": [], "caller": ALICE},
+        {"name": "anyone", "args": [], "caller": ALICE},
+        {"name": "grantRole", "args": [GUARDIAN_ROLE, BOB], "caller": ALICE},
+        {"name": "hasRole", "args": [GUARDIAN_ROLE, BOB]},
+        {"name": "revokeRole", "args": [GUARDIAN_ROLE, ALICE], "caller": DEPLOYER},
+        {"name": "guardian_only", "args": [], "caller": ALICE},
+    ]);
+    let Some(evm) = run_evm(&compiled.source, calls.as_array().unwrap(), &[]) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(contract);
+    let caller = |roles: &[&str]| {
+        let mut caller = Caller::anyone().with_address(ALICE);
+        for role in roles {
+            caller = caller.with_role(role);
+        }
+        caller
+    };
+    let none = caller(&[]);
+    let minter = caller(&["Minter"]);
+    let guardian = caller(&["Guardian"]);
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "minter_only",
+        &[Value::UInt(5)],
+        &none,
+        "minter before grant",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][1],
+        "guardian_only",
+        &[],
+        &none,
+        "guardian before grant",
+    );
+    for index in [2usize, 6, 8, 14] {
+        assert_eq!(evm["calls"][index]["ok"], true, "admin call {index}: {evm}");
+    }
+    assert_eq!(evm["calls"][2]["logs"][0]["name"], "RoleGranted");
+    assert_eq!(
+        evm["calls"][2]["logs"][0]["values"][0], MINTER_ROLE,
+        "generated keccak256 role id must match OpenZeppelin's role id"
+    );
+    let has_role = |index: usize| {
+        let value = evm["calls"][index]["returnValue"].as_str().unwrap();
+        assert_eq!(value.len(), 66, "hasRole returns one ABI word");
+        value == format!("0x{}1", "0".repeat(63))
+    };
+    assert!(has_role(3), "minter role is present after grant");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "minter_only",
+        &[Value::UInt(5)],
+        &minter,
+        "minter after grant",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "guardian_only",
+        &[],
+        &none,
+        "guardian without role",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][7],
+        "guardian_only",
+        &[],
+        &guardian,
+        "guardian after grant",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][9],
+        "minter_only",
+        &[Value::UInt(5)],
+        &none,
+        "minter after revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][10],
+        "guardian_only",
+        &[],
+        &guardian,
+        "guardian remains after minter revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][11],
+        "anyone",
+        &[],
+        &none,
+        "anyone remains open",
+    );
+    assert_eq!(
+        evm["calls"][12]["ok"], false,
+        "non-admin cannot grant roles"
+    );
+    assert!(!has_role(13), "failed grant must not assign the role");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][15],
+        "guardian_only",
+        &[],
+        &none,
+        "guardian after revoke",
     );
 }
 

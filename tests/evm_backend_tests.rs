@@ -359,13 +359,13 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
         .to_string()
         .contains("not a Map"));
 
-    let mut role_handler = empty_handler("mint");
-    role_handler.by = CallerSpec::Role("Minter".to_string());
-    let guarded = CoreContract::new("Guarded").with_handler(role_handler);
+    let mut actor_handler = empty_handler("act");
+    actor_handler.by = CallerSpec::Actor("buyer".to_string());
+    let guarded = CoreContract::new("Guarded").with_handler(actor_handler);
     assert!(compile_core_to_solidity(&guarded)
         .unwrap_err()
         .to_string()
-        .contains("non-`anyone` guard"));
+        .contains("by-actor guard"));
 
     let mut state_handler = empty_handler("open");
     state_handler.in_state = Some("Open".to_string());

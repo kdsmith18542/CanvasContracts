@@ -5,6 +5,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const solc = require('solc');
 const { createEVM } = require('@ethereumjs/evm');
 const { Common, Hardfork, Mainnet } = require('@ethereumjs/common');
@@ -67,6 +68,11 @@ function encodeStatic(type, value) {
     if (!/^[0-9a-f]{40}$/.test(address)) throw new Error(`bad address: ${value}`);
     return address.padStart(64, '0');
   }
+  if (type === 'bytes32') {
+    const raw = String(value).replace(/^0x/, '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(raw)) throw new Error(`bad bytes32: ${value}`);
+    return raw;
+  }
   throw new Error(`unsupported static ABI type: ${type}`);
 }
 
@@ -108,6 +114,7 @@ function decodeWord(type, wordHex) {
   if (type === 'address') return '0x' + wordHex.slice(-40);
   if (/^uint\d+$/.test(type)) return BigInt('0x' + wordHex).toString();
   if (/^int\d+$/.test(type)) return BigInt.asIntN(Number(type.slice(3)), BigInt('0x' + wordHex)).toString();
+  if (type === 'bytes32') return '0x' + wordHex;
   throw new Error(`unsupported static ABI type: ${type}`);
 }
 
@@ -134,9 +141,33 @@ function canonicalType(type) {
 }
 
 function compile(source) {
+  const frontendRoot = path.resolve(__dirname, '..');
+  const sources = { 'Contract.sol': { content: source } };
+  const seen = new Set(['Contract.sol']);
+  const importPattern = /import\s+(?:[^;]*?\s+from\s+)?["']([^"']+)["']\s*;/g;
+  const collectImports = (unit, content) => {
+    for (const match of content.matchAll(importPattern)) {
+      const specifier = match[1];
+      let childUnit;
+      if (specifier.startsWith('.')) {
+        childUnit = path.posix.normalize(path.posix.join(path.posix.dirname(unit), specifier));
+      } else if (specifier.startsWith('@openzeppelin/')) {
+        childUnit = specifier;
+      } else {
+        throw new Error(`unsupported Solidity import in EVM harness: ${specifier}`);
+      }
+      if (seen.has(childUnit)) continue;
+      seen.add(childUnit);
+      const filePath = path.join(frontendRoot, 'node_modules', ...childUnit.split('/'));
+      const childContent = fs.readFileSync(filePath, 'utf8');
+      sources[childUnit] = { content: childContent };
+      collectImports(childUnit, childContent);
+    }
+  };
+  collectImports('Contract.sol', source);
   const input = {
     language: 'Solidity',
-    sources: { 'Contract.sol': { content: source } },
+    sources,
     settings: {
       evmVersion: 'cancun',
       optimizer: { enabled: false },
@@ -172,7 +203,7 @@ function logEvents(abi, logs) {
     if (entry.type !== 'event') continue;
     const types = entry.inputs.map((input) => input.type);
     const topic = eventTopic(`${entry.name}(${types.join(',')})`);
-    byTopic.set(topic, { name: entry.name, types });
+    byTopic.set(topic, { name: entry.name, inputs: entry.inputs });
   }
   return (logs || []).map(([address, topics, data]) => {
     const topic0 = hex(topics[0]);
@@ -180,9 +211,27 @@ function logEvents(abi, logs) {
     if (!known) {
       return { name: null, topic: topic0, address: hex(address), data: hex(data) };
     }
+    const values = new Array(known.inputs.length);
+    const dataTypes = [];
+    const dataPositions = [];
+    let topicIndex = 1;
+    for (let i = 0; i < known.inputs.length; i++) {
+      const input = known.inputs[i];
+      if (input.indexed) {
+        const topic = hex(topics[topicIndex++]).replace(/^0x/, '');
+        if (input.type === 'bytes32') values[i] = '0x' + topic;
+        else if (input.type === 'address') values[i] = '0x' + topic.slice(-40);
+        else values[i] = decodeWord(input.type, topic);
+      } else {
+        dataTypes.push(input.type);
+        dataPositions.push(i);
+      }
+    }
+    const decoded = dataTypes.length ? decodeArgs(dataTypes, hex(data)) : [];
+    for (let j = 0; j < dataPositions.length; j++) values[dataPositions[j]] = decoded[j];
     return {
       name: known.name,
-      values: decodeArgs(known.types, hex(data)),
+      values,
     };
   });
 }
