@@ -272,21 +272,92 @@ fn typestate_guards_transitions_and_set_state_compile_with_solc() {
 }
 
 #[test]
-fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
-    let bounded = CoreContract::new("Bounded")
-        .with_storage(vec![StorageField {
-            name: "m".to_string(),
-            ty: CoreType::Map {
-                key: Box::new(CoreType::Text),
-                value: Box::new(CoreType::UInt { bits: 128 }),
-                max_entries: Some(2),
+fn bounded_maps_generate_presence_count_and_capacity_checks() {
+    let contract = CoreContract::new("Bounded")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_storage(vec![
+            StorageField {
+                name: "balances".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Address { chain: None }),
+                    value: Box::new(CoreType::Asset("Coin".to_string())),
+                    max_entries: Some(2),
+                },
             },
+            StorageField {
+                name: "flags".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Address { chain: None }),
+                    value: Box::new(CoreType::Bool),
+                    max_entries: Some(1),
+                },
+            },
+        ])
+        .with_handler(Handler {
+            name: "set".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                Param {
+                    name: "to".to_string(),
+                    ty: CoreType::Address { chain: None },
+                },
+                Param {
+                    name: "flag".to_string(),
+                    ty: CoreType::Bool,
+                },
+                Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                },
+            ],
+            body: vec![
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(2),
+                },
+                Stmt::PutStorage {
+                    map: "flags".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(1),
+                },
+            ],
+            sends: vec![],
+        });
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled
+        .source
+        .contains("mapping(address => bool) _canvasPresent_s_balances;"));
+    assert!(compiled
+        .source
+        .contains("uint256 private _canvasCount_s_balances;"));
+    assert!(compiled.source.contains(
+        "if (!_canvasPresent_s_balances[p0]) {\n            require(_canvasCount_s_balances < 2, \"map full\");"
+    ));
+    assert!(compiled
+        .source
+        .contains("require(_canvasCount_s_flags < 1, \"map full\");"));
+    assert_solc_compiles("bounded maps", &compiled.source);
+}
+
+#[test]
+fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
+    let scalar = CoreContract::new("ScalarStorage")
+        .with_storage(vec![StorageField {
+            name: "counter".to_string(),
+            ty: CoreType::UInt { bits: 128 },
         }])
         .with_handler(empty_handler("main"));
-    assert!(compile_core_to_solidity(&bounded)
+    assert!(compile_core_to_solidity(&scalar)
         .unwrap_err()
         .to_string()
-        .contains("bounded map"));
+        .contains("not a Map"));
 
     let mut role_handler = empty_handler("mint");
     role_handler.by = CallerSpec::Role("Minter".to_string());

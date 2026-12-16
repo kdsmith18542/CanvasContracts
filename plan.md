@@ -2232,6 +2232,54 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, Lean `lake build`, and
       `cd frontend && npm run build`.
 
+97. **EVM Solidity bounded storage maps** - done:
+    - Extended `src/evm/mod.rs` to support `Map<K, V, N>` (`max_entries:
+      Some(N)`) instead of refusing it. Each bounded map emits its base mapping
+      `s_<name>`, a presence mapping `_canvasPresent_s_<name>` and
+      `uint256 private _canvasCount_s_<name>`; contract storage layout remains
+      stable for unbounded maps (no extra declarations emitted).
+    - `PutStorage` on bounded maps checks capacity only for missing keys via
+      `require(_canvasCount_s_<name> < N, "map full")`, then sets the presence
+      marker, increments the count, and applies the amount-map checked `+=` or
+      scalar `=` update. Existing-key updates are allowed while full; new
+      zero-valued entries are counted and distinct from missing keys.
+    - Bounded `StorageTake` emits a scoped block: binds the result variable to
+      the requested amount, checks availability (`"insufficient balance"`),
+      and when a present entry's available balance equals the requested amount
+      (including zero-valued entries taken with zero) deletes the presence
+      marker and decrements the count. Taking zero from a missing key leaves
+      the count unchanged. Unbounded amount-map codegen is unchanged.
+    - Tests: `tests/evm_backend_tests.rs` (5 tests) adds
+      `bounded_maps_generate_presence_count_and_capacity_checks` verifying
+      generated Solidity declarations/capacity checks and compiling with
+      pinned solc; the unsupported-shape refusal test now checks non-map
+      storage instead of bounded maps. `tests/evm_execution_tests.rs` adds two
+      EVM-vs-CoreIR parity tests (5 total):
+      `bounded_amount_map_capacity_updates_take_and_zero_entries_match_evm`
+      covers two-slot capacity refusal, existing-key update while full,
+      full-take freeing a slot, take-zero from missing and present entries,
+      zero-valued entry accounting/removal, overdraw atomicity, final balances,
+      presence markers and count; `bounded_scalar_map_zero_value_entry_is_present_and_blocks_new_keys`
+      covers a stored bool `false` distinct from missing, updates while full
+      and final presence/count slots.
+    - Fixed the test-only EVM harness ABI decoder: bool event/argument words
+      were compared to `"1"` instead of the 32-byte word's numeric value,
+      which had decoded all bool words as false. Now bool words decode as
+      `BigInt(word) === 1`.
+    - Updated `docs/reference/evm-backend.md`, `docs/README.md`, `agents.md`
+      and `plan.md`; bounded maps remain present for amount/scalar keys and
+      values in the supported subset. Remaining EVM gaps: artifact/Tauri and
+      production deployment integration, role/actor guards and capability
+      modeling, queued sends, hash/signature/environment parity, broader
+      arithmetic/logic/branch execution vectors, OpenZeppelin/upgradeable
+      layout and native-tool integration.
+    - Verified: `cargo test --test evm_execution_tests` (5 passed),
+      `cargo test --test evm_backend_tests` (5 passed including solc),
+      full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**541 passed, 0 failed,
+      13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
+      `cargo check --manifest-path fuzz/Cargo.toml`, Lean `lake build`, and
+      `cd frontend && npm run build`.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

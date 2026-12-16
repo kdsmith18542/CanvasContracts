@@ -586,8 +586,14 @@ signatures never satisfy `--trusted-signers`.
   `uint256 _canvasState`, constructor initial state, `in_state` require,
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
-  unbounded scalar maps (amount maps use checked `+=`/`take` subtraction,
-  scalar maps overwrite), checked arithmetic, comparisons, logic,
+  scalar maps (amount maps use checked `+=`/`take` subtraction, scalar maps
+  overwrite), including bounded maps: `max_entries: Some(N)` emits
+  `_canvasPresent_s_<name>` and `_canvasCount_s_<name>`, checks
+  `require(count < N, "map full")` for missing keys before marking/incrementing,
+  allows existing-key updates while full, counts zero-valued entries as
+  present, and bounded `StorageTake` clears the marker/decrements count when a
+  present entry reaches zero (including take-zero); take-zero on a missing key
+  leaves the count unchanged. Checked arithmetic, comparisons, logic,
   `CallerAddress`, checked block height/time conversion, `AssetMerge`,
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
   codegen and run-time `If`. `StorageTake` checks affordability, subtracts
@@ -599,19 +605,22 @@ signatures never satisfy `--trusted-signers`.
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
   yet; non-`anyone` guards, sends,
-  bounded maps, composite types, `Payment`, `ContractId`, `HashSha256`,
+  composite types, `Payment`, `ContractId`, `HashSha256`,
   `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util}@10.1.3` and
   `@noble/hashes@2.5.0`;
-  `tests/evm_backend_tests.rs` compiles `simple_arithmetic`, `storage_rw` and a
-  typed token-transfer contract and two-state typestate gate with `solc` when
-  `frontend/node_modules/solc` is installed, plus refusal tests.
+  `tests/evm_backend_tests.rs` (5 tests) compiles `simple_arithmetic`,
+  `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
+  bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
+  installed, plus refusal tests.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
   CoreIR interpreter (fixtures, token transfer + insufficient balance, gate
-  guards/transitions/SetState). The harness is a test oracle only. See
+  guards/transitions/SetState, bounded amount map capacity/updates/free-after-
+  take/zero entries, bounded scalar zero-value entries and updates while full).
+  The harness decodes ABI bool words properly and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

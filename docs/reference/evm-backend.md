@@ -45,10 +45,22 @@ local EVM execution harness is a test oracle only.
   references and duplicate state names are refused;
 - handler parameters and values of `u128`, `i128`, `bool`, `address`, `text`,
   `bytes`, and declared `asset` values (assets use `uint128` in this slice);
-- unbounded storage maps (`max_entries` absent) declared as `Map<K, V>` with a
+- storage maps declared as `Map<K, V>` with a
   supported scalar key/value type; maps become Solidity `mapping(K => V)` with
   generated `s_<name>` storage variables. Default Solidity mapping values match
   CoreIR defaults (`0`, `false`, zero address, empty text/bytes);
+- bounded maps (`Map<K, V, N>`, `max_entries: Some(N)`) additionally emit a
+  presence mapping `_canvasPresent_s_<name>` (key -> bool) and an entry counter
+  `uint256 private _canvasCount_s_<name>`. `PutStorage` checks
+  `require(count < N, "map full")` only when the presence marker is false,
+  marks the key present and increments the count before writing; updates to an
+  existing key are allowed while full. A new key with value zero still occupies
+  an entry and is distinct from a missing key via its marker. `StorageTake` on
+  a bounded amount map checks affordability, deletes the marker and decrements
+  the count when a present entry reaches zero (including a zero-valued entry
+  taken with amount zero), and binds the result to the requested amount. Taking
+  zero from a missing key leaves the count unchanged. `N = 0` rejects every new
+  insert;
 - `uint`/`asset` maps are amount maps: `PutStorage` emits checked `+=`,
   `StorageGet` reads the balance, and `StorageTake` checks availability then
   subtracts and writes back, reverting with `"insufficient balance"` if short.
@@ -72,8 +84,8 @@ local EVM execution harness is a test oracle only.
 
 - non-`anyone` guards (`by role`/`by actor`) and access-control checks;
 - queued sends (`CallContract`/`TransferValue`);
-- bounded maps (`max_entries`), non-map storage, unsupported numeric widths or
-  composite types (`Decimal`, `Vault`, `Option`, `Result`, `BoundedVec`, `unit`);
+- non-map storage, unsupported numeric widths or composite types (`Decimal`,
+  `Vault`, `Option`, `Result`, `BoundedVec`, `unit`);
 - `Payment` (payable value handling), `ContractId` (EVM address/text
   representation differs), `HashSha256` (bytes/string conversion pending),
   `VerifySignature` (no Ed25519 EVM precompile), `AssetMint`/`AssetBurn`
@@ -83,23 +95,24 @@ local EVM execution harness is a test oracle only.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (5 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
-next-state transition, explicit `SetState`, events). When `frontend/node_modules/solc` is
+next-state transition, explicit `SetState`, events), plus bounded amount and
+scalar maps (presence/count declarations and capacity checks). When `frontend/node_modules/solc` is
 installed (it is a dev dependency), the test runs `solc` and requires
 successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
-check but still checks the generated source shape. Refusal tests cover bounded
-maps, role guards, undeclared state references and `Payment`.
+check but still checks the generated source shape. Refusal tests cover
+non-map storage, role guards, undeclared state references and `Payment`.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (3 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (5 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -114,15 +127,23 @@ the same call sequences with the CoreIR reference `Interpreter`:
   without emitted logs or stored changes;
 - a two-state gate with explicit `initial_state`, `in_state` guards,
   `next_state` and `SetState` matches CoreIR success/abort outcomes and leaves
-  `_canvasState` at the expected state index.
+  `_canvasState` at the expected state index;
+- bounded maps execute against CoreIR semantics: an amount map with two slots
+  rejects a third key with `"map full"`, allows an existing-key update while
+  full, frees a slot when a full take removes the entry, counts zero-valued
+  entries, keeps take-zero on a missing key unchanged, removes a present
+  zero-valued entry on take-zero, rejects an overdraw atomically, and matches
+  final balances, presence markers and entry count; a one-entry bounded scalar
+  map distinguishes a stored `false` from a missing key and allows overwriting
+  while full.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
 source-shape tests still run.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, access control and account/capability modeling, bounded-map
-storage, hash/signature/environment parity, broader arithmetic/logic/branching
+deployment path, access control and account/capability modeling,
+hash/signature/environment parity, broader arithmetic/logic/branching
 execution-parity vectors, OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

@@ -221,6 +221,9 @@ struct MapInfo {
     key: SolType,
     value: SolType,
     amount: bool,
+    max_entries: Option<u32>,
+    presence: Option<String>,
+    count: Option<String>,
 }
 
 struct HandlerContext<'a> {
@@ -312,12 +315,6 @@ fn map_info(field: &crate::core::StorageField) -> CanvasResult<MapInfo> {
             field.name
         ));
     };
-    if max_entries.is_some() {
-        return reject(format!(
-            "bounded map `{}` is not supported yet (max_entries bookkeeping is not generated)",
-            field.name
-        ));
-    }
     if !is_identifier(&field.name) {
         return reject(format!(
             "storage map `{}` is not a usable Solidity identifier suffix",
@@ -331,11 +328,23 @@ fn map_info(field: &crate::core::StorageField) -> CanvasResult<MapInfo> {
     let value = solidity_type(value).map_err(|error| {
         CanvasError::Validation(format!("storage map `{}` value: {error}", field.name))
     })?;
+    let name = format!("s_{}", field.name);
+    let (presence, count) = if max_entries.is_some() {
+        (
+            Some(format!("_canvasPresent_{name}")),
+            Some(format!("_canvasCount_{name}")),
+        )
+    } else {
+        (None, None)
+    };
     Ok(MapInfo {
-        name: format!("s_{}", field.name),
+        name,
         key,
         value,
         amount,
+        max_entries: *max_entries,
+        presence,
+        count,
     })
 }
 
@@ -541,11 +550,29 @@ impl Generator {
                             result.0
                         ));
                     }
-                    out.push_str(&format!(
-                        "{pad}if ({map_name}[{key_code}] < {amount_code}) {{\n{pad}    revert(\"insufficient balance\");\n{pad}}}\n{pad}{map_name}[{key_code}] -= {amount_code};\n{pad}uint128 v{id} = {amount_code};\n",
-                        id = result.0,
-                        map_name = info.name
-                    ));
+                    if info.max_entries.is_some() {
+                        let presence = info.presence.as_deref().ok_or_else(|| {
+                            CanvasError::Validation(format!(
+                                "EVM Solidity back end: bounded map `{map}` is missing its presence table"
+                            ))
+                        })?;
+                        let count = info.count.as_deref().ok_or_else(|| {
+                            CanvasError::Validation(format!(
+                                "EVM Solidity back end: bounded map `{map}` is missing its entry count"
+                            ))
+                        })?;
+                        out.push_str(&format!(
+                            "{pad}uint128 v{id} = {amount_code};\n{pad}{{\n{pad}    uint128 _canvasAvailable = {map_name}[{key_code}];\n{pad}    if (_canvasAvailable < v{id}) {{\n{pad}        revert(\"insufficient balance\");\n{pad}    }}\n{pad}    if ({presence}[{key_code}] && _canvasAvailable == v{id}) {{\n{pad}        delete {presence}[{key_code}];\n{pad}        {count} -= 1;\n{pad}    }}\n{pad}    {map_name}[{key_code}] = _canvasAvailable - v{id};\n{pad}}}\n",
+                            id = result.0,
+                            map_name = info.name
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{pad}if ({map_name}[{key_code}] < {amount_code}) {{\n{pad}    revert(\"insufficient balance\");\n{pad}}}\n{pad}{map_name}[{key_code}] -= {amount_code};\n{pad}uint128 v{id} = {amount_code};\n",
+                            id = result.0,
+                            map_name = info.name
+                        ));
+                    }
                     return Ok(());
                 }
                 let (code, ty) = self.expression(ctx, expr)?;
@@ -585,6 +612,21 @@ impl Generator {
                         "map `{map}` value type is {} but operand is {}",
                         info.value.base(),
                         value_ty.base()
+                    ));
+                }
+                if let Some(max) = info.max_entries {
+                    let presence = info.presence.as_deref().ok_or_else(|| {
+                        CanvasError::Validation(format!(
+                            "EVM Solidity back end: bounded map `{map}` is missing its presence table"
+                        ))
+                    })?;
+                    let count = info.count.as_deref().ok_or_else(|| {
+                        CanvasError::Validation(format!(
+                            "EVM Solidity back end: bounded map `{map}` is missing its entry count"
+                        ))
+                    })?;
+                    out.push_str(&format!(
+                        "{pad}if (!{presence}[{key_code}]) {{\n{pad}    require({count} < {max}, \"map full\");\n{pad}    {presence}[{key_code}] = true;\n{pad}    {count} += 1;\n{pad}}}\n"
                     ));
                 }
                 if info.amount {
@@ -813,6 +855,20 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
             info.value.base(),
             info.name
         ));
+        if info.max_entries.is_some() {
+            let (Some(presence), Some(count)) = (&info.presence, &info.count) else {
+                return reject(format!(
+                    "bounded map `{}` is missing generated bookkeeping names",
+                    field.name
+                ));
+            };
+            storage_lines.push(format!(
+                "    mapping({} => bool) {};",
+                info.key.base(),
+                presence
+            ));
+            storage_lines.push(format!("    uint256 private {};", count));
+        }
         maps.insert(field.name.clone(), info);
     }
     let mut generator = Generator::new();

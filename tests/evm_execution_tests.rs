@@ -16,6 +16,8 @@ const DEPLOYER: &str = "0x00000000000000000000000000000000000000ee";
 const ALICE: &str = "0x0000000000000000000000000000000000000001";
 const BOB: &str = "0x0000000000000000000000000000000000000002";
 const CAROL: &str = "0x0000000000000000000000000000000000000003";
+const DAVE: &str = "0x0000000000000000000000000000000000000004";
+const EVE: &str = "0x0000000000000000000000000000000000000005";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -98,6 +100,7 @@ fn expected_revert_reason(abort: &AbortReason) -> Option<String> {
         AbortReason::Reverted(reason) => Some(reason.clone()),
         AbortReason::WrongState { .. } => Some("wrong state".to_string()),
         AbortReason::InsufficientBalance { .. } => Some("insufficient balance".to_string()),
+        AbortReason::MapFull { .. } => Some("map full".to_string()),
         _ => None,
     }
 }
@@ -138,6 +141,41 @@ fn run_transfer_call(
             );
         }
     }
+}
+
+fn check_call(
+    interpreter: &mut Interpreter,
+    evm: &JsonValue,
+    index: usize,
+    name: &str,
+    args: &[Value],
+    caller: &str,
+    label: &str,
+) {
+    run_transfer_call(
+        interpreter,
+        &json!({"calls": [evm["calls"][index].clone()]}),
+        name,
+        args,
+        caller,
+        label,
+    );
+}
+
+fn core_map_len(interpreter: &Interpreter, map: &str) -> usize {
+    interpreter
+        .storage()
+        .get(map)
+        .map_or(0, |entries| entries.len())
+}
+
+fn core_map_contains_text(interpreter: &Interpreter, map: &str, text: &str) -> bool {
+    let mut key = vec![0x02];
+    key.extend_from_slice(text.as_bytes());
+    interpreter
+        .storage()
+        .get(map)
+        .is_some_and(|entries| entries.contains_key(&key))
 }
 
 #[test]
@@ -385,6 +423,491 @@ fn token_transfer_events_storage_and_insufficient_balance_match_evm() {
     assert_eq!(evm["storage"][0]["value"], "600");
     assert_eq!(evm["storage"][1]["value"], "0");
     assert_eq!(evm["storage"][2]["value"], "0");
+}
+
+fn bounded_balances_contract() -> CoreContract {
+    CoreContract::new("BoundedBalances")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_storage(vec![StorageField {
+            name: "balances".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Address { chain: None }),
+                value: Box::new(CoreType::Asset("Coin".to_string())),
+                max_entries: Some(2),
+            },
+        }])
+        .with_handler(Handler {
+            name: "fund".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                Param {
+                    name: "owner".to_string(),
+                    ty: CoreType::Address { chain: None },
+                },
+                Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                },
+            ],
+            body: vec![
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(1),
+                },
+                Stmt::Emit {
+                    event: "Funded".to_string(),
+                    data: vec![Operand::Param(0), Operand::Param(1)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "withdraw".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![
+                Effect::Write("balances".to_string()),
+                Effect::Emit("Withdrawn".to_string()),
+            ],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "amount".to_string(),
+                ty: CoreType::UInt { bits: 128 },
+            }],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::CallerAddress,
+                },
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: Operand::Var(ValueId(0)),
+                        amount: Operand::Param(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Withdrawn".to_string(),
+                    data: vec![Operand::Var(ValueId(0)), Operand::Var(ValueId(1))],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "balance_of".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Read("balances".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "owner".to_string(),
+                ty: CoreType::Address { chain: None },
+            }],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "balances".to_string(),
+                        key: Operand::Param(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Balance".to_string(),
+                    data: vec![Operand::Param(0), Operand::Var(ValueId(0))],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn bounded_amount_map_capacity_updates_take_and_zero_entries_match_evm() {
+    let contract = bounded_balances_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    let calls = json!([
+        {"name": "fund", "args": [ALICE, "10"]},
+        {"name": "fund", "args": [BOB, "20"]},
+        {"name": "fund", "args": [CAROL, "5"]},
+        {"name": "fund", "args": [ALICE, "5"]},
+        {"name": "withdraw", "args": ["15"], "caller": ALICE},
+        {"name": "fund", "args": [CAROL, "5"]},
+        {"name": "withdraw", "args": ["0"], "caller": ALICE},
+        {"name": "withdraw", "args": ["20"], "caller": BOB},
+        {"name": "fund", "args": [DAVE, "0"]},
+        {"name": "withdraw", "args": ["0"], "caller": DAVE},
+        {"name": "fund", "args": [EVE, "7"]},
+        {"name": "withdraw", "args": ["100"], "caller": CAROL},
+        {"name": "balance_of", "args": [CAROL]},
+        {"name": "balance_of", "args": [EVE]},
+        {"name": "balance_of", "args": [ALICE]},
+    ]);
+    let reads = json!([
+        {"keyType": "address", "key": CAROL, "slotIndex": 0, "valueType": "uint128"},
+        {"keyType": "address", "key": EVE, "slotIndex": 0, "valueType": "uint128"},
+        {"keyType": "address", "key": ALICE, "slotIndex": 0, "valueType": "uint128"},
+        {"keyType": "address", "key": BOB, "slotIndex": 0, "valueType": "uint128"},
+        {"keyType": "address", "key": DAVE, "slotIndex": 0, "valueType": "uint128"},
+        {"keyType": "address", "key": CAROL, "slotIndex": 1, "valueType": "bool"},
+        {"keyType": "address", "key": EVE, "slotIndex": 1, "valueType": "bool"},
+        {"keyType": "address", "key": ALICE, "slotIndex": 1, "valueType": "bool"},
+        {"keyType": "address", "key": BOB, "slotIndex": 1, "valueType": "bool"},
+        {"keyType": "address", "key": DAVE, "slotIndex": 1, "valueType": "bool"},
+        {"kind": "direct", "slotIndex": 2, "valueType": "uint256"},
+    ]);
+    let Some(evm) = run_evm(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        reads.as_array().unwrap(),
+    ) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(contract);
+    let alice = Value::Text(ALICE.to_string());
+    let bob = Value::Text(BOB.to_string());
+    let carol = Value::Text(CAROL.to_string());
+    let dave = Value::Text(DAVE.to_string());
+    let eve = Value::Text(EVE.to_string());
+    check_call(
+        &mut interpreter,
+        &evm,
+        0,
+        "fund",
+        &[alice.clone(), Value::UInt(10)],
+        DEPLOYER,
+        "fund alice",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        1,
+        "fund",
+        &[bob.clone(), Value::UInt(20)],
+        DEPLOYER,
+        "fund bob",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        2,
+        "fund",
+        &[carol.clone(), Value::UInt(5)],
+        DEPLOYER,
+        "fund carol full",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        3,
+        "fund",
+        &[alice.clone(), Value::UInt(5)],
+        DEPLOYER,
+        "fund existing while full",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        4,
+        "withdraw",
+        &[Value::UInt(15)],
+        ALICE,
+        "withdraw alice all",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        5,
+        "fund",
+        &[carol.clone(), Value::UInt(5)],
+        DEPLOYER,
+        "fund carol after free",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        6,
+        "withdraw",
+        &[Value::UInt(0)],
+        ALICE,
+        "take zero from missing key",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        7,
+        "withdraw",
+        &[Value::UInt(20)],
+        BOB,
+        "withdraw bob all",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        8,
+        "fund",
+        &[dave.clone(), Value::UInt(0)],
+        DEPLOYER,
+        "fund dave zero entry",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        9,
+        "withdraw",
+        &[Value::UInt(0)],
+        DAVE,
+        "take zero removes zero entry",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        10,
+        "fund",
+        &[eve.clone(), Value::UInt(7)],
+        DEPLOYER,
+        "fund eve after zero entry freed",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        11,
+        "withdraw",
+        &[Value::UInt(100)],
+        CAROL,
+        "withdraw carol insufficient",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        12,
+        "balance_of",
+        std::slice::from_ref(&carol),
+        DEPLOYER,
+        "balance carol",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        13,
+        "balance_of",
+        std::slice::from_ref(&eve),
+        DEPLOYER,
+        "balance eve",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        14,
+        "balance_of",
+        std::slice::from_ref(&alice),
+        DEPLOYER,
+        "balance alice",
+    );
+
+    assert_eq!(interpreter.balance("balances", &carol).unwrap(), 5);
+    assert_eq!(interpreter.balance("balances", &eve).unwrap(), 7);
+    assert_eq!(interpreter.balance("balances", &alice).unwrap(), 0);
+    assert_eq!(core_map_len(&interpreter, "balances"), 2);
+    assert!(core_map_contains_text(&interpreter, "balances", CAROL));
+    assert!(core_map_contains_text(&interpreter, "balances", EVE));
+    for gone in [ALICE, BOB, DAVE] {
+        assert!(!core_map_contains_text(&interpreter, "balances", gone));
+    }
+    assert_eq!(evm["storage"][0]["value"], "5");
+    assert_eq!(evm["storage"][1]["value"], "7");
+    for index in 2..5 {
+        assert_eq!(evm["storage"][index]["value"], "0", "slot read {index}");
+    }
+    assert_eq!(evm["storage"][5]["value"], true);
+    assert_eq!(evm["storage"][6]["value"], true);
+    for index in 7..10 {
+        assert_eq!(
+            evm["storage"][index]["value"], false,
+            "presence read {index}"
+        );
+    }
+    assert_eq!(evm["storage"][10]["value"], "2", "bounded map entry count");
+}
+
+fn bounded_flags_contract() -> CoreContract {
+    CoreContract::new("BoundedFlags")
+        .with_storage(vec![StorageField {
+            name: "flags".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Address { chain: None }),
+                value: Box::new(CoreType::Bool),
+                max_entries: Some(1),
+            },
+        }])
+        .with_handler(Handler {
+            name: "set".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Write("flags".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                Param {
+                    name: "owner".to_string(),
+                    ty: CoreType::Address { chain: None },
+                },
+                Param {
+                    name: "flag".to_string(),
+                    ty: CoreType::Bool,
+                },
+            ],
+            body: vec![
+                Stmt::PutStorage {
+                    map: "flags".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Param(1),
+                },
+                Stmt::Emit {
+                    event: "FlagSet".to_string(),
+                    data: vec![Operand::Param(0), Operand::Param(1)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "flag_of".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![Effect::Read("flags".to_string())],
+            in_state: None,
+            next_state: None,
+            params: vec![Param {
+                name: "owner".to_string(),
+                ty: CoreType::Address { chain: None },
+            }],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "flags".to_string(),
+                        key: Operand::Param(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Flag".to_string(),
+                    data: vec![Operand::Param(0), Operand::Var(ValueId(0))],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn bounded_scalar_map_zero_value_entry_is_present_and_blocks_new_keys() {
+    let contract = bounded_flags_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    let calls = json!([
+        {"name": "set", "args": [ALICE, false]},
+        {"name": "set", "args": [BOB, true]},
+        {"name": "set", "args": [ALICE, true]},
+        {"name": "flag_of", "args": [ALICE]},
+        {"name": "set", "args": [ALICE, false]},
+        {"name": "flag_of", "args": [ALICE]},
+        {"name": "flag_of", "args": [BOB]},
+    ]);
+    let reads = json!([
+        {"keyType": "address", "key": ALICE, "slotIndex": 0, "valueType": "bool"},
+        {"keyType": "address", "key": BOB, "slotIndex": 0, "valueType": "bool"},
+        {"keyType": "address", "key": ALICE, "slotIndex": 1, "valueType": "bool"},
+        {"keyType": "address", "key": BOB, "slotIndex": 1, "valueType": "bool"},
+        {"kind": "direct", "slotIndex": 2, "valueType": "uint256"},
+    ]);
+    let Some(evm) = run_evm(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        reads.as_array().unwrap(),
+    ) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(contract);
+    let alice = Value::Text(ALICE.to_string());
+    let bob = Value::Text(BOB.to_string());
+    check_call(
+        &mut interpreter,
+        &evm,
+        0,
+        "set",
+        &[alice.clone(), Value::Bool(false)],
+        DEPLOYER,
+        "set alice false",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        1,
+        "set",
+        &[bob.clone(), Value::Bool(true)],
+        DEPLOYER,
+        "set bob while full",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        2,
+        "set",
+        &[alice.clone(), Value::Bool(true)],
+        DEPLOYER,
+        "update existing alice",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        3,
+        "flag_of",
+        std::slice::from_ref(&alice),
+        DEPLOYER,
+        "read alice true",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        4,
+        "set",
+        &[alice.clone(), Value::Bool(false)],
+        DEPLOYER,
+        "set alice false again",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        5,
+        "flag_of",
+        std::slice::from_ref(&alice),
+        DEPLOYER,
+        "read alice present false",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        6,
+        "flag_of",
+        std::slice::from_ref(&bob),
+        DEPLOYER,
+        "read bob missing false",
+    );
+
+    assert_eq!(core_map_len(&interpreter, "flags"), 1);
+    assert!(core_map_contains_text(&interpreter, "flags", ALICE));
+    assert!(!core_map_contains_text(&interpreter, "flags", BOB));
+    assert_eq!(evm["storage"][0]["value"], false, "alice stored false");
+    assert_eq!(evm["storage"][1]["value"], false, "bob missing default");
+    assert_eq!(evm["storage"][2]["value"], true, "alice presence marker");
+    assert_eq!(evm["storage"][3]["value"], false, "bob presence marker");
+    assert_eq!(evm["storage"][4]["value"], "1", "scalar map entry count");
 }
 
 fn gate_contract() -> CoreContract {

@@ -97,7 +97,7 @@ function encodeArgs(types, values) {
 }
 
 function decodeWord(type, wordHex) {
-  if (type === 'bool') return wordHex === '1';
+  if (type === 'bool') return BigInt('0x' + wordHex) === 1n;
   if (type === 'address') return '0x' + wordHex.slice(-40);
   if (/^uint\d+$/.test(type)) return BigInt('0x' + wordHex).toString();
   if (/^int\d+$/.test(type)) return BigInt.asIntN(Number(type.slice(3)), BigInt('0x' + wordHex)).toString();
