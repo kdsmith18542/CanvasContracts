@@ -232,7 +232,7 @@ These modules compile and are covered by unit tests but are not exposed through
 the CLI or fully wired into the desktop UI yet; treat their APIs as unstable:
 
 - `ai` — pattern recognition, validation and optimization helpers.
-- `deployment` — deployment manager, blue-green and canary simulations.
+- `deployment` — deployment planning/monitoring helpers, legacy in-memory blue-green/canary simulations, and the real `RolloutManager`/`BaalsRolloutBackend` staged BaaLS rollout path with `canvas.rollout-receipt.v1` receipts.
 - `monitoring` — health checker, metrics, circuit breaker, load balancer,
   profiler.
 - `sdk` — graph builder, plugin registry, template builder.

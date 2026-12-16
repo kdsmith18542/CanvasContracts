@@ -1,5 +1,12 @@
 //! Production deployment and scaling system
 
+pub mod rollout;
+
+pub use rollout::{
+    BaalsRolloutBackend, RolloutBackend, RolloutDeployResult, RolloutManager, RolloutMode,
+    RolloutReceipt, RolloutSlot, StagedRollout, ROLLOUT_RECEIPT_SCHEMA, ROLLOUT_SCHEMA,
+};
+
 use crate::{
     artifact::hash::hash_bytes_prefixed,
     compiler::Compiler,

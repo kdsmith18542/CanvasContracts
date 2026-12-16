@@ -96,6 +96,21 @@ profile; it also refreshes deployed contract state via
 `monitor_contract_state`. Results from the explicit in-memory mock client are
 labelled `MOCK` and never presented as real node state.
 
+### Staged BaaLS rollout backend (library)
+
+`canvas_contracts::deployment::{RolloutManager, BaalsRolloutBackend}` supports
+staged blue/green (`blue`/`green`) and canary (`stable`/`canary`) rollouts over
+a real `BaalsClient`. `deploy_slot` compiles the graph, calls the backend's
+deployment path (`POST /api/v1/contracts/deploy` for HTTP BaaLS), and records a
+`canvas.rollout-receipt.v1` receipt with the actual contract id, transaction
+hash/block height when reported, gas, WASM hash and size. Failed deployments
+record nothing, and the in-memory mock client is refused before a receipt can
+be created. `activate_slot`/`rollback` switch the active slot pointer; canary
+`update_canary_split` validates and records orchestration metadata, while
+weighted routing must be enforced by the caller because BaaLS has no traffic
+router. The older `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain
+in-memory abstractions; generic cloud/IaC apply backends are not implemented.
+
 ## 4. Archive with ChronoNode
 
 ```bash

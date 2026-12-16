@@ -31,7 +31,7 @@ Tauri desktop editor.
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
-| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); blue-green/canary rollouts remain in-memory library operations with no cloud/IaC backend |
+| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); `RolloutManager`/`BaalsRolloutBackend` provides real staged blue-green/canary BaaLS deployments with `canvas.rollout-receipt.v1` receipts and mock refusal (canary split is routing metadata; legacy managers remain in-memory; no generic cloud/IaC apply backend) |
 | DormancyOracle | ✅ Validates, simulates, lowers end to end to CoreIR (`ExprKind::VerifySignature` -> `env.baals_verify_signature`, constant `DecodeProof` folding, dynamic `If` guarding `WriteStorage`), migrates to CCL (`verify_signature(...)`), builds a verified artifact (`tests/golden/dormancy_oracle/`) through the CoreIR WASM back end and deployed to a local BaaLS node. Local Resurgence nodes (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower and build through CoreIR; ChronoNode, network/external Resurgence nodes and dynamic proof JSON still need BaaLS host functions |
 | Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
@@ -1735,6 +1735,47 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       0 failed, 13 ignored**, `lake build` (27 jobs, 0 warnings),
       `cargo fmt --all -- --check`, root `cargo clippy`, fuzz check, markdown
       links (107 checked, 0 bad) and `git diff --check`.
+
+83. **Real BaaLS staged rollout backend** - done:
+    - Added `src/deployment/rollout.rs` (re-exported from
+      `deployment::{RolloutManager, RolloutBackend, BaalsRolloutBackend,
+      RolloutDeployResult, RolloutReceipt, RolloutMode, RolloutSlot,
+      StagedRollout, ROLLOUT_SCHEMA, ROLLOUT_RECEIPT_SCHEMA}`).
+    - `RolloutBackend` abstracts actual slot deployment; `BaalsRolloutBackend`
+      wraps `Arc<dyn BaalsClient>` and, for a real HTTP BaaLS client, calls
+      `deploy_contract` (`POST /api/v1/contracts/deploy`) and returns the real
+      contract id, transaction hash/block height when reported, and gas used.
+      The in-memory mock client is refused both by the backend and by
+      `RolloutManager::deploy_slot`, so mock deployments can never become
+      rollout receipts.
+    - `RolloutManager` supports `blue_green` (`blue`/`green`) and `canary`
+      (`stable`/`canary`) modes. `create_rollout` validates id/name/scaling
+      config without deploying; `deploy_slot` compiles the graph, deploys
+      through the backend, and records a `canvas.rollout-receipt.v1` with
+      actual contract id, transaction hash/block height when present, gas,
+      WASM hash/size, graph name, backend and timestamp; a backend failure
+      records no slot state. `activate_slot`/`rollback` switch the active slot
+      pointer (blue/green toggles the other deployed slot; canary returns to
+      stable), and `update_canary_split` validates percentages, requires the
+      relevant slots to be deployed, and records routing metadata (the caller's
+      router enforces the split because BaaLS has no weighted routing
+      primitive). Rollout state is explicitly serializable for callers but no
+      receipt file is fabricated.
+    - Added 4 unit tests covering mock backend/client refusal with no receipt
+      recorded, real backend delegation/empty tx/block normalization, full
+      blue/green deploy/switch/rollback/failure handling, and canary split
+      validation/promotion/rollback.
+    - Updated `docs/deployment/README.md`, `docs/api/README.md`, `docs/README.md`,
+      `agents.md` and `plan.md` status rows. Remaining plan gaps: ChronoNode/
+      network Resurgence and dynamic `DecodeProof` lowering (BaaLS host
+      functions still absent upstream), full external SMT/nonlinear/bit-vector
+      solving, and generic cloud/IaC rollout backends beyond BaaLS.
+    - Verified with `lake build` (27 jobs, 0 warnings), full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **512 Rust tests passed,
+      0 failed, 13 ignored**; `cargo fmt --all -- --check`,
+      `cargo clippy --jobs 2 --all-targets --all-features -- -D warnings`,
+      `cargo check --manifest-path fuzz/Cargo.toml`, markdown links
+      (107 checked, 0 bad) and `git diff --check` clean.
 
 ## Working Agreements
 

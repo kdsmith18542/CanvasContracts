@@ -668,6 +668,16 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   The desktop **Monitor** panel (`ContractMonitor.tsx`) is a real dashboard:
   editable replica bounds run the compile-backed plan, measured profile cards
   show duration/memory/CPU/gas/metadata, and deployed-contract refresh queries
-  BaaLS state and explicitly marks mock-client results `MOCK`. Blue-green/canary
-  rollout managers remain in-memory library operations with no cloud/IaC
-  backend; SDK and marketplace modules still have no CLI/Tauri wiring.
+  BaaLS state and explicitly marks mock-client results `MOCK`.
+  `src/deployment/rollout.rs` adds the real `RolloutManager` +
+  `BaalsRolloutBackend`: staged `blue`/`green` or `stable`/`canary` slots compile
+  the graph, deploy through `BaalsClient` (`POST /api/v1/contracts/deploy` over
+  HTTP), and record only the backend's real result in `canvas.rollout-receipt.v1`
+  receipts (contract id, tx hash/block when reported, gas, WASM hash/size);
+  failed deploys record nothing and the in-memory mock client is refused.
+  `activate_slot`/`rollback` switch the active slot pointer and canary
+  `update_canary_split` validates recorded split metadata (routing enforcement
+  is external; BaaLS has no weighted router). The legacy
+  `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain in-memory
+  abstractions; no generic cloud/IaC apply backend exists; SDK and marketplace
+  modules still have no CLI/Tauri wiring.
