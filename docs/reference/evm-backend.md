@@ -139,7 +139,8 @@ local EVM execution harness is a test oracle only.
   it sets a lock at `keccak256("canvas.reentrancy.lock")` before the body and
   clears it after the outgoing calls. Read-only handlers do not carry the lock
   and remain callable during a callback; EVM revert rollback also rolls back
-  the lock. Adversarial recipient-callback tests are still pending;
+  the lock. The adversarial callback test below verifies that a reentrant
+  write fails while a read-only query succeeds;
 - `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
   `bytes` operands: generated code calls the helper `_canvasSha256(bytes
   memory)` which runs the EVM `sha256` precompile and returns a 32-byte
@@ -209,7 +210,7 @@ value-less native messages, non-`Native` assets, text recipients and missing
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (14 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (15 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -300,6 +301,18 @@ the same call sequences with the CoreIR reference `Interpreter`:
   source locks the payable actor/arbiter write handlers with
   `_canvasNonReentrant`, leaves the query handler unlocked, and emits
   `_canvasSendNative(p0, v0);`.
+- the reentrancy lock is exercised by an adversarial callback: a payable CCL
+  LockTarget (`deposit`, `payout` with sends, read-only `held_amount`) pays 10
+  wei to an auxiliary `ReentrantReceiver`; its `receive` checks
+  `msg.value == 10`, attempts reentrant `deposit()` (must fail, otherwise it
+  reverts `"reentrancy not blocked"`), calls `held_amount()` (must succeed,
+  otherwise it reverts `"read-only query blocked"`) and emits
+  `CallbackResult(true, true)`. The payout emits `Paid(10)`, nested
+  `HeldAmount(40)` and `CallbackResult(true, true)` in order; a subsequent
+  deposit of 5 succeeds proving the lock cleared, leaving `held["escrow"]` 45
+  (storage slot 0), contract balance 45 and receiver balance 10. CoreIR's
+  payout outcome matches: event `Paid` with 10 and one outgoing native message
+  of 10 `Native` to the receiver address.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -318,11 +331,15 @@ key bytes (the earlier double-hash for dynamic keys was fixed after the Vault
 payment test exposed it). Optional `balanceReads: [address, ...]` returns
 post-call native account balances as decimal wei strings in `balances`, and the
 response always includes the deployed contract's `contractBalance`.
+Optional `auxSource` compiles/deploys one auxiliary contract from a separately
+funded account; `"$aux"` in call address arguments or `balanceReads` resolves
+to that address (reported as `auxDeployed`), and its ABI is merged so nested
+callback events decode.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
 deployment path, `CallContract` and non-native/typed message dispatch,
-adversarial recipient-callback/reentrancy tests, signature parity, broader
-edge-case execution vectors (including richer unit usage),
+signature parity, broader edge-case execution vectors (including richer unit
+usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

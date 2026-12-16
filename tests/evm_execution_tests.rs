@@ -2002,6 +2002,176 @@ contract EvmEscrow {
     assert_eq!(evm["contractBalance"], "0");
 }
 
+#[test]
+fn ccl_native_send_reentrancy_lock_blocks_writes_and_allows_reads() {
+    const LOCK_TARGET_CCL: &str = r#"
+contract LockTarget {
+  asset Native: u128
+
+  storage {
+    held: Map<text, Native>
+  }
+
+  handler deposit()
+    by anyone
+    uses write(held), read(held), emit(Deposited)
+  {
+    held.put("escrow", payment)
+    emit Deposited(sender, held.get("escrow"))
+  }
+
+  handler payout(to: Address, amount: u128)
+    by anyone
+    uses write(held), send(native), emit(Paid)
+  {
+    let c = held.take("escrow", amount)
+    emit Paid(amount)
+    send native to to <- c
+  }
+
+  handler held_amount()
+    by anyone
+    uses read(held), emit(HeldAmount)
+  {
+    emit HeldAmount(held.get("escrow"))
+  }
+}
+"#;
+    const RECEIVER_SOURCE: &str = r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+contract ReentrantReceiver {
+    event CallbackResult(bool writeBlocked, bool readAllowed);
+
+    receive() external payable {
+        require(msg.value == 10, "wrong value");
+        (bool writeOk, ) = msg.sender.call(abi.encodeWithSignature("deposit()"));
+        require(!writeOk, "reentrancy not blocked");
+        (bool readOk, ) = msg.sender.call(abi.encodeWithSignature("held_amount()"));
+        require(readOk, "read-only query blocked");
+        emit CallbackResult(true, true);
+    }
+}
+"#;
+    let contract = parse_contract(LOCK_TARGET_CCL).expect("lock target CCL must parse");
+    let core = contract.to_core().expect("lock target CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled
+        .source
+        .contains("function deposit() external payable _canvasNonReentrant {"));
+    assert!(compiled.source.contains(
+        "function payout(address p0, uint128 p1) external payable _canvasNonReentrant {"
+    ));
+    assert!(compiled
+        .source
+        .contains("function held_amount() external payable {"));
+    let calls = json!([
+        {"name": "deposit", "args": [], "caller": DEPLOYER, "value": "50"},
+        {"name": "payout", "args": ["$aux", "10"], "caller": DEPLOYER},
+        {"name": "deposit", "args": [], "caller": DEPLOYER, "value": "5"},
+        {"name": "held_amount", "args": []},
+    ]);
+    let reads = json!([
+        {"keyType": "string", "key": "escrow", "slotIndex": 0, "valueType": "uint128"},
+    ]);
+    let request = json!({
+        "source": compiled.source,
+        "deployCaller": DEPLOYER,
+        "calls": calls,
+        "storageReads": reads,
+        "balanceReads": ["$aux"],
+        "auxSource": RECEIVER_SOURCE,
+    });
+    let Some(evm) = run_evm_request(&request) else {
+        return;
+    };
+    let aux = evm["auxDeployed"]
+        .as_str()
+        .expect("auxiliary receiver must be deployed")
+        .to_string();
+    assert_eq!(evm["calls"][0]["ok"], true, "initial deposit: {evm}");
+    assert_eq!(evm["calls"][0]["logs"][0]["name"], "Deposited");
+    assert_eq!(
+        evm["calls"][0]["logs"][0]["values"],
+        json!([DEPLOYER, "50"])
+    );
+    assert_eq!(
+        evm["calls"][1]["ok"], true,
+        "reentrant write must be blocked without reverting outer payout: {evm}"
+    );
+    let payout_logs = evm["calls"][1]["logs"].as_array().unwrap();
+    let payout_names: Vec<&str> = payout_logs
+        .iter()
+        .map(|log| log["name"].as_str().unwrap_or("<unknown>"))
+        .collect();
+    assert_eq!(payout_names, vec!["Paid", "HeldAmount", "CallbackResult"]);
+    assert_eq!(payout_logs[0]["values"], json!(["10"]));
+    assert_eq!(payout_logs[1]["values"], json!(["40"]));
+    assert_eq!(payout_logs[2]["values"], json!([true, true]));
+    assert_eq!(
+        evm["calls"][2]["ok"], true,
+        "lock must clear after send: {evm}"
+    );
+    assert_eq!(
+        evm["calls"][2]["logs"][0]["values"],
+        json!([DEPLOYER, "45"])
+    );
+    assert_eq!(evm["calls"][3]["logs"][0]["name"], "HeldAmount");
+    assert_eq!(evm["calls"][3]["logs"][0]["values"], json!(["45"]));
+    assert_eq!(evm["storage"][0]["value"], "45");
+    assert_eq!(evm["balances"][0]["balance"], "10");
+    assert_eq!(evm["contractBalance"], "45");
+
+    let mut interpreter = Interpreter::new(core);
+    let deployer = Caller::anyone().with_address(DEPLOYER);
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "deposit",
+        &[],
+        &deployer.clone().with_payment(50),
+        "coreir deposit 50",
+    );
+    let payout = interpreter
+        .call(
+            "payout",
+            &[Value::Text(aux.clone()), Value::UInt(10)],
+            &deployer,
+        )
+        .expect("coreir payout must succeed");
+    assert_eq!(payout.events.len(), 1);
+    assert_eq!(payout.events[0].event, "Paid");
+    assert_eq!(payout.events[0].data, vec![Value::UInt(10)]);
+    assert_eq!(payout.sends.len(), 1);
+    assert_eq!(payout.sends[0].route, "native");
+    assert_eq!(payout.sends[0].recipient, Value::Text(aux));
+    assert_eq!(payout.sends[0].asset.as_deref(), Some("Native"));
+    assert_eq!(payout.sends[0].amount, Some(10));
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][2],
+        "deposit",
+        &[],
+        &deployer.clone().with_payment(5),
+        "coreir deposit 5 after payout",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][3],
+        "held_amount",
+        &[],
+        &deployer,
+        "coreir held amount",
+    );
+    assert_eq!(
+        interpreter
+            .balance("held", &Value::Text("escrow".to_string()))
+            .unwrap(),
+        45
+    );
+}
+
 fn hash_contract() -> CoreContract {
     CoreContract::new("Hashes")
         .with_handler(Handler {

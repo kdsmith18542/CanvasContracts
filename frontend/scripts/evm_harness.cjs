@@ -326,13 +326,40 @@ async function main() {
   }
   if (!deployResult.createdAddress) throw new Error('deployment did not return a created address');
   const deployed = deployResult.createdAddress;
+  let auxDeployed = null;
+  if (request.auxSource) {
+    const auxCompiled = compile(request.auxSource);
+    const auxDeployer = createAddressFromString('0x00000000000000000000000000000000000000dd');
+    await evm.stateManager.putAccount(auxDeployer, createAccount({ nonce: 0n, balance: 10n ** 24n }));
+    const auxDeploy = await evm.runCall({
+      caller: auxDeployer,
+      data: hexToBytes(auxCompiled.bytecode),
+      gasLimit: GAS,
+      ...(block ? { block } : {}),
+    });
+    if (auxDeploy.execResult.exceptionError) {
+      throw new Error(
+        'auxiliary deployment failed: ' +
+          auxDeploy.execResult.exceptionError.error +
+          ' ' +
+          hex(auxDeploy.execResult.returnValue),
+      );
+    }
+    if (!auxDeploy.createdAddress) throw new Error('auxiliary deployment did not return an address');
+    auxDeployed = auxDeploy.createdAddress;
+    evm._abi = compiled.abi.concat(auxCompiled.abi);
+  }
+  const resolveAux = (value) => {
+    if (value === '$aux' && auxDeployed) return hex(auxDeployed.bytes);
+    return value;
+  };
   const calls = [];
   for (const call of request.calls || []) {
     const entry = compiled.abi.find((item) => item.type === 'function' && item.name === call.name);
     if (!entry) throw new Error(`unknown function ${call.name}`);
     const types = entry.inputs.map((input) => input.type);
     const selectorHex = selector(`${entry.name}(${types.join(',')})`);
-    const argsHex = encodeArgs(types, call.args || []);
+    const argsHex = encodeArgs(types, (call.args || []).map(resolveAux));
     const caller = createAddressFromString(call.caller || request.deployCaller || '0x00000000000000000000000000000000000000ee');
     const data = toBytes(selectorHex + argsHex);
     const value = call.value === undefined ? 0n : BigInt(call.value);
@@ -352,7 +379,7 @@ async function main() {
   }
   const balances = [];
   for (const address of request.balanceReads || []) {
-    const accountAddress = createAddressFromString(address);
+    const accountAddress = createAddressFromString(resolveAux(address));
     const account = await evm.stateManager.getAccount(accountAddress);
     balances.push({
       address: hex(accountAddress.bytes),
@@ -368,6 +395,7 @@ async function main() {
       storage,
       balances,
       contractBalance: (contractAccount?.balance ?? 0n).toString(),
+      auxDeployed: auxDeployed ? hex(auxDeployed.bytes) : null,
     }),
   );
 }

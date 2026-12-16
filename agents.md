@@ -696,14 +696,23 @@ signatures never satisfy `--trusted-signers`.
   1, held["escrow"] slot 2 becomes 0, Dave balance 50, contract balance 0,
   held_amount query 0, later deposit/release wrong state; source locks write
   handlers with _canvasNonReentrant, leaves query unlocked and emits
-  `_canvasSendNative(p0, v0);`).
+  `_canvasSendNative(p0, v0);`, and an adversarial callback test: auxiliary
+  ReentrantReceiver receive() attempts reentrant deposit() (must fail, else
+  reverts "reentrancy not blocked"), calls held_amount() (must succeed, else
+  "read-only query blocked") and emits CallbackResult(true,true); payout 10
+  produces Paid(10), nested HeldAmount(40), CallbackResult(true,true); a later
+  deposit 5 succeeds proving lock cleared; held slot0=45, contract balance 45,
+  receiver balance 10, CoreIR outcome sends native 10 Native to receiver).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
   bytes32 ABI args, indexed event topics and uint8 unit words (`"0"`), accepts
   per-call `value` with funded callers, hashes string/bytes mapping slot keys
   as raw key bytes plus slot (fixed from double-hash), and returns optional
-  `balanceReads`/`balances` plus `contractBalance`, and is a test oracle only. See
+  `balanceReads`/`balances` plus `contractBalance`, deploys one optional
+  `auxSource` contract from a separate funded account with `$aux` placeholders
+  in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
+  events, and is a test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)
