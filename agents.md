@@ -716,8 +716,20 @@ signatures never satisfy `--trusted-signers`.
   creation, 106 B runtime), solc 0.8.30, verified 10 checks; appended 1 byte
   to `contract.abi.json`, Verify build showed size mismatch 129 vs 130 and
   removed the verified card; folder cleaned.
+  Local deployment dry-run: `evm plan --manifest <build>/canvas.evm-build.json
+  [--deployer <ADDR>] [--solc-script FILE] [--harness-script FILE] [--json]`
+  runs verify-build, then deploys recorded bytecode via the local ethereumjs
+  harness (new prebuilt `bytecode`+`abi` mode) on an ephemeral Cancun EVM,
+  requires deployed runtime == `contract.runtime.hex`, and emits
+  `canvas.evm-deployment-plan.v1` with `network: local-ethereumjs`,
+  `hardfork: cancun`, `broadcast: false`, deployer/local address/gas,
+  hashes/lengths and limitation notes. No transaction signed/broadcast/stored
+  and no receipt; requires Node/ethereumjs/solc/OZ. Added `src/evm/plan.rs`
+  (`plan_evm_deployment`, `EvmDeploymentPlan`, `EVM_PLAN_*`,
+  `default_evm_harness_script`) and CLI `evm plan`.
   Desktop deployment UI and a production EVM deployment/broadcast path or
-  receipt remain unimplemented; value-bearing non-native routes, typed cross-contract
+  receipt remain unimplemented (`evm plan` is a local dry-run only);
+  value-bearing non-native routes, typed cross-contract
   arguments/return values, composite types and `VerifySignature` are refused
   with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
@@ -766,8 +778,9 @@ signatures never satisfy `--trusted-signers`.
   `balanceReads`/`balances` plus `contractBalance`, deploys one optional
   `auxSource` contract from a separate funded account with `$aux` placeholders
   in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
-  events, and is a test oracle only.
-  `tests/evm_cli_tests.rs` (7 tests) covers `evm compile` graph/CCL reports and
+  events, and is a test oracle only. It also accepts prebuilt `bytecode`+`abi`
+  instead of `source` and reports additive `deployGasUsed`/`deployedCode`.
+  `tests/evm_cli_tests.rs` (8 tests) covers `evm compile` graph/CCL reports and
   refusal, `evm package` graph+CCL artifact manifests/reports and verification,
   non-empty output refusal, tamper rejection for source, `core.json`,
   `core.cbor`, manifest file names and `contract_name`, and `evm build`/
@@ -776,7 +789,9 @@ signatures never satisfy `--trusted-signers`.
   missing-helper refusal without output, non-empty output preservation, and
   tamper rejection for source/artifact manifest/ABI/bytecode/runtime/fixed
   names/compiler version plus self-consistent ABI/bytecode rewrites caught by
-  recompilation (skips with a message if pinned solc/Node is unavailable). See
+  recompilation, and `evm plan` local dry-run schema/`broadcast:false`/gas/
+  address/runtime parity, custom/invalid deployer and tampered-build refusal
+  (skips with a message if pinned solc/Node is unavailable). See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

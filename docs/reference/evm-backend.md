@@ -42,7 +42,8 @@ packaging/verification (`evm_compile_graph`, `evm_package_graph`,
 `evm_verify_artifact`) and, when local Node + pinned solc are available, ABI/
 creation/runtime bytecode build and `evm verify-build` recompilation
 (`evm_build_graph`, `evm_verify_build_command`); there is no desktop deployment
-UI, network deployment/broadcast path or deployment receipt,
+UI or network deployment/broadcast path or deployment receipt (`evm plan` is
+only a local dry-run),
 OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
 local EVM execution harness is a test oracle only.
 
@@ -394,6 +395,43 @@ transaction or records a deployment receipt. Rust API:
 EvmSolcCompiler, EvmSolidityCompiler}` with `EVM_BUILD_*` constants and
 manifest/report/settings types.
 
+## Local deployment dry-run (`evm plan`)
+
+`evm plan --manifest <DIR>/canvas.evm-build.json [--deployer <ADDRESS>]
+[--solc-script <FILE>] [--harness-script <FILE>] [--json]` is a preflight
+dry-run, not a deployment:
+
+- it first runs the full `evm verify-build` checks (including pinned-solc
+  recompilation), so a tampered or unreproducible build is refused before any
+  bytecode is executed;
+- it loads `contract.abi.json`, `contract.bytecode.hex` and
+  `contract.runtime.hex`, then invokes the local Node ethereumjs harness
+  (`frontend/scripts/evm_harness.cjs`) in prebuilt-bytecode mode to deploy the
+  creation bytecode on an ephemeral in-process Mainnet/Cancun EVM with a fresh
+  funded deployer account (default `0x...00ee`; `--deployer` accepts any
+  0x-prefixed 20-byte hex address);
+- it requires the deployed runtime code to match `contract.runtime.hex`
+  byte-for-byte (the plan fails otherwise) and reports the local deployed
+  address, execution gas and runtime-code hashes/lengths;
+- `--json` emits `canvas.evm-deployment-plan.v1` with `network:
+  "local-ethereumjs"`, `hardfork: "cancun"`, `broadcast: false`, deployer,
+  `local_contract_address`, `gas_used`, bytecode/runtime hashes and sizes,
+  `deployed_runtime_bytes`, `deployed_runtime_sha256`,
+  `runtime_matches_build: true`, compiler version and explicit limitation
+  notes. `deployed_runtime_sha256` hashes the lowercase `0x`-prefixed runtime
+  hex text in the same domain as `runtime_bytecode_sha256`.
+
+No transaction is signed, broadcast or stored, and `evm plan` writes no
+receipt/manifest. Gas and address are local dry-run values; real network gas,
+nonce and address depend on the target chain and transaction envelope.
+Requires local Node, the frontend ethereumjs dev dependencies, pinned solc and
+resolvable OpenZeppelin imports (for role/actor contracts). The harness also
+now reports additive `deployGasUsed` and `deployedCode` fields for all runs;
+existing execution tests consume the previous response fields unchanged.
+Rust API: `evm::{plan_evm_deployment, EvmDeploymentPlan,
+default_evm_harness_script}` with `EVM_PLAN_*` and `EVM_HARNESS_SCRIPT_ENV`
+constants.
+
 ## Verification
 
 `tests/evm_backend_tests.rs` (11 tests) generates Solidity for the lowered
@@ -430,7 +468,7 @@ value-bearing custom routes, invalid route names, text route recipients,
 value-less native messages, non-`Native` assets, text native recipients and
 missing `Native` declaration.
 
-`tests/evm_cli_tests.rs` (7 tests) runs the `evm compile` command for the graph fixture
+`tests/evm_cli_tests.rs` (8 tests) runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract. It also packages graph and CCL artifacts,
@@ -443,8 +481,12 @@ verifies both, checks `evm verify-build` metadata and ten checks, refuses a
 missing solc helper without creating output, refuses a non-empty build
 directory without deleting existing files, and rejects tampered source,
 artifact manifest, ABI, bytecode/runtime, fixed manifest names, compiler
-version and self-consistent ABI/bytecode rewrites. Build tests skip with a
-message when pinned solc/Node are unavailable.
+version and self-consistent ABI/bytecode rewrites. It also runs `evm plan`
+against a freshly built artifact, asserting the local-only plan schema,
+`broadcast: false`, default/custom deployer addresses, gas range, runtime-code
+hash/byte parity, no-broadcast notes, invalid-deployer refusal and
+tampered-build refusal. Build tests skip with a message when pinned solc/Node
+are unavailable.
 
 `tests/evm_execution_tests.rs` (16 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
@@ -584,7 +626,8 @@ to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
 Remaining EVM work is substantial: desktop deployment UI and a production
-deployment path/broadcast receipts, typed cross-contract
+deployment path/broadcast receipts (the local `evm plan` dry-run is not a
+network deployment), typed cross-contract
 arguments/return values and interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and

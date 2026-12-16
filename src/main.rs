@@ -39,10 +39,11 @@ use canvas_contracts::{
     error::{CanvasError, CanvasResult},
     evm::{
         build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
-        package_evm_artifact, verify_evm_artifact, verify_evm_build, EvmArtifactInput,
-        EvmCompilation, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
-        EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA,
-        EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA, SOLIDITY_PRAGMA,
+        package_evm_artifact, plan_evm_deployment, verify_evm_artifact, verify_evm_build,
+        EvmArtifactInput, EvmCompilation, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
+        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA,
+        EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA,
+        SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -312,6 +313,24 @@ enum EvmCommands {
         #[arg(long)]
         solc_script: Option<String>,
         /// Emit a `canvas.evm-build-verify.v1` JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Dry-run deploying a built EVM artifact on the local ethereumjs EVM (no broadcast)
+    Plan {
+        /// Path to canvas.evm-build.json inside the build directory
+        #[arg(short, long)]
+        manifest: String,
+        /// Local deployer address (defaults to the harness deployer 0x...00ee)
+        #[arg(long)]
+        deployer: Option<String>,
+        /// Node solc helper script (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
+        #[arg(long)]
+        solc_script: Option<String>,
+        /// Node local EVM harness script (defaults to CANVAS_EVM_HARNESS_SCRIPT or frontend/scripts/evm_harness.cjs)
+        #[arg(long)]
+        harness_script: Option<String>,
+        /// Emit a `canvas.evm-deployment-plan.v1` JSON plan on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -1071,6 +1090,19 @@ fn main() -> CanvasResult<()> {
                 solc_script,
                 json,
             } => evm_verify_build(manifest, solc_script.as_deref(), *json)?,
+            EvmCommands::Plan {
+                manifest,
+                deployer,
+                solc_script,
+                harness_script,
+                json,
+            } => evm_plan(
+                manifest,
+                deployer.as_deref(),
+                solc_script.as_deref(),
+                harness_script.as_deref(),
+                *json,
+            )?,
         },
 
         Some(Commands::Release { action }) => match action {
@@ -1623,6 +1655,37 @@ fn evm_verify_build(manifest: &str, solc_script: Option<&str>, json: bool) -> Ca
             "Creation bytecode: {} bytes; runtime bytecode: {} bytes",
             report.bytecode_bytes, report.runtime_bytecode_bytes
         );
+    }
+    Ok(())
+}
+
+fn evm_plan(
+    manifest: &str,
+    deployer: Option<&str>,
+    solc_script: Option<&str>,
+    harness_script: Option<&str>,
+    json: bool,
+) -> CanvasResult<()> {
+    let plan = plan_evm_deployment(Path::new(manifest), deployer, solc_script, harness_script)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        info!(
+            "Local EVM deployment dry-run: '{}' ({})",
+            plan.contract_name, plan.contract
+        );
+        info!(
+            "Network: {} ({}, broadcast: {})",
+            plan.network, plan.hardfork, plan.broadcast
+        );
+        info!("Deployer: {}", plan.deployer);
+        info!("Local contract address: {}", plan.local_contract_address);
+        info!("Execution gas used: {}", plan.gas_used);
+        info!(
+            "Runtime code: {} bytes, matches contract.runtime.hex ({})",
+            plan.deployed_runtime_bytes, plan.deployed_runtime_sha256
+        );
+        info!("Dry-run only: no transaction was signed or broadcast and no receipt was written.");
     }
     Ok(())
 }

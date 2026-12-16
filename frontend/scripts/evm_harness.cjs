@@ -296,7 +296,13 @@ async function readStorage(evm, contract, read) {
 
 async function main() {
   const request = JSON.parse(fs.readFileSync(0, 'utf8'));
-  const compiled = compile(request.source);
+  const compiled = request.bytecode
+    ? {
+        name: request.contract_name || 'PrebuiltContract',
+        abi: request.abi || [],
+        bytecode: request.bytecode,
+      }
+    : compile(request.source);
   const common = new Common({ chain: Mainnet, hardfork: Hardfork.Cancun });
   const block = request.block
     ? createBlock(
@@ -326,6 +332,10 @@ async function main() {
   }
   if (!deployResult.createdAddress) throw new Error('deployment did not return a created address');
   const deployed = deployResult.createdAddress;
+  const deployGasUsed = String(
+    deployResult.execResult.executionGasUsed ?? deployResult.execResult.gasUsed ?? 0n,
+  );
+  const deployedCode = hex(await evm.stateManager.getCode(deployed));
   let auxDeployed = null;
   if (request.auxSource) {
     const auxCompiled = compile(request.auxSource);
@@ -391,6 +401,8 @@ async function main() {
     JSON.stringify({
       contract: compiled.name,
       deployed: hex(deployed.bytes),
+      deployGasUsed,
+      deployedCode,
       calls,
       storage,
       balances,

@@ -754,6 +754,32 @@ canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-bui
 | `--solc-script <FILE>` | Node solc helper script (default `CANVAS_EVM_SOLC_SCRIPT` or `frontend/scripts/evm_solc.cjs`) |
 | `--json` | Emit a `canvas.evm-build-verify.v1` JSON report on stdout |
 
+### `evm plan`
+
+Run a local deployment dry-run/preflight for a built EVM artifact. First
+re-verifies the build with pinned-solc recompilation, then deploys the recorded
+creation bytecode on the local ethereumjs Cancun harness with a fresh funded
+deployer, requires deployed runtime code to match `contract.runtime.hex`, and
+reports the local address, gas used and runtime hashes. `--json` emits
+`canvas.evm-deployment-plan.v1` with `network: "local-ethereumjs"`,
+`hardfork: "cancun"`, `broadcast: false`, deployer/address/gas, bytecode/runtime
+hashes and limitation notes. **No transaction is signed, broadcast or stored
+and no receipt is written.** Requires local Node, ethereumjs dev dependencies,
+pinned solc and resolvable OpenZeppelin imports.
+
+```bash
+canvas-contracts evm plan --manifest dist/StorageRW.build/canvas.evm-build.json --json
+canvas-contracts evm plan --manifest dist/StorageRW.build/canvas.evm-build.json --deployer 0x...1234
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Build manifest (`canvas.evm-build.json`) path |
+| `--deployer <ADDRESS>` | Local deployer address (default `0x00000000000000000000000000000000000000ee`) |
+| `--solc-script <FILE>` | Node solc helper script for build verification |
+| `--harness-script <FILE>` | Node ethereumjs harness script (default `CANVAS_EVM_HARNESS_SCRIPT` or `frontend/scripts/evm_harness.cjs`) |
+| `--json` | Emit a `canvas.evm-deployment-plan.v1` JSON plan on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the

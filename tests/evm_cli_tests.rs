@@ -856,3 +856,129 @@ fn evm_cli_build_supports_openzeppelin_imports_and_rejects_tampering() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn evm_cli_plan_runs_local_deployment_dry_run_without_broadcast() {
+    if !evm_solc_ready() {
+        eprintln!("skipping EVM deployment-plan CLI test: pinned solc/Node are unavailable");
+        return;
+    }
+    let dir = temp_dir("plan");
+    let bundle = dir.join("build");
+    let fixture = repo_root().join("tests/fixtures/simple_arithmetic.json");
+    let build = parse_json(&run_evm_subcommand(
+        "build",
+        &[
+            "--input",
+            &path_string(&fixture),
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    ));
+    let manifest = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest);
+    let plan = parse_json(&run_evm_subcommand(
+        "plan",
+        &["--manifest", &manifest_arg, "--json"],
+    ));
+    assert_eq!(plan["schema"], "canvas.evm-deployment-plan.v1");
+    assert_eq!(plan["backend_schema"], "canvas.evm-solidity.v1");
+    assert_eq!(plan["build_schema"], "canvas.evm-build.v1");
+    assert_eq!(plan["contract_name"], "CanvasSimple_Arithmetic");
+    assert_eq!(plan["handlers"], serde_json::json!(["main"]));
+    assert_eq!(plan["compiler_version"], build["compiler"]["version"]);
+    assert_eq!(plan["network"], "local-ethereumjs");
+    assert_eq!(plan["hardfork"], "cancun");
+    assert_eq!(plan["broadcast"], false);
+    assert_eq!(
+        plan["deployer"],
+        "0x00000000000000000000000000000000000000ee"
+    );
+    let address = plan["local_contract_address"].as_str().unwrap();
+    assert_eq!(address.len(), 42);
+    assert!(address.starts_with("0x"));
+    assert_ne!(address, plan["deployer"].as_str().unwrap());
+    let gas = plan["gas_used"].as_u64().unwrap();
+    assert!(
+        gas > 21_000 && gas < 30_000_000,
+        "unexpected local deployment gas used: {gas}"
+    );
+    assert_eq!(plan["bytecode_sha256"], build["bytecode_sha256"]);
+    assert_eq!(plan["bytecode_bytes"], build["bytecode_bytes"]);
+    assert_eq!(
+        plan["runtime_bytecode_sha256"],
+        build["runtime_bytecode_sha256"]
+    );
+    assert_eq!(
+        plan["runtime_bytecode_bytes"],
+        build["runtime_bytecode_bytes"]
+    );
+    assert_eq!(
+        plan["deployed_runtime_bytes"],
+        build["runtime_bytecode_bytes"]
+    );
+    assert_eq!(
+        plan["deployed_runtime_sha256"],
+        build["runtime_bytecode_sha256"]
+    );
+    assert_eq!(plan["runtime_matches_build"], true);
+    let notes = plan["notes"].as_array().unwrap();
+    assert!(!notes.is_empty());
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("no transaction is signed")),
+        "plan notes must state that nothing is signed/broadcast: {notes:?}"
+    );
+    let plain = run_evm_subcommand("plan", &["--manifest", &manifest_arg]);
+    assert!(
+        plain.status.success(),
+        "plain evm plan failed: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("Dry-run only"));
+
+    let custom = parse_json(&run_evm_subcommand(
+        "plan",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--deployer",
+            "0x0000000000000000000000000000000000001234",
+            "--json",
+        ],
+    ));
+    assert_eq!(
+        custom["deployer"],
+        "0x0000000000000000000000000000000000001234"
+    );
+    assert_ne!(
+        custom["local_contract_address"],
+        plan["local_contract_address"]
+    );
+    assert_eq!(custom["broadcast"], false);
+
+    let invalid = run_evm_subcommand(
+        "plan",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--deployer",
+            "not-an-address",
+            "--json",
+        ],
+    );
+    assert_failure_contains(
+        &invalid,
+        "deployer must be a 0x-prefixed 20-byte hex address",
+    );
+
+    let abi_path = bundle.join("contract.abi.json");
+    let mut abi_bytes = std::fs::read(&abi_path).unwrap();
+    abi_bytes.extend_from_slice(b"\n");
+    std::fs::write(&abi_path, abi_bytes).unwrap();
+    let tampered = run_evm_subcommand("plan", &["--manifest", &manifest_arg, "--json"]);
+    assert_failure_contains(&tampered, "contract.abi.json");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -37,6 +37,13 @@ pub use build::{
     EVM_SOLC_SCRIPT_ENV, EVM_SOLC_VERSION_PREFIX,
 };
 
+mod plan;
+pub use plan::{
+    default_evm_harness_script, plan_evm_deployment, EvmDeploymentPlan, EVM_HARNESS_SCRIPT_ENV,
+    EVM_PLAN_DEFAULT_DEPLOYER, EVM_PLAN_HARDFORK, EVM_PLAN_NETWORK, EVM_PLAN_NOTES,
+    EVM_PLAN_SCHEMA,
+};
+
 /// Schema identifier recorded by callers that emit EVM backend results.
 pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
 /// Pinned Solidity language/compiler compatibility for generated source.
