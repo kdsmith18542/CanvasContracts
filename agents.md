@@ -690,7 +690,7 @@ signatures never satisfy `--trusted-signers`.
   back panel **Artifact folder** (prefilled, editable; no native dialog),
   **Package & verify** (auto-verifies and shows contract/manifest/files/core
   hash card; failures role=alert) and **Manifest path** + **Verify manifest**
-  controls; graph change resets artifact state. Tauri unit tests (5) cover
+  controls; graph change resets artifact state. Tauri unit tests (6) cover
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
   sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
@@ -716,6 +716,13 @@ signatures never satisfy `--trusted-signers`.
   creation, 106 B runtime), solc 0.8.30, verified 10 checks; appended 1 byte
   to `contract.abi.json`, Verify build showed size mismatch 129 vs 130 and
   removed the verified card; folder cleaned.
+  Desktop deployment dry-run: Tauri `evm_plan_command(manifest, deployer?)`
+  calls `plan_evm_deployment`; panel optional **Deployer address** +
+  **Dry-run local deployment** shows dry-run-only/local address/gas/
+  runtime-match/`broadcast: false`; invalid deployer alert clears result.
+  Tauri tests 6 add plan default/custom/invalid deployer + parity; third live
+  CDP run showed 21,273 gas, 106 B runtime match and invalid-deployer alert.
+  No signing/broadcast/receipt.
   Local deployment dry-run: `evm plan --manifest <build>/canvas.evm-build.json
   [--deployer <ADDR>] [--solc-script FILE] [--harness-script FILE] [--json]`
   runs verify-build, then deploys recorded bytecode via the local ethereumjs
@@ -727,8 +734,8 @@ signatures never satisfy `--trusted-signers`.
   and no receipt; requires Node/ethereumjs/solc/OZ. Added `src/evm/plan.rs`
   (`plan_evm_deployment`, `EvmDeploymentPlan`, `EVM_PLAN_*`,
   `default_evm_harness_script`) and CLI `evm plan`.
-  Desktop deployment UI and a production EVM deployment/broadcast path or
-  receipt remain unimplemented (`evm plan` is a local dry-run only);
+  Desktop network deployment/broadcast UI and a production EVM deployment path
+  or receipt remain unimplemented (`evm plan`/desktop dry-run are local only);
   value-bearing non-native routes, typed cross-contract
   arguments/return values, composite types and `VerifySignature` are refused
   with reasons.

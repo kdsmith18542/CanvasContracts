@@ -35,15 +35,15 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 
 This is a prototype, not yet a production deployment target. It is available
 through the library API and the `evm compile`/`evm package`/`evm verify`/
-`evm build`/`evm verify-build` CLI commands. `evm package` emits a verifiable
+`evm build`/`evm verify-build`/`evm plan` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
 (see below). The desktop editor includes a Solidity preview, source artifact
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
 `evm_verify_artifact`) and, when local Node + pinned solc are available, ABI/
 creation/runtime bytecode build and `evm verify-build` recompilation
-(`evm_build_graph`, `evm_verify_build_command`); there is no desktop deployment
-UI or network deployment/broadcast path or deployment receipt (`evm plan` is
-only a local dry-run),
+(`evm_build_graph`, `evm_verify_build_command`) plus local deployment dry-run.
+There is no network deployment/broadcast UI or path and no deployment receipt
+(`evm plan` is only a local dry-run),
 OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
 local EVM execution harness is a test oracle only.
 
@@ -263,16 +263,35 @@ The panel also offers a **Bytecode build (pinned solc)** section:
 This desktop build path is a local dev-checkout feature: it requires Node, the
 frontend `node_modules` (`solc@0.8.30`, `@openzeppelin/contracts@5.6.1`) and
 the helper script to be available. It does not bundle solc/Node into a
-distributed desktop application and does not deploy or broadcast. Desktop
-integration remains deployment-free.
+distributed desktop application and does not deploy to a network or broadcast.
+Desktop integration remains local-only.
+
+The panel also exposes the local deployment dry-run through
+`evm_plan_command(manifest, deployer)`:
+
+- an optional **Deployer address** field (blank uses the harness default
+  `0x...00ee`) and **Dry-run local deployment** reuse the **Build manifest
+  path**. The command calls `plan_evm_deployment`, which re-runs
+  `verify-build`, deploys recorded creation bytecode on the local ethereumjs
+  Cancun EVM and requires deployed runtime-code parity.
+- the result card shows **Dry-run only**, contract, local contract address,
+  execution gas, `local-ethereumjs (cancun)`, `runtime matches build` with
+  byte count, `broadcast: false` and deployer. Invalid deployer input or
+  verification/harness failures appear in `role="alert"` and clear stale plan
+  results; regenerating/changing the graph resets plan state.
+- no transaction is signed, broadcast or stored and no receipt is written.
+  This remains local-only and requires Node/ethereumjs/solc/OZ; there is no
+  desktop network deployment flow.
 
 Tauri command unit tests in `frontend/src-tauri/src/main.rs` cover successful
 source/hash generation and the `dormancy_oracle` backend refusal, source
 packaging → verify round-trip, non-empty output preservation, tampered-source
 rejection, default-folder name sanitization, and local pinned-solc build/verify
-with ABI tamper rejection
-(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 5 tests; the build
-test skips if Node/solc are unavailable). A live
+with ABI tamper rejection, plus `evm_plan_command` local dry-run
+(schema/`broadcast: false`/gas/address/runtime parity, custom and invalid
+deployer)
+(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 6 tests; the
+build/plan tests skip if Node/solc/ethereumjs are unavailable). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
 graph, generated `CanvasMyContract` (509 bytes), saw the prefilled
 `Downloads/CanvasMyContract.evm` folder, clicked **Package & verify** (four
@@ -290,6 +309,15 @@ CanvasMyContract**, `solc 0.8.30+commit.73712a01.Emscripten.clang`, 8 files
 `contract.abi.json` and clicking **Verify build** showed `contract.abi.json
 size mismatch: expected 129, found 130` and removed the verified card. The
 build folder was cleaned afterward.
+
+A third live CDP run clicked **Dry-run local deployment** after the same
+build/verify flow: the result card showed **Dry-run only | CanvasMyContract**,
+local address `0xcb5e6c71453ca7b77d1bdce5d5bbac1c3ef28730`, gas used `21273`,
+`local-ethereumjs (cancun)`, runtime matched the 106-byte build output, and
+`broadcast: false`; there were no alerts. Entering `not-an-address` and clicking
+again showed `deployer must be a 0x-prefixed 20-byte hex address, found
+not-an-address` and removed the plan card. The build folder was cleaned
+afterward.
 
 ## Artifact packaging and verification
 
@@ -625,9 +653,9 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: desktop deployment UI and a production
-deployment path/broadcast receipts (the local `evm plan` dry-run is not a
-network deployment), typed cross-contract
+Remaining EVM work is substantial: desktop network deployment/broadcast UI and
+a production deployment path/receipts (the local `evm plan` dry-run and its
+desktop preview are not network deployments), typed cross-contract
 arguments/return values and interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and

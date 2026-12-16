@@ -18,11 +18,11 @@ use canvas_contracts::{
     },
     error::{CanvasError, CanvasResult},
     evm::{
-        build_evm_artifact, compile_graph_to_solidity, package_evm_artifact, verify_evm_artifact,
-        verify_evm_build, EvmArtifactInput, EvmArtifactManifest, EvmArtifactVerifyReport,
-        EvmBuildManifest, EvmBuildVerifyReport, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
-        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA,
-        EVM_BUILD_MANIFEST_FILE, SOLIDITY_PRAGMA,
+        build_evm_artifact, compile_graph_to_solidity, package_evm_artifact, plan_evm_deployment,
+        verify_evm_artifact, verify_evm_build, EvmArtifactInput, EvmArtifactManifest,
+        EvmArtifactVerifyReport, EvmBuildManifest, EvmBuildVerifyReport, EvmDeploymentPlan,
+        EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
+        EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, SOLIDITY_PRAGMA,
     },
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
@@ -345,6 +345,19 @@ fn evm_build_graph(graph: VisualGraph, out_dir: String) -> Result<EvmBuildRespon
 fn evm_verify_build_command(manifest: String) -> Result<EvmBuildVerifyReport, String> {
     let compiler = EvmSolcCompiler::resolve(None).map_err(|e| e.to_string())?;
     verify_evm_build(std::path::Path::new(&manifest), &compiler).map_err(|e| e.to_string())
+}
+
+/// Local deployment dry-run: verify the build, deploy recorded bytecode on the
+/// ephemeral ethereumjs Cancun EVM and report local gas/address/runtime parity.
+/// Never signs, broadcasts or writes a receipt.
+#[tauri::command]
+fn evm_plan_command(
+    manifest: String,
+    deployer: Option<String>,
+) -> Result<EvmDeploymentPlan, String> {
+    let deployer = deployer.as_deref().filter(|value| !value.trim().is_empty());
+    plan_evm_deployment(std::path::Path::new(&manifest), deployer, None, None)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -821,6 +834,7 @@ fn main() {
             evm_default_build_dir,
             evm_build_graph,
             evm_verify_build_command,
+            evm_plan_command,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1361,20 +1375,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn evm_build_and_verify_commands_roundtrip_with_pinned_solc() {
+    fn evm_toolchain_ready() -> bool {
         let helper = canvas_contracts::evm::default_evm_solc_script();
+        let harness = canvas_contracts::evm::default_evm_harness_script();
         let node_modules = helper
             .parent()
             .and_then(|scripts| scripts.parent())
-            .map(|frontend| frontend.join("node_modules/solc"))
+            .map(|frontend| frontend.join("node_modules"))
             .unwrap_or_default();
         let node_ready = std::process::Command::new("node")
             .arg("--version")
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false);
-        if !helper.is_file() || !node_modules.exists() || !node_ready {
+        helper.is_file()
+            && harness.is_file()
+            && node_modules.join("solc").exists()
+            && node_modules.join("@ethereumjs/evm").exists()
+            && node_ready
+    }
+
+    #[test]
+    fn evm_build_and_verify_commands_roundtrip_with_pinned_solc() {
+        if !evm_toolchain_ready() {
             eprintln!("skipping Tauri EVM build test: pinned solc/Node unavailable");
             return;
         }
@@ -1420,6 +1443,70 @@ mod tests {
             error.contains("contract.abi.json"),
             "tamper error should identify contract.abi.json: {error}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evm_plan_command_runs_local_dry_run_without_broadcast() {
+        if !evm_toolchain_ready() {
+            eprintln!("skipping Tauri EVM plan test: pinned solc/Node unavailable");
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("canvas-evm-tauri-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("build");
+        let response = evm_build_graph(
+            graph_fixture("simple_arithmetic"),
+            out.to_string_lossy().into_owned(),
+        )
+        .expect("desktop build command must compile");
+        let plan = evm_plan_command(response.manifest_path.clone(), None)
+            .expect("desktop plan command must dry-run the built bytecode");
+        assert_eq!(plan.schema, "canvas.evm-deployment-plan.v1");
+        assert_eq!(plan.build_schema, "canvas.evm-build.v1");
+        assert_eq!(plan.contract_name, "CanvasSimple_Arithmetic");
+        assert_eq!(plan.network, "local-ethereumjs");
+        assert_eq!(plan.hardfork, "cancun");
+        assert!(!plan.broadcast);
+        assert_eq!(plan.deployer, "0x00000000000000000000000000000000000000ee");
+        assert_eq!(plan.local_contract_address.len(), 42);
+        assert_ne!(plan.local_contract_address, plan.deployer);
+        assert!(plan.gas_used > 21_000 && plan.gas_used < 30_000_000);
+        assert_eq!(plan.bytecode_sha256, response.manifest.bytecode_sha256);
+        assert_eq!(
+            plan.deployed_runtime_sha256,
+            response.manifest.runtime_bytecode_sha256
+        );
+        assert_eq!(
+            plan.deployed_runtime_bytes,
+            response.manifest.runtime_bytecode_bytes
+        );
+        assert_eq!(
+            plan.runtime_bytecode_sha256,
+            response.manifest.runtime_bytecode_sha256
+        );
+        assert!(plan.runtime_matches_build);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("no transaction is signed")));
+
+        let custom = evm_plan_command(
+            response.manifest_path.clone(),
+            Some("0x0000000000000000000000000000000000001234".to_string()),
+        )
+        .expect("custom deployer dry-run must succeed");
+        assert_eq!(
+            custom.deployer,
+            "0x0000000000000000000000000000000000001234"
+        );
+        assert_ne!(custom.local_contract_address, plan.local_contract_address);
+        assert!(!custom.broadcast);
+
+        let error = evm_plan_command(response.manifest_path, Some("not-an-address".to_string()))
+            .expect_err("invalid deployer must be refused");
+        assert!(error.contains("deployer must be a 0x-prefixed 20-byte hex address"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

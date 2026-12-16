@@ -164,6 +164,32 @@ export interface EvmBuildVerifyResult {
     runtime_bytecode_bytes: number
 }
 
+export interface EvmDeploymentPlanResult {
+    schema: string
+    backend_schema: string
+    build_schema: string
+    contract: string
+    contract_name: string
+    handlers: string[]
+    compiler_version: string
+    network: string
+    hardfork: string
+    broadcast: boolean
+    deployer: string
+    local_contract_address: string
+    gas_used: number
+    bytecode_file: string
+    bytecode_sha256: string
+    bytecode_bytes: number
+    runtime_bytecode_file: string
+    runtime_bytecode_sha256: string
+    runtime_bytecode_bytes: number
+    deployed_runtime_bytes: number
+    deployed_runtime_sha256: string
+    runtime_matches_build: boolean
+    notes: string[]
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -494,6 +520,17 @@ export class TauriService {
             return await invoke<string>('evm_default_build_dir', { contractName })
         } catch (error) {
             throw new Error(`Default build folder lookup failed: ${error}`)
+        }
+    }
+
+    static async evmPlanBuild(manifest: string, deployer?: string): Promise<EvmDeploymentPlanResult> {
+        try {
+            return await invoke<EvmDeploymentPlanResult>('evm_plan_command', {
+                manifest,
+                deployer: deployer?.trim() ? deployer.trim() : null,
+            })
+        } catch (error) {
+            throw new Error(`EVM local deployment dry-run failed: ${error}`)
         }
     }
 

@@ -5,6 +5,7 @@ import {
     EvmBuildResult,
     EvmBuildVerifyResult,
     EvmCompileResult,
+    EvmDeploymentPlanResult,
     EvmPackageResult,
     TauriService,
 } from '../services/tauriService'
@@ -34,6 +35,10 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [buildResult, setBuildResult] = useState<EvmBuildResult | null>(null)
     const [buildVerifyResult, setBuildVerifyResult] = useState<EvmBuildVerifyResult | null>(null)
     const [buildError, setBuildError] = useState<string | null>(null)
+    const [planDeployer, setPlanDeployer] = useState('')
+    const [planning, setPlanning] = useState(false)
+    const [planResult, setPlanResult] = useState<EvmDeploymentPlanResult | null>(null)
+    const [planError, setPlanError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
@@ -49,6 +54,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setBuildResult(null)
         setBuildVerifyResult(null)
         setBuildError(null)
+        setPlanDeployer('')
+        setPlanResult(null)
+        setPlanError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -69,6 +77,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setBuildError(null)
             setBuildManifestPath('')
             setBuildDir('')
+            setPlanDeployer('')
+            setPlanResult(null)
+            setPlanError(null)
             try {
                 setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
             } catch {
@@ -142,6 +153,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setBuildError(null)
         setBuildResult(null)
         setBuildVerifyResult(null)
+        setPlanResult(null)
+        setPlanError(null)
         try {
             const built = await TauriService.evmBuildGraph(graph, outDir)
             setBuildResult(built)
@@ -173,6 +186,24 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setBuildError(err instanceof Error ? err.message : 'Build verification failed')
         } finally {
             setVerifyingBuild(false)
+        }
+    }
+
+    const handlePlan = async () => {
+        const manifest = buildManifestPath.trim()
+        if (!manifest) {
+            setPlanError('Build and verify an artifact first, or enter a build manifest path.')
+            return
+        }
+        setPlanning(true)
+        setPlanError(null)
+        setPlanResult(null)
+        try {
+            setPlanResult(await TauriService.evmPlanBuild(manifest, planDeployer))
+        } catch (err) {
+            setPlanError(err instanceof Error ? err.message : 'Local deployment dry-run failed')
+        } finally {
+            setPlanning(false)
         }
     }
 
@@ -469,6 +500,59 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                     </div>
                                 </div>
                             )}
+
+                            <div className="border-t border-slate-800 pt-2 space-y-2">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-500">Local deployment dry-run</div>
+                                <p className="text-[10px] text-slate-400 leading-relaxed">
+                                    Runs the built bytecode on the local ethereumjs Cancun EVM and reports local gas and
+                                    address with runtime-code parity. No transaction is signed, broadcast or stored, and
+                                    no deployment receipt is written.
+                                </p>
+                                <label className="block text-[10px] text-slate-400">
+                                    Deployer address (optional)
+                                    <input
+                                        data-testid="evm-plan-deployer"
+                                        value={planDeployer}
+                                        onChange={(event) => setPlanDeployer(event.target.value)}
+                                        placeholder="0x... (default 0x...00ee)"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <button
+                                    type="button"
+                                    data-testid="evm-plan-button"
+                                    onClick={handlePlan}
+                                    disabled={planning || building || verifyingBuild}
+                                    className="w-full bg-slate-950 hover:bg-slate-900 disabled:opacity-50 border border-slate-800 text-slate-200 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                                >
+                                    {planning ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                    {planning ? 'Running dry-run...' : 'Dry-run local deployment'}
+                                </button>
+                                {planError && (
+                                    <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                        <span className="break-words">{planError}</span>
+                                    </div>
+                                )}
+                                {planResult && (
+                                    <div data-testid="evm-plan-result" className="bg-sky-950/30 border border-sky-900 rounded p-2 text-[10px] text-sky-200 space-y-1">
+                                        <div className="font-medium">Dry-run only | {planResult.contract_name}</div>
+                                        <div className="text-sky-300/80 break-all">
+                                            local address: {planResult.local_contract_address}
+                                        </div>
+                                        <div className="text-sky-300/80">
+                                            gas used: {planResult.gas_used} | {planResult.network} ({planResult.hardfork})
+                                        </div>
+                                        <div className="text-sky-300/80">
+                                            runtime matches build: {String(planResult.runtime_matches_build)} ({planResult.deployed_runtime_bytes} B) | broadcast: {String(planResult.broadcast)}
+                                        </div>
+                                        <div className="text-sky-300/70">
+                                            deployer: {planResult.deployer}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
                         </div>
                     </div>
                 )}
