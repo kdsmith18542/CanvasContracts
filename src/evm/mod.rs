@@ -396,9 +396,7 @@ impl Generator {
             ExprKind::ContractId => Ok(("address(this)".to_string(), SolType::Address)),
             ExprKind::BlockHeight => Ok(("_toU128(block.number)".to_string(), SolType::Uint128)),
             ExprKind::Now => Ok(("_toU128(block.timestamp)".to_string(), SolType::Uint128)),
-            ExprKind::Payment => reject(
-                "ExprKind::Payment is not supported yet (payable call-value handling is not generated)",
-            ),
+            ExprKind::Payment => Ok(("_toU128(msg.value)".to_string(), SolType::Uint128)),
             ExprKind::CheckedBinOp { op, left, right } => {
                 let (left_code, left_ty) = ctx.operand(left)?;
                 let (right_code, right_ty) = ctx.operand(right)?;
@@ -494,12 +492,11 @@ impl Generator {
                 "ExprKind::VerifySignature is not supported yet (Ed25519 has no EVM precompile)",
             ),
             ExprKind::StorageGet { map, key } => {
-                let info = ctx
-                    .maps
-                    .get(map)
-                    .ok_or_else(|| CanvasError::Validation(format!(
+                let info = ctx.maps.get(map).ok_or_else(|| {
+                    CanvasError::Validation(format!(
                         "EVM Solidity back end: StorageGet targets undeclared map `{map}`"
-                    )))?;
+                    ))
+                })?;
                 let (key_code, key_ty) = ctx.operand(key)?;
                 if key_ty != info.key {
                     return reject(format!(
@@ -510,9 +507,9 @@ impl Generator {
                 }
                 Ok((format!("{0}[{key_code}]", info.name), info.value))
             }
-            ExprKind::StorageTake { .. } => reject(
-                "internal error: StorageTake must be emitted as a Bind statement",
-            ),
+            ExprKind::StorageTake { .. } => {
+                reject("internal error: StorageTake must be emitted as a Bind statement")
+            }
             ExprKind::AssetMerge { asset, left, right } => {
                 let _ = asset;
                 let (left_code, left_ty) = ctx.operand(left)?;
@@ -520,20 +517,11 @@ impl Generator {
                 if left_ty != SolType::Uint128 || right_ty != SolType::Uint128 {
                     return reject("AssetMerge requires two uint128 operands");
                 }
-                Ok((
-                    format!("({left_code} + {right_code})"),
-                    SolType::Uint128,
-                ))
+                Ok((format!("({left_code} + {right_code})"), SolType::Uint128))
             }
-            ExprKind::AssetMint {
-                asset,
-                cap,
-                amount,
-            } => {
+            ExprKind::AssetMint { asset, cap, amount } => {
                 if !ctx.declared_assets.contains(asset) {
-                    return reject(format!(
-                        "AssetMint references undeclared asset `{asset}`"
-                    ));
+                    return reject(format!("AssetMint references undeclared asset `{asset}`"));
                 }
                 let allowed = matches!(&ctx.handler.by, CallerSpec::Role(role) if role == cap);
                 if !allowed {
@@ -549,9 +537,7 @@ impl Generator {
             }
             ExprKind::AssetBurn { asset, cap, value } => {
                 if !ctx.declared_assets.contains(asset) {
-                    return reject(format!(
-                        "AssetBurn references undeclared asset `{asset}`"
-                    ));
+                    return reject(format!("AssetBurn references undeclared asset `{asset}`"));
                 }
                 let allowed = matches!(&ctx.handler.by, CallerSpec::Role(role) if role == cap);
                 if !allowed {
@@ -839,6 +825,7 @@ fn emit_handler(
     maps: &BTreeMap<String, MapInfo>,
     typestate: &TypestateInfo,
     declared_assets: &BTreeSet<String>,
+    payable_contract: bool,
 ) -> CanvasResult<String> {
     let access_modifier = match &handler.by {
         CallerSpec::Anyone => String::new(),
@@ -898,11 +885,34 @@ fn emit_handler(
     if let Some(next) = next_state {
         body.push_str(&format!("        _canvasState = {next};\n"));
     }
+    let payable = if payable_contract { " payable" } else { "" };
     Ok(format!(
-        "    function {}({}) external{access_modifier} {{\n{body}    }}\n",
+        "    function {}({}) external{payable}{access_modifier} {{\n{body}    }}\n",
         handler.name,
         params.join(", ")
     ))
+}
+
+fn stmt_uses_payment(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Bind {
+            expr: ExprKind::Payment,
+            ..
+        } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().any(stmt_uses_payment) || else_body.iter().any(stmt_uses_payment),
+        _ => false,
+    }
+}
+
+fn contract_uses_payment(contract: &CoreContract) -> bool {
+    contract
+        .handlers
+        .iter()
+        .any(|handler| handler.body.iter().any(stmt_uses_payment))
 }
 
 /// Compile a CoreIR contract into a Solidity source file.
@@ -967,6 +977,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     }
     let mut generator = Generator::new();
     let mut functions = String::new();
+    let payable_contract = contract_uses_payment(contract);
     for handler in &contract.handlers {
         functions.push_str(&emit_handler(
             &mut generator,
@@ -974,6 +985,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
             &maps,
             &typestate,
             &declared_assets,
+            payable_contract,
         )?);
     }
     let mut events = String::new();

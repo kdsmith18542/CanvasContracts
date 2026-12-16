@@ -106,6 +106,14 @@ local EVM execution harness is a test oracle only.
   a checked `_toU128` conversion, `AssetMerge` as
   checked addition, `StorageGet`/`StorageTake`/`PutStorage`, events `Emit`,
   `Revert`, bindings and run-time `If`;
+- `ExprKind::Payment` lowers to `_toU128(msg.value)` (checked uint128
+  conversion). If any handler in a contract uses `Payment`, every generated
+  handler is marked `payable`, so value sent to a handler that does not read
+  payment is accepted and ignored as in CoreIR; contracts with no `Payment`
+  keep non-`payable` handlers. CoreIR's `Caller.payment` is optional while EVM
+  `msg.value` is always present: a missing payment cannot be distinguished from
+  a zero payment, so generated EVM handlers treat a zero-value call as
+  `Some(0)` (parity tests always pass an explicit payment, including zero);
 - `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
   `bytes` operands: generated code calls the helper `_canvasSha256(bytes
   memory)` which runs the EVM `sha256` precompile and returns a 32-byte
@@ -126,8 +134,7 @@ local EVM execution harness is a test oracle only.
 - queued sends (`CallContract`/`TransferValue`);
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`);
-- `Payment` (payable value handling) and `VerifySignature` (no Ed25519 EVM
-  precompile);
+- `VerifySignature` (no Ed25519 EVM precompile);
 - Solidity reserved words or invalid identifiers for handlers/events/storage
   suffixes; contract names are sanitized with a `Canvas` prefix.
 
@@ -142,7 +149,7 @@ upgrade-safe storage layout.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` (7 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (8 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
@@ -152,18 +159,22 @@ installed (it is a dev dependency), the test runs `solc` and requires
 successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
 check but still checks the generated source shape. Refusal tests cover
-non-map storage, `by actor` guards, undeclared state references and `Payment`;
+non-map storage, `by actor` guards, undeclared state references and
+`VerifySignature`;
 `asset_mint_requires_matching_role_and_declared_asset` and
 `asset_burn_requires_matching_role_declared_asset_and_unit_bind` cover
 mismatched capability/guard and undeclared-asset refusals plus valid
 role-guarded mint and `uint8` unit-bind source.
+`payment_generates_payable_handlers_and_msg_value_conversion` checks a
+Payment handler emits `external payable` and `_toU128(msg.value)` while a
+contract without Payment has neither `payable` nor `msg.value`.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (11 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (12 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -225,7 +236,14 @@ the same call sequences with the CoreIR reference `Interpreter`:
   balance 60 (including a `Burned` event carrying the unit burn result);
   burning 100 fails atomically leaving 60; burning the remaining 60 brings the
   balance to 0; after revoking Minter another burn fails and the balance stays
-  0 (matching slot 1 storage).
+  0 (matching slot 1 storage);
+- a CCL Vault executes `Payment` as EVM `msg.value`: deposit 100 from Alice
+  then deposit 0 and 25 from Bob, balance queries (including 7 wei sent to the
+  non-reading `balance` handler, which is accepted because all handlers of a
+  payment contract are payable), and a final deposit of 1 match CoreIR events
+  with explicit `with_payment(...)` callers; the amount-map value keyed by
+  text `"escrow"` is read at slot 0 using Solidity's
+  `keccak256(raw_key . slot)` mapping slot formula and equals 126.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -236,7 +254,12 @@ include an optional `block: { number, timestamp }` header built with
 `@ethereumjs/block`; deployment and all calls then run against that header.
 For role tests the harness recursively loads `@openzeppelin/contracts` import
 dependencies, supports `bytes32` ABI arguments, and decodes indexed event
-parameters from topics (for AccessControl `RoleGranted`/`RoleRevoked`).
+parameters from topics (for AccessControl `RoleGranted`/`RoleRevoked`). Calls
+may include a `value` (wei, decimal or 0x-hex string); the harness funds caller
+accounts for value transfers. Mapping storage reads hash `keccak256(raw_key .
+slot)`: value keys use their 32-byte ABI word and string/bytes keys use the raw
+key bytes (the earlier double-hash for dynamic keys was fixed after the Vault
+payment test exposed it).
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
 deployment path, `by actor` guards, queued sends, signature parity, broader

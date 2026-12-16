@@ -1572,6 +1572,131 @@ contract Burnable {
     assert_eq!(evm["storage"][0]["value"], "0");
 }
 
+#[test]
+fn ccl_payment_deposit_matches_evm_msg_value_and_payable_handlers() {
+    const VAULT_CCL: &str = r#"
+contract Vault {
+  asset Native: u128
+
+  storage {
+    held: Map<text, Native>
+  }
+
+  handler deposit()
+    by anyone
+    uses write(held), read(held), emit(Received)
+  {
+    held.put("escrow", payment)
+    emit Received(sender, held.get("escrow"))
+  }
+
+  handler balance()
+    by anyone
+    uses read(held), emit(Held)
+  {
+    emit Held(held.get("escrow"))
+  }
+}
+"#;
+    let contract = parse_contract(VAULT_CCL).expect("vault CCL must parse");
+    let core = contract.to_core().expect("vault CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled
+        .source
+        .contains("function deposit() external payable {"));
+    assert!(compiled
+        .source
+        .contains("function balance() external payable {"));
+    assert!(compiled.source.contains("uint128 v0 = _toU128(msg.value);"));
+    let calls = json!([
+        {"name": "deposit", "args": [], "caller": ALICE, "value": "100"},
+        {"name": "deposit", "args": [], "caller": BOB, "value": "0"},
+        {"name": "deposit", "args": [], "caller": BOB, "value": "25"},
+        {"name": "balance", "args": []},
+        {"name": "balance", "args": [], "caller": CAROL, "value": "7"},
+        {"name": "deposit", "args": [], "caller": ALICE, "value": "1"},
+        {"name": "balance", "args": []},
+    ]);
+    let reads = json!([
+        {"keyType": "string", "key": "escrow", "slotIndex": 0, "valueType": "uint128"},
+    ]);
+    let Some(evm) = run_evm(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        reads.as_array().unwrap(),
+    ) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(core);
+    let alice = Caller::anyone().with_address(ALICE);
+    let bob = Caller::anyone().with_address(BOB);
+    let carol = Caller::anyone().with_address(CAROL);
+    let deployer = Caller::anyone().with_address(DEPLOYER);
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "deposit",
+        &[],
+        &alice.clone().with_payment(100),
+        "deposit 100 from alice",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][1],
+        "deposit",
+        &[],
+        &bob.clone().with_payment(0),
+        "zero-value deposit matches CoreIR payment 0",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][2],
+        "deposit",
+        &[],
+        &bob.clone().with_payment(25),
+        "deposit 25 from bob",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][3],
+        "balance",
+        &[],
+        &deployer.clone().with_payment(0),
+        "balance after deposits",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "balance",
+        &[],
+        &carol.clone().with_payment(7),
+        "value sent to non-reading handler is accepted and ignored",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "deposit",
+        &[],
+        &alice.clone().with_payment(1),
+        "deposit 1 from alice",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][6],
+        "balance",
+        &[],
+        &deployer.clone().with_payment(0),
+        "final balance",
+    );
+    assert_eq!(
+        interpreter
+            .balance("held", &Value::Text("escrow".to_string()))
+            .unwrap(),
+        126
+    );
+    assert_eq!(evm["storage"][0]["value"], "126");
+}
+
 fn hash_contract() -> CoreContract {
     CoreContract::new("Hashes")
         .with_handler(Handler {

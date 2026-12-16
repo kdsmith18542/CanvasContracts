@@ -455,6 +455,43 @@ fn asset_burn_requires_matching_role_declared_asset_and_unit_bind() {
 }
 
 #[test]
+fn payment_generates_payable_handlers_and_msg_value_conversion() {
+    let paying = CoreContract::new("Vault").with_handler(Handler {
+        name: "deposit".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![Stmt::Bind {
+            result: ValueId(0),
+            linear: true,
+            expr: ExprKind::Payment,
+        }],
+        sends: vec![],
+    });
+    let compiled = compile_core_to_solidity(&paying).unwrap();
+    assert!(compiled
+        .source
+        .contains("function deposit() external payable {"));
+    assert!(compiled.source.contains("uint128 v0 = _toU128(msg.value);"));
+
+    let plain = CoreContract::new("Plain").with_handler(Handler {
+        name: "ping".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![],
+        sends: vec![],
+    });
+    let compiled_plain = compile_core_to_solidity(&plain).unwrap();
+    assert!(!compiled_plain.source.contains("payable"));
+    assert!(!compiled_plain.source.contains("msg.value"));
+}
+
+#[test]
 fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
     let scalar = CoreContract::new("ScalarStorage")
         .with_storage(vec![StorageField {
@@ -485,7 +522,7 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
         .to_string()
         .contains("undeclared state `Open`"));
 
-    let payment = CoreContract::new("Payment").with_handler(Handler {
+    let signature = CoreContract::new("Signature").with_handler(Handler {
         name: "main".to_string(),
         by: CallerSpec::Anyone,
         uses: vec![],
@@ -494,13 +531,17 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
         params: vec![],
         body: vec![Stmt::Bind {
             result: ValueId(0),
-            linear: true,
-            expr: ExprKind::Payment,
+            linear: false,
+            expr: ExprKind::VerifySignature {
+                message: Operand::Lit(Literal::Text("message".to_string())),
+                signature: Operand::Lit(Literal::Bytes(vec![0u8; 64])),
+                public_key: Operand::Lit(Literal::Bytes(vec![0u8; 32])),
+            },
         }],
         sends: vec![],
     });
-    assert!(compile_core_to_solidity(&payment)
+    assert!(compile_core_to_solidity(&signature)
         .unwrap_err()
         .to_string()
-        .contains("Payment"));
+        .contains("VerifySignature"));
 }

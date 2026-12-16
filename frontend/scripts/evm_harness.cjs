@@ -278,16 +278,18 @@ async function readStorage(evm, contract, read) {
     const raw = await evm.stateManager.getStorage(contract, slot);
     return { slot: '0x' + word(read.slotIndex), value: decodeStorageValue(read.valueType, hex(raw)) };
   }
-  let keyHash;
+  let keyBytes;
   if (read.keyType === 'string') {
-    keyHash = keccak256(utf8ToBytes(read.key));
+    keyBytes = utf8ToBytes(read.key);
   } else if (read.keyType === 'bytes') {
-    keyHash = keccak256(hexToBytes(read.key));
+    keyBytes = hexToBytes(read.key);
   } else {
-    keyHash = hexToBytes('0x' + encodeStatic(read.keyType, read.key));
+    keyBytes = hexToBytes('0x' + encodeStatic(read.keyType, read.key));
   }
   const slotWord = word(read.slotIndex);
-  const slot = keccak256(concatBytes(keyHash, hexToBytes('0x' + slotWord)));
+  // Solidity mapping slots are keccak256(h(key) . slot), where h is the
+  // 32-byte ABI word for value keys and the raw bytes for string/bytes keys.
+  const slot = keccak256(concatBytes(keyBytes, hexToBytes('0x' + slotWord)));
   const raw = await evm.stateManager.getStorage(contract, slot);
   return { slot: hex(slot), value: decodeStorageValue(read.valueType, hex(raw)) };
 }
@@ -333,7 +335,15 @@ async function main() {
     const argsHex = encodeArgs(types, call.args || []);
     const caller = createAddressFromString(call.caller || request.deployCaller || '0x00000000000000000000000000000000000000ee');
     const data = toBytes(selectorHex + argsHex);
-    const { output } = await runCall(evm, caller, deployed, data, 0n, block);
+    const value = call.value === undefined ? 0n : BigInt(call.value);
+    const account = await evm.stateManager.getAccount(caller);
+    if (!account || account.balance < value) {
+      await evm.stateManager.putAccount(
+        caller,
+        createAccount({ nonce: account?.nonce ?? 0n, balance: 2n ** 255n }),
+      );
+    }
+    const { output } = await runCall(evm, caller, deployed, data, value, block);
     calls.push({ name: call.name, ...output });
   }
   const storage = [];
