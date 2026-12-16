@@ -121,8 +121,11 @@ survive separate CLI invocations; each command validates the file before use
 and saves only after a successful action. The state contains no deploy private
 key. Failed deployments leave the file unchanged, and an explicit mock BaaLS
 client is refused for rollout deployment so mock results never become saved
-receipts. There is no cross-process lock yet; drive one state file from one
-operator at a time.
+receipts. Mutating CLI commands hold an exclusive OS advisory lock on the
+adjacent `<state>.lock` file across load, compilation/deployment and save, so
+concurrent invocations cannot clobber each other's receipts; read-only commands
+see the last complete file. The lock is released when the process exits or the
+guard drops.
 
 ```bash
 canvas-contracts deployment rollout create --id release --name "Release" \

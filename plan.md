@@ -1852,8 +1852,8 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       Remaining plan gaps: full external SMT/nonlinear/bit-vector solving,
       ChronoNode/network Resurgence and dynamic `DecodeProof` lowering (BaaLS
       host functions still absent), generic cloud/IaC rollout backends and
-      cross-process rollout state locking; dedicated rollout UI controls
-      follow in item 86.
+      cross-process rollout state locking (implemented in item 87); dedicated
+      rollout UI controls follow in item 86.
     - Verified: full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **518 passed,
       0 failed, 13 ignored**; `cargo fmt --all -- --check`; strict root clippy;
       `cargo check --manifest-path fuzz/Cargo.toml`; Lean `lake build`
@@ -1881,12 +1881,42 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       Remaining plan gaps: full external SMT/nonlinear/bit-vector solving,
       ChronoNode/network Resurgence and dynamic `DecodeProof` lowering (BaaLS
       host functions still absent), generic cloud/IaC rollout backends, and
-      cross-process rollout state locking.
+      cross-process rollout state locking (implemented in item 87).
     - Verified with `cd frontend && npm run build` (`tsc` + Vite production
       build, 1443 modules, clean exit; only pre-existing module-typeless and
       chunk-size warnings). No Rust/Tauri code changed in this increment, so
       the previous round's 518-test, clippy, fuzz, Lean and Tauri checks remain
       the current Rust verification.
+
+87. **Cross-process locking for CLI rollout state** - done:
+    - `src/main.rs` adds `RolloutStateLock`/`acquire_rollout_state_lock`: an
+      exclusive OS advisory file lock (`std::fs::File::lock`) on the adjacent
+      `<state file>.lock` path, creating parent directories and retaining the
+      lock file after release. The guard is held across the entire
+      load-action-save cycle for all mutating CLI branches (`create`, `deploy`,
+      `activate`, `rollback`, `split`), including compilation/network deploy,
+      and drops on every success/error path. Read-only `list`/`show` do not
+      take the lock and read the last atomically replaced state file.
+    - This closes the concurrent deploy receipt-loss race: a second CLI
+      invocation now waits, reloads the first invocation's saved state, then
+      adds its receipt instead of overwriting it.
+    - Tests: new CLI unit test verifies the lock is exclusive across two
+      handles, creates nested parent directories and the `.lock` file, and
+      unblocks after the first guard drops. New `tests/rollout_cli_tests.rs`
+      concurrency test holds the first HTTP deploy response while a second
+      deploy process starts; it verifies the second process stays blocked and
+      makes no node request until release, then both succeed and the persisted
+      state contains both real backend receipts (blue `a…`, green `b…`).
+    - Updated `docs/reference/cli.md`, `docs/deployment/README.md`, `agents.md`
+      and `plan.md`. Remaining plan gaps: full external
+      SMT/nonlinear/bit-vector solving, ChronoNode/network Resurgence and
+      dynamic `DecodeProof` lowering (BaaLS host functions still absent), and
+      generic cloud/IaC rollout backends.
+    - Verified: `cargo test --bin canvas-contracts rollout_state_lock` (1
+      passed), `cargo test --test rollout_cli_tests` (4 passed), and full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**520 passed, 0 failed,
+      13 ignored**); `cargo fmt --all -- --check`, strict root clippy,
+      `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
 
 ## Working Agreements
 

@@ -10,7 +10,8 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -402,6 +403,101 @@ fn serve_mock_deploys(contract_ids: Vec<String>) -> (String, thread::JoinHandle<
     (format!("http://{address}"), handle)
 }
 
+fn write_json_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+/// Serves auth immediately, holds the first deploy response until the returned
+/// sender fires, and reports each deploy arrival through a channel. The accept
+/// loop keeps running while the first deploy is held, so a second deployment
+/// that bypassed the rollout state lock would reach the server early.
+fn serve_held_first_deploy(
+    contract_ids: Vec<String>,
+) -> (
+    String,
+    mpsc::Receiver<usize>,
+    mpsc::Sender<()>,
+    thread::JoinHandle<Vec<String>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (arrival_tx, arrival_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let mut accepted_deploys = 0usize;
+        let mut first_worker = None;
+        let mut release_rx = Some(release_rx);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while accepted_deploys < contract_ids.len() && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_http_request(&mut stream);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    if text.starts_with("POST /api/v1/auth/token ") {
+                        write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            r#"{"token":"rollout-lock-token"}"#,
+                        );
+                    } else if text.starts_with("POST /api/v1/contracts/deploy ") {
+                        let index = accepted_deploys;
+                        accepted_deploys += 1;
+                        arrival_tx.send(index).unwrap();
+                        requests.push(text);
+                        let id = contract_ids[index].clone();
+                        if index == 0 {
+                            let release = release_rx
+                                .take()
+                                .expect("first deploy holds the release receiver");
+                            first_worker = Some(thread::spawn(move || {
+                                let _ = release.recv_timeout(Duration::from_secs(20));
+                                write_json_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    &format!(r#"{{"contract_id":"{id}"}}"#),
+                                );
+                            }));
+                        } else {
+                            write_json_response(
+                                &mut stream,
+                                "200 OK",
+                                &format!(r#"{{"contract_id":"{id}"}}"#),
+                            );
+                        }
+                    } else {
+                        write_json_response(
+                            &mut stream,
+                            "404 Not Found",
+                            r#"{"error":"unexpected test request"}"#,
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("held deploy test server accept failed: {error}"),
+            }
+        }
+        if let Some(worker) = first_worker {
+            worker.join().unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), arrival_rx, release_tx, handle)
+}
+
 #[test]
 fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     let first_id = "1".repeat(64);
@@ -622,6 +718,151 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
         assert_eq!(json["deployer_hex"].as_str().unwrap().len(), 64);
         assert!(json["init_hex"].is_string());
     }
+}
+
+#[test]
+fn rollout_cli_serializes_concurrent_deploys_and_preserves_both_receipts() {
+    let first_id = "a".repeat(64);
+    let second_id = "b".repeat(64);
+    let (node_url, arrivals, release_first, server) =
+        serve_held_first_deploy(vec![first_id.clone(), second_id.clone()]);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    let state = temp.path().join("rollout-state.json");
+    let state_arg = state.to_str().unwrap();
+    let graph_path = fixture_path("simple_arithmetic.json");
+    let graph_arg = graph_path.to_str().unwrap();
+
+    let create = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "locked",
+            "--name",
+            "Locked Rollout",
+            "--mode",
+            "blue-green",
+            "--state",
+            state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "create rollout for concurrent deploy test");
+
+    let blue = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "deploy",
+            "--id",
+            "locked",
+            "--slot",
+            "blue",
+            "--input",
+            graph_arg,
+            "--key-env",
+            DEPLOY_KEY_ENV,
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    assert_eq!(
+        arrivals
+            .recv_timeout(Duration::from_secs(20))
+            .expect("blue deploy reached the mock node"),
+        0
+    );
+
+    let mut green = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "deploy",
+            "--id",
+            "locked",
+            "--slot",
+            "green",
+            "--input",
+            graph_arg,
+            "--key-env",
+            DEPLOY_KEY_ENV,
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    let mut exited_early = None;
+    while Instant::now() < wait_until {
+        if let Some(status) = green.try_wait().unwrap() {
+            exited_early = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        exited_early.is_none(),
+        "second deploy must wait for the rollout state lock; exited early with {exited_early:?}"
+    );
+    assert!(
+        arrivals.try_recv().is_err(),
+        "second deploy reached the node while the first held the rollout state lock"
+    );
+
+    release_first.send(()).unwrap();
+    let blue_output = blue.wait_with_output().unwrap();
+    assert_success(&blue_output, "concurrent blue deploy");
+    let green_output = green.wait_with_output().unwrap();
+    assert_success(&green_output, "concurrent green deploy");
+
+    let persisted: RolloutState =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    let rollout = &persisted.rollouts[0];
+    assert_eq!(rollout.slots.len(), 2);
+    assert_eq!(rollout.slots["blue"].contract_id, first_id);
+    assert_eq!(rollout.slots["green"].contract_id, second_id);
+    assert_eq!(
+        rollout.slots["blue"].slot,
+        canvas_contracts::deployment::RolloutSlot::Blue
+    );
+    assert_eq!(
+        rollout.slots["green"].slot,
+        canvas_contracts::deployment::RolloutSlot::Green
+    );
+
+    let second_arrival = arrivals
+        .recv_timeout(Duration::from_secs(5))
+        .expect("green deploy reached the node after the lock was released");
+    assert_eq!(second_arrival, 1);
+    let requests = server.join().unwrap();
+    let deploy_requests = requests
+        .iter()
+        .filter(|request| request.starts_with("POST /api/v1/contracts/deploy "))
+        .count();
+    assert_eq!(deploy_requests, 2);
 }
 
 #[test]

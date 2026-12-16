@@ -1475,6 +1475,36 @@ fn load_rollout_manager(
     Ok(manager)
 }
 
+/// Exclusive advisory lock for one rollout state file. The adjacent `.lock`
+/// file is retained after release (the OS lock is released when this guard
+/// drops) so lock-file creation races are avoided.
+struct RolloutStateLock {
+    _file: std::fs::File,
+}
+
+fn acquire_rollout_state_lock(state_path: &str) -> CanvasResult<RolloutStateLock> {
+    let path = std::path::Path::new(state_path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(CanvasError::Io)?;
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        CanvasError::Validation("Rollout state path has no file name".to_string())
+    })?;
+    let lock_path = path.with_file_name(format!("{}.lock", file_name.to_string_lossy()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(CanvasError::Io)?;
+    file.lock().map_err(CanvasError::Io)?;
+    Ok(RolloutStateLock { _file: file })
+}
+
 fn save_rollout_state(state_path: &str, manager: &RolloutManager) -> CanvasResult<()> {
     let path = std::path::Path::new(state_path);
     if let Some(parent) = path
@@ -1608,6 +1638,7 @@ fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> 
             state,
             json,
         } => {
+            let _lock = acquire_rollout_state_lock(state)?;
             let manager = load_rollout_manager(config_manager, state)?;
             let rollout = manager.create_rollout(
                 id,
@@ -1628,6 +1659,7 @@ fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> 
             state,
             json,
         } => {
+            let _lock = acquire_rollout_state_lock(state)?;
             let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
             let graph: VisualGraph =
                 serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
@@ -1680,6 +1712,7 @@ fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> 
             state,
             json,
         } => {
+            let _lock = acquire_rollout_state_lock(state)?;
             let manager = load_rollout_manager(config_manager, state)?;
             manager.activate_slot(id, (*slot).into())?;
             save_rollout_state(state, &manager)?;
@@ -1689,6 +1722,7 @@ fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> 
             print_rollout_summary(&rollout, *json)
         }
         RolloutCommands::Rollback { id, state, json } => {
+            let _lock = acquire_rollout_state_lock(state)?;
             let manager = load_rollout_manager(config_manager, state)?;
             manager.rollback(id)?;
             save_rollout_state(state, &manager)?;
@@ -1704,6 +1738,7 @@ fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> 
             state,
             json,
         } => {
+            let _lock = acquire_rollout_state_lock(state)?;
             let manager = load_rollout_manager(config_manager, state)?;
             manager.update_canary_split(id, *stable, *canary)?;
             save_rollout_state(state, &manager)?;
@@ -3035,8 +3070,8 @@ fn validate_graph(input: &str, config_manager: &ConfigManager) -> CanvasResult<(
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_simulate_arg, load_simulate_storage, parse_simulate_arg, read_private_key_file,
-        resolve_deploy_private_key,
+        acquire_rollout_state_lock, encode_simulate_arg, load_simulate_storage, parse_simulate_arg,
+        read_private_key_file, resolve_deploy_private_key,
     };
     use std::fs;
 
@@ -3170,5 +3205,33 @@ mod tests {
 
         let key = read_private_key_file(key_path.to_str().unwrap()).unwrap();
         assert_eq!(key, "deadbeef");
+    }
+
+    #[test]
+    fn rollout_state_lock_is_exclusive_and_creates_parent_and_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("nested").join("state.json");
+        let state_arg = state_path.to_str().unwrap().to_string();
+        let first = acquire_rollout_state_lock(&state_arg).unwrap();
+        assert!(dir.path().join("nested").is_dir());
+        assert!(dir.path().join("nested").join("state.json.lock").is_file());
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let second_path = state_arg.clone();
+        let second = std::thread::spawn(move || {
+            let _lock = acquire_rollout_state_lock(&second_path).unwrap();
+            ready_tx.send(()).unwrap();
+        });
+        assert!(
+            ready_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "second lock must wait while the first guard is held"
+        );
+        drop(first);
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second lock acquired after first released");
+        second.join().unwrap();
     }
 }

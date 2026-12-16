@@ -731,8 +731,13 @@ real BaaLS deployment backend. Commands load a local state file (default
 action, and save the updated file only when the action succeeds. State contains
 rollout definitions, the active slot, routing metadata and
 `canvas.rollout-receipt.v1` receipts produced by successful backend
-deployments; it never contains the deploy private key. Use one state file per
-operator because there is no cross-process file lock yet.
+deployments; it never contains the deploy private key. Mutating commands take
+an exclusive OS advisory lock on the adjacent `<state>.lock` file before
+loading state and hold it through compile/deploy/save, so concurrent CLI
+mutations are serialized and cannot overwrite each other's receipts. The lock
+file is retained after release; the OS releases the lock when the process
+exits. Read-only `list`/`show` read the last atomically replaced state file
+without waiting for a deployment in progress.
 
 ```bash
 canvas-contracts deployment rollout create --id release --name "Release" \

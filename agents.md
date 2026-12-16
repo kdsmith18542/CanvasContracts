@@ -690,8 +690,12 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   persistent `canvas.rollout-state.v1` JSON file (default `rollout-state.json`),
   performs one action and saves only on success; state contains rollout
   definitions, routing metadata and real backend receipts, never the deploy
-  private key, and there is no cross-process file lock yet. Tauri exposes the
-  session-local manager through `list_rollouts`/`get_rollout`/`create_rollout`/
+  private key. Mutating CLI commands hold an exclusive OS advisory lock on the
+  adjacent `<state>.lock` file across load/action/save (read-only commands do
+  not take it), so concurrent invocations cannot clobber each other's
+  receipts; the lock file is retained and the OS releases the lock on guard
+  drop/process exit. Tauri exposes the session-local manager through
+  `list_rollouts`/`get_rollout`/`create_rollout`/
   `deploy_rollout_slot`/`activate_rollout_slot`/`rollback_rollout`/
   `update_rollout_split`, with typed `TauriService` wrappers. The Monitor
   panel's `RolloutPanel.tsx` exposes create/deploy/activate/rollback/split
