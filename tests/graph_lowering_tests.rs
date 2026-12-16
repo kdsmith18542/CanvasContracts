@@ -1145,7 +1145,11 @@ fn connected_read_key_requires_the_same_dynamic_key_written_on_an_unconditional_
     }
 }
 
-fn dynamic_if_branch_values_graph(flag: bool) -> VisualGraph {
+fn dynamic_if_branch_values_graph(
+    flag: bool,
+    shared_read_key: &str,
+    else_write_key: &str,
+) -> VisualGraph {
     let mut graph = VisualGraph::new("Dynamic Branch Values");
     let start = Uuid::new_v4();
     let write_seed = Uuid::new_v4();
@@ -1226,8 +1230,8 @@ fn dynamic_if_branch_values_graph(flag: bool) -> VisualGraph {
     graph.add_node(read_node(then_read, "seed"));
     graph.add_node(write_node(then_write, "a", None));
     graph.add_node(read_node(else_read, "seed"));
-    graph.add_node(write_node(else_write, "b", None));
-    graph.add_node(read_node(shared_read, "seed"));
+    graph.add_node(write_node(else_write, else_write_key, None));
+    graph.add_node(read_node(shared_read, shared_read_key));
     graph.add_node(
         VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
             "flow_in",
@@ -1255,7 +1259,7 @@ fn dynamic_if_branch_values_graph(flag: bool) -> VisualGraph {
 #[test]
 fn dynamic_if_branch_local_value_nodes_lower_when_shared_tail_produces_result() {
     for flag in [true, false] {
-        let graph = dynamic_if_branch_values_graph(flag);
+        let graph = dynamic_if_branch_values_graph(flag, "seed", "b");
         let name = if flag {
             "dynamic_branch_values_true"
         } else {
@@ -1296,6 +1300,72 @@ fn dynamic_if_branch_local_value_nodes_lower_when_shared_tail_produces_result() 
         let tree = canvas_contracts::ccl::parse_contract(&migrated.text).unwrap();
         assert_eq!(tree.canonical_text(), migrated.text);
         assert_eq!(tree.to_core().unwrap(), migrated.contract);
+    }
+}
+
+#[test]
+fn shared_branch_writes_become_definite_only_when_both_arms_write_the_key() {
+    for flag in [true, false] {
+        let graph = dynamic_if_branch_values_graph(flag, "a", "a");
+        let name = if flag {
+            "dynamic_branch_shared_write_true"
+        } else {
+            "dynamic_branch_shared_write_false"
+        };
+        assert_lowering_fidelity(name, &graph);
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        let if_stmt = handler
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => Some((then_body, else_body)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: expected runtime If"));
+        for (branch, body) in [("then", if_stmt.0), ("else", if_stmt.1)] {
+            assert!(
+                body.iter().any(|stmt| matches!(
+                    stmt,
+                    Stmt::PutStorage {
+                        key: Operand::Lit(Literal::Text(key)),
+                        ..
+                    } if key == "a"
+                )),
+                "{name}: {branch} branch should write key `a`: {body:?}"
+            );
+        }
+        assert!(
+            handler.body.iter().any(|stmt| matches!(
+                stmt,
+                Stmt::Bind {
+                    expr: ExprKind::StorageGet {
+                        key: Operand::Lit(Literal::Text(key)),
+                        ..
+                    },
+                    ..
+                } if key == "a"
+            )),
+            "{name}: shared tail should read the key both branches wrote: {:?}",
+            handler.body
+        );
+    }
+}
+
+#[test]
+fn branch_local_write_is_not_definite_for_the_shared_tail() {
+    for flag in [true, false] {
+        let graph = dynamic_if_branch_values_graph(flag, "a", "b");
+        let error = lowering_error(&graph);
+        assert!(
+            error.contains("reads key `a` before any WriteStorage")
+                && error.contains("GraphExecutor would read null"),
+            "{error}"
+        );
     }
 }
 

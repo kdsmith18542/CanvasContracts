@@ -216,7 +216,11 @@ signatures never satisfy `--trusted-signers`.
   and `ReadStorage` accepts a connected dynamic `text` key only when the same
   runtime key operand was written earlier by an unconditional scalar
   `WriteStorage` (dominating write), otherwise it is refused to avoid
-  `null`-vs-typed-default drift. A map with `max_entries:
+  `null`-vs-typed-default drift. Constant-key definite-write tracking is
+  path-sensitive across dynamic branches (a key is definite after a merge only
+  if both arms wrote it); repeated amount-map writes are refused using
+  may-write (union) tracking so a shared-tail second write after a one-arm
+  write is rejected. A map with `max_entries:
   Some(N)` aborts `PutStorage` of a new key with `MapFull { map, max }` / JSON
   `map_full` once it holds `N` entries; existing-key updates and inserts after
   `StorageTake` frees a key still work. CCL spells bounded maps

@@ -138,7 +138,12 @@ reviewer.
   overwrite scalar entries (matching `GraphExecutor`) and repeated writes are
   allowed. Scalar maps get a migration note; `ReadStorage` of a missing key is
   still refused because `GraphExecutor` returns `null` while CoreIR returns a
-  typed default (`0`, `false`, empty text/bytes).
+  typed default (`0`, `false`, empty text/bytes). Reachability is path-sensitive
+  across dynamic branches: a constant key is definitely written only if it was
+  written on every path reaching the read. Keys written in only one branch do
+  not count after the merge; if both arms write the same key, the shared tail
+  may read it. Amount-map repeated-write refusal uses may-write (union)
+  tracking, so a shared-tail second write after a one-arm write is refused.
 - A connected dynamic `ReadStorage` key is safe when the same key value was
   written earlier by an unconditional scalar `WriteStorage` (`storage.put`
   overwrites, then `storage.get` finds that entry in both engines). Such
@@ -209,7 +214,9 @@ reviewer.
   while CoreIR amount-map `put` accumulates; repeated scalar text/bool writes
   are allowed because `put` overwrites them in both engines.
 - **`ReadStorage` before any write of that key**: `GraphExecutor` reads `null`
-  while CoreIR returns a typed default.
+  while CoreIR returns a typed default. A write inside only one dynamic branch
+  is not a definite write after the merge (or in the other branch); it becomes
+  definite only when both arms write the key.
 - **Connected (dynamic) storage keys**: `WriteStorage` accepts a connected
   `text` key for scalar `text`/`bool` maps (overwriting entries in both
   engines) and refuses connected keys for amount maps because `GraphExecutor`

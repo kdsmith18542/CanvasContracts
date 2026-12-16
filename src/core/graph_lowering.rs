@@ -158,6 +158,7 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         values: HashMap::new(),
         value_types: HashMap::new(),
         written_keys: Vec::new(),
+        possibly_written_keys: Vec::new(),
         dynamic_written_keys: Vec::new(),
         last_value: None,
         storage_used: false,
@@ -199,7 +200,12 @@ struct Lowerer<'a> {
     values: HashMap<(NodeId, String), Operand>,
     /// CoreIR type of each value operand produced by a node.
     value_types: HashMap<(NodeId, String), CoreType>,
+    /// Constant keys definitely written on every path reaching this point.
     written_keys: Vec<String>,
+    /// Constant keys written on at least one path reaching this point. Used for
+    /// amount-map repeated-write refusal (any possibly repeated write is unsafe
+    /// because GraphExecutor overwrites while CoreIR accumulates).
+    possibly_written_keys: Vec<String>,
     /// Dynamic text key operands written on the current unconditional path.
     /// A later `ReadStorage` with the same operand is guaranteed to find the
     /// entry in both GraphExecutor and CoreIR, avoiding null-vs-default drift.
@@ -212,6 +218,16 @@ struct Lowerer<'a> {
     sends: Vec<SendMessage>,
     branch_depth: usize,
     notes: Vec<String>,
+}
+
+#[derive(Default)]
+struct BranchWrites {
+    /// Keys definitely written on this branch's path beyond the outer state.
+    definite_keys: Vec<String>,
+    /// Keys possibly written on this branch (union for amount-write checks).
+    possible_keys: Vec<String>,
+    /// Dynamic key operands definitely written on this branch beyond outer.
+    definite_dynamic_keys: Vec<Operand>,
 }
 
 impl Lowerer<'_> {
@@ -323,13 +339,16 @@ impl Lowerer<'_> {
         label: &str,
         branch_name: &str,
         allow_value_nodes: bool,
-    ) -> Result<(Vec<Stmt>, Option<Operand>), GraphLoweringError> {
+    ) -> Result<(Vec<Stmt>, Option<Operand>, BranchWrites), GraphLoweringError> {
         self.flow
             .insert((if_id, "true_flow".to_string()), port == "true_flow");
         self.flow
             .insert((if_id, "false_flow".to_string()), port == "false_flow");
         let outer_statements = std::mem::take(&mut self.statements);
         let outer_last = self.last_value.clone();
+        let outer_written = self.written_keys.clone();
+        let outer_possible = self.possibly_written_keys.clone();
+        let outer_dynamic = self.dynamic_written_keys.clone();
         self.branch_depth += 1;
         let result = (|| -> Result<(Vec<Stmt>, Option<Operand>), GraphLoweringError> {
             for node_id in branch_nodes {
@@ -359,7 +378,30 @@ impl Lowerer<'_> {
         self.branch_depth -= 1;
         self.statements = outer_statements;
         self.last_value = outer_last;
-        result
+        let branch_written = std::mem::replace(&mut self.written_keys, outer_written.clone());
+        let branch_possible =
+            std::mem::replace(&mut self.possibly_written_keys, outer_possible.clone());
+        let branch_dynamic =
+            std::mem::replace(&mut self.dynamic_written_keys, outer_dynamic.clone());
+        let (statements, last_value) = result?;
+        Ok((
+            statements,
+            last_value,
+            BranchWrites {
+                definite_keys: branch_written
+                    .into_iter()
+                    .filter(|key| !outer_written.contains(key))
+                    .collect(),
+                possible_keys: branch_possible
+                    .into_iter()
+                    .filter(|key| !outer_possible.contains(key))
+                    .collect(),
+                definite_dynamic_keys: branch_dynamic
+                    .into_iter()
+                    .filter(|key| !outer_dynamic.contains(key))
+                    .collect(),
+            },
+        ))
     }
 
     fn lower_dynamic_if(
@@ -433,7 +475,7 @@ impl Lowerer<'_> {
         let branch_result_mode = branch_has_result && !shared_has_result && !later_other_result;
         let allow_value_nodes = shared_has_result || branch_result_mode;
 
-        let (mut then_body, then_last) = self.lower_branch_nodes(
+        let (mut then_body, then_last, then_writes) = self.lower_branch_nodes(
             node.id,
             "true_flow",
             &then_nodes,
@@ -441,7 +483,7 @@ impl Lowerer<'_> {
             "then",
             allow_value_nodes,
         )?;
-        let (mut else_body, else_last) = self.lower_branch_nodes(
+        let (mut else_body, else_last, else_writes) = self.lower_branch_nodes(
             node.id,
             "false_flow",
             &else_nodes,
@@ -449,6 +491,27 @@ impl Lowerer<'_> {
             "else",
             allow_value_nodes,
         )?;
+        for key in &then_writes.definite_keys {
+            if else_writes.definite_keys.contains(key) && !self.written_keys.contains(key) {
+                self.written_keys.push(key.clone());
+            }
+        }
+        for key in then_writes
+            .possible_keys
+            .iter()
+            .chain(else_writes.possible_keys.iter())
+        {
+            if !self.possibly_written_keys.contains(key) {
+                self.possibly_written_keys.push(key.clone());
+            }
+        }
+        for key in &then_writes.definite_dynamic_keys {
+            if else_writes.definite_dynamic_keys.contains(key)
+                && !self.dynamic_written_keys.contains(key)
+            {
+                self.dynamic_written_keys.push(key.clone());
+            }
+        }
         if branch_result_mode {
             let mut emitted = false;
             if let Some(value) = then_last {
@@ -746,7 +809,10 @@ impl Lowerer<'_> {
                     )));
                 }
                 if let Some(key) = &constant_key {
-                    if self.written_keys.iter().any(|written| written == key)
+                    if self
+                        .possibly_written_keys
+                        .iter()
+                        .any(|written| written == key)
                         && self
                             .storage_value_type
                             .as_ref()
@@ -760,12 +826,18 @@ impl Lowerer<'_> {
                     if !self.written_keys.iter().any(|written| written == key) {
                         self.written_keys.push(key.clone());
                     }
+                    if !self
+                        .possibly_written_keys
+                        .iter()
+                        .any(|written| written == key)
+                    {
+                        self.possibly_written_keys.push(key.clone());
+                    }
                 } else {
-                    if self.branch_depth == 0
-                        && !self
-                            .dynamic_written_keys
-                            .iter()
-                            .any(|written| written == &key_operand)
+                    if !self
+                        .dynamic_written_keys
+                        .iter()
+                        .any(|written| written == &key_operand)
                     {
                         self.dynamic_written_keys.push(key_operand.clone());
                     }
