@@ -401,6 +401,60 @@ fn asset_mint_requires_matching_role_and_declared_asset() {
 }
 
 #[test]
+fn asset_burn_requires_matching_role_declared_asset_and_unit_bind() {
+    let burn_contract = |by: CallerSpec, asset: &str, cap: &str| {
+        CoreContract::new("BurnGate")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_roles(&["Burner"])
+            .with_handler(Handler {
+                name: "burn".to_string(),
+                by,
+                uses: vec![],
+                in_state: None,
+                next_state: None,
+                params: vec![Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                }],
+                body: vec![Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::AssetBurn {
+                        asset: asset.to_string(),
+                        cap: cap.to_string(),
+                        value: Operand::Param(0),
+                    },
+                }],
+                sends: vec![],
+            })
+    };
+    let anyone = burn_contract(CallerSpec::Anyone, "Coin", "Burner");
+    assert!(compile_core_to_solidity(&anyone)
+        .unwrap_err()
+        .to_string()
+        .contains("only allowed in a handler guarded by `by role Burner`"));
+    let wrong_cap = burn_contract(CallerSpec::Role("Burner".to_string()), "Coin", "Other");
+    assert!(compile_core_to_solidity(&wrong_cap)
+        .unwrap_err()
+        .to_string()
+        .contains("only allowed in a handler guarded by `by role Other`"));
+    let missing_asset = burn_contract(CallerSpec::Role("Burner".to_string()), "Missing", "Burner");
+    assert!(compile_core_to_solidity(&missing_asset)
+        .unwrap_err()
+        .to_string()
+        .contains("undeclared asset `Missing`"));
+    let valid = burn_contract(CallerSpec::Role("Burner".to_string()), "Coin", "Burner");
+    let compiled = compile_core_to_solidity(&valid).unwrap();
+    assert!(compiled
+        .source
+        .contains("onlyRole(keccak256(bytes(\"Burner\")))"));
+    assert!(compiled.source.contains("uint8 v0 = uint8(0);"));
+}
+
+#[test]
 fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
     let scalar = CoreContract::new("ScalarStorage")
         .with_storage(vec![StorageField {

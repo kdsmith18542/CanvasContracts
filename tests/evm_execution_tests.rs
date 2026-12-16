@@ -81,7 +81,9 @@ fn run_evm(source: &str, calls: &[JsonValue], storage_reads: &[JsonValue]) -> Op
 
 fn value_json(value: &Value) -> JsonValue {
     match value {
-        Value::Unit => JsonValue::Null,
+        // The generated EVM code represents unit as uint8(0); the harness
+        // decodes that ABI word as the string "0".
+        Value::Unit => json!("0"),
         Value::Bool(value) => json!(value),
         Value::UInt(value) => json!(value.to_string()),
         Value::Int(value) => json!(value.to_string()),
@@ -1399,6 +1401,175 @@ contract Token {
     assert_eq!(evm["storage"][0]["value"], "60");
     assert_eq!(evm["storage"][1]["value"], "40");
     assert_eq!(evm["storage"][2]["value"], "0");
+}
+
+#[test]
+fn ccl_token_role_burn_executes_and_preserves_balances_on_evm() {
+    const MINTER_ROLE: &str = "0x6e58ad548d72b425ea94c15f453bf26caddb061d82b2551db7fdd3cefe0e9940";
+    const BURNABLE_CCL: &str = r#"
+contract Burnable {
+  asset Coin: u128
+  role Minter
+
+  storage {
+    balances: Map<Address, Coin>
+  }
+
+  handler mint(to: Address, amount: u128)
+    by role Minter
+    uses write(balances), emit(Minted)
+  {
+    balances.put(to, Coin.mint(cap, amount))
+    emit Minted(to, amount)
+  }
+
+  handler burn(from: Address, amount: u128)
+    by role Minter
+    uses write(balances), emit(Burned)
+  {
+    let c = balances.take(from, amount)
+    let burned = Coin.burn(cap, c)
+    emit Burned(from, amount, burned)
+  }
+
+  handler balance_of(who: Address)
+    by anyone
+    uses read(balances), emit(Balance)
+  {
+    emit Balance(who, balances.get(who))
+  }
+}
+"#;
+    let contract = parse_contract(BURNABLE_CCL).expect("burnable CCL must parse");
+    let core = contract.to_core().expect("burnable CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled.source.contains(
+        "function burn(address p0, uint128 p1) external onlyRole(keccak256(bytes(\"Minter\")))"
+    ));
+    assert!(compiled.source.contains("uint8 v1 = uint8(0);"));
+    let calls = json!([
+        {"name": "mint", "args": [ALICE, "100"], "caller": BOB},
+        {"name": "grantRole", "args": [MINTER_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "hasRole", "args": [MINTER_ROLE, BOB]},
+        {"name": "mint", "args": [ALICE, "100"], "caller": BOB},
+        {"name": "burn", "args": [ALICE, "40"], "caller": BOB},
+        {"name": "balance_of", "args": [ALICE]},
+        {"name": "burn", "args": [ALICE, "100"], "caller": BOB},
+        {"name": "balance_of", "args": [ALICE]},
+        {"name": "burn", "args": [ALICE, "60"], "caller": BOB},
+        {"name": "balance_of", "args": [ALICE]},
+        {"name": "revokeRole", "args": [MINTER_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "burn", "args": [ALICE, "1"], "caller": BOB},
+        {"name": "balance_of", "args": [ALICE]},
+    ]);
+    let reads = json!([
+        {"keyType": "address", "key": ALICE, "slotIndex": 1, "valueType": "uint128"},
+    ]);
+    let Some(evm) = run_evm(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        reads.as_array().unwrap(),
+    ) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(core);
+    let bob = Caller::anyone().with_address(BOB);
+    let deployer = Caller::anyone().with_address(DEPLOYER);
+    let bob_minter = Caller::anyone().with_address(BOB).with_role("Minter");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "mint",
+        &[Value::Text(ALICE.to_string()), Value::UInt(100)],
+        &bob,
+        "mint without Minter role",
+    );
+    assert_eq!(evm["calls"][1]["ok"], true, "admin grant must succeed");
+    assert_eq!(
+        evm["calls"][2]["returnValue"],
+        format!("0x{}1", "0".repeat(63)),
+        "granted Minter role must be visible"
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][3],
+        "mint",
+        &[Value::Text(ALICE.to_string()), Value::UInt(100)],
+        &bob_minter,
+        "mint with Minter role",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "burn",
+        &[Value::Text(ALICE.to_string()), Value::UInt(40)],
+        &bob_minter,
+        "burn 40 with Minter role",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance after burn 40",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][6],
+        "burn",
+        &[Value::Text(ALICE.to_string()), Value::UInt(100)],
+        &bob_minter,
+        "over-burn must fail atomically",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][7],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance after failed over-burn",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][8],
+        "burn",
+        &[Value::Text(ALICE.to_string()), Value::UInt(60)],
+        &bob_minter,
+        "burn remaining 60",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][9],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance after full burn",
+    );
+    assert_eq!(evm["calls"][10]["ok"], true, "admin revoke must succeed");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][11],
+        "burn",
+        &[Value::Text(ALICE.to_string()), Value::UInt(1)],
+        &bob,
+        "burn after Minter revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][12],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance after revoked burn attempt",
+    );
+    assert_eq!(
+        interpreter
+            .balance("balances", &Value::Text(ALICE.to_string()))
+            .unwrap(),
+        0
+    );
+    assert_eq!(evm["storage"][0]["value"], "0");
 }
 
 fn hash_contract() -> CoreContract {

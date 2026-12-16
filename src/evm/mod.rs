@@ -34,6 +34,7 @@ enum SolType {
     Address,
     String,
     Bytes,
+    Unit,
 }
 
 impl SolType {
@@ -45,6 +46,7 @@ impl SolType {
             SolType::Address => "address",
             SolType::String => "string",
             SolType::Bytes => "bytes",
+            SolType::Unit => "uint8",
         }
     }
 
@@ -71,6 +73,7 @@ fn solidity_type(ty: &CoreType) -> CanvasResult<SolType> {
         CoreType::Address { .. } => Ok(SolType::Address),
         CoreType::Text => Ok(SolType::String),
         CoreType::Bytes => Ok(SolType::Bytes),
+        CoreType::Unit => Ok(SolType::Unit),
         CoreType::Asset(_) => Ok(SolType::Uint128),
         other => reject(format!(
             "does not support type {} in the current prototype",
@@ -300,7 +303,7 @@ fn literal_code(literal: &Literal) -> CanvasResult<(String, SolType)> {
         Literal::Bool(value) => Ok((value.to_string(), SolType::Bool)),
         Literal::Text(value) => Ok((sol_string_literal(value), SolType::String)),
         Literal::Bytes(value) => Ok((format!("hex\"{}\"", hex::encode(value)), SolType::Bytes)),
-        Literal::Unit => reject("does not support unit values in the current prototype"),
+        Literal::Unit => Ok(("uint8(0)".to_string(), SolType::Unit)),
     }
 }
 
@@ -437,6 +440,14 @@ impl Generator {
                     };
                     return Ok((code, SolType::Bool));
                 }
+                if matches!(left_ty, SolType::Bool | SolType::Unit)
+                    && !matches!(op, CompareOp::Eq | CompareOp::Ne)
+                {
+                    return reject(format!(
+                        "ordering comparisons on {} are not supported by Solidity",
+                        left_ty.base()
+                    ));
+                }
                 Ok((
                     format!("({left_code} {} {right_code})", compare_symbol(*op)),
                     SolType::Bool,
@@ -536,9 +547,24 @@ impl Generator {
                 }
                 Ok((amount_code, SolType::Uint128))
             }
-            ExprKind::AssetBurn { .. } => reject(
-                "capability-gated AssetBurn is not supported yet by the EVM prototype (unit result handling is pending)",
-            ),
+            ExprKind::AssetBurn { asset, cap, value } => {
+                if !ctx.declared_assets.contains(asset) {
+                    return reject(format!(
+                        "AssetBurn references undeclared asset `{asset}`"
+                    ));
+                }
+                let allowed = matches!(&ctx.handler.by, CallerSpec::Role(role) if role == cap);
+                if !allowed {
+                    return reject(format!(
+                        "AssetBurn with capability `{cap}` is only allowed in a handler guarded by `by role {cap}`"
+                    ));
+                }
+                let (_, value_ty) = ctx.operand(value)?;
+                if value_ty != SolType::Uint128 {
+                    return reject("AssetBurn requires a uint128 value operand");
+                }
+                Ok(("uint8(0)".to_string(), SolType::Unit))
+            }
         }
     }
 

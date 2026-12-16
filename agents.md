@@ -605,7 +605,11 @@ signatures never satisfy `--trusted-signers`.
   capability-gated `AssetMint { asset, cap, amount }` only when the asset is
   declared and handler guard is exactly `by role <cap>` (onlyRole enforces
   membership; expression lowers to checked uint128 amount, no supply tracking),
-  `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
+  `AssetBurn { asset, cap, value }` under matching `by role <cap>` and declared
+  asset with a uint128 value operand (returns unit), `unit` represented as
+  Solidity `uint8(0)` for literals/binds/event payloads with equality/inequality
+  supported (ordering on unit/bool refused), `HashSha256` for text/bytes
+  operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
@@ -618,17 +622,18 @@ signatures never satisfy `--trusted-signers`.
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
   yet; `by actor` guards, sends,
-  composite types, `Payment`, `VerifySignature`, `AssetBurn` (unit result
-  handling pending) are refused with reasons.
+  composite types, `Payment`, `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (6 tests) compiles `simple_arithmetic`,
+  `tests/evm_backend_tests.rs` (7 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
-  installed, plus refusal tests; `asset_mint_requires_matching_role_and_declared_asset`
-  checks mismatched capability/guard and undeclared-asset refusals and valid
-  role-guarded mint source.
+  installed, plus refusal tests;
+  `asset_mint_requires_matching_role_and_declared_asset` and
+  `asset_burn_requires_matching_role_declared_asset_and_unit_bind` check
+  mismatched capability/guard and undeclared-asset refusals and valid
+  role-guarded mint / uint8 unit-bind source.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
@@ -648,11 +653,16 @@ signatures never satisfy `--trusted-signers`.
   CCL Token executes through role-gated AssetMint: admin grants Minter, mint 100
   to Alice, transfer 40 Alice→Bob, balance events/storage 60/40/0 (role-guarded
   balances mapping is slot 1 after inherited AccessControl state), overdraw
-  atomicity, revoke Minter blocks further mint while balances stay 60/40/0).
+  atomicity, revoke Minter blocks further mint while balances stay 60/40/0,
+  and a CCL Burnable Token executes role-gated AssetBurn: burn 40 leaves 60
+  and emits Burned carrying the unit result, over-burn 100 fails atomically,
+  burning remaining 60 leaves slot-1 balance 0, and revoked Minter blocks
+  further burn).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
-  bytes32 ABI args and indexed event topics, and is a test oracle only. See
+  bytes32 ABI args, indexed event topics and uint8 unit words (`"0"`), and is a
+  test oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

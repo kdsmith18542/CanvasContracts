@@ -55,8 +55,19 @@ local EVM execution harness is a test oracle only.
   `onlyRole` modifier enforces role membership on every EVM call; the mint
   expression lowers to its checked uint128 `amount` operand (CoreIR asset
   amounts are not total-supply-tracked in this prototype). A mismatched
-  capability/guard or undeclared asset is refused. `AssetBurn` remains refused
-  until unit result handling is added;
+  capability/guard or undeclared asset is refused;
+- `ExprKind::AssetBurn { asset, cap, value }` is generated only when the asset
+  is declared and the handler guard is `by role <cap>`; the value operand must
+  be uint128 and the inherited `onlyRole` modifier enforces the capability.
+  The burn expression lowers to a `uint8(0)` unit value (and may appear in
+  unit event payloads); it matches CoreIR's typed burn semantics without
+  total-supply tracking. Mismatched capability/guard, undeclared asset and
+  non-uint128 value operands are refused;
+- `unit` values are represented as Solidity `uint8` zero: `Literal::Unit` and
+  unit-typed binds emit `uint8(0)` (for example `uint8 v1 = uint8(0);` after
+  `AssetBurn`). Equality/inequality comparisons on unit are supported;
+  ordering comparisons on unit or bool are refused. ABI event words for unit
+  decode as the string `"0"` in the execution harness;
 - contract typestate: declared `states` are indexed in order and stored in
   `uint256 private _canvasState`; a generated constructor initializes it to
   `initial_state` (or state index 0 when omitted). `in_state` emits a
@@ -114,9 +125,9 @@ local EVM execution harness is a test oracle only.
 - `by actor` guards (actor-to-address resolution is not generated yet);
 - queued sends (`CallContract`/`TransferValue`);
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
-  `Vault`, `Option`, `Result`, `BoundedVec`, `unit`);
-- `Payment` (payable value handling), `VerifySignature` (no Ed25519 EVM precompile),
-  `AssetBurn` (capability-gated burn with a unit result is pending);
+  `Vault`, `Option`, `Result`, `BoundedVec`);
+- `Payment` (payable value handling) and `VerifySignature` (no Ed25519 EVM
+  precompile);
 - Solidity reserved words or invalid identifiers for handlers/events/storage
   suffixes; contract names are sanitized with a `Canvas` prefix.
 
@@ -131,7 +142,7 @@ upgrade-safe storage layout.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` (6 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (7 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
@@ -142,16 +153,17 @@ successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
 check but still checks the generated source shape. Refusal tests cover
 non-map storage, `by actor` guards, undeclared state references and `Payment`;
-`asset_mint_requires_matching_role_and_declared_asset` covers mismatched
-capability/guard and undeclared-asset refusals plus valid role-guarded mint
-source.
+`asset_mint_requires_matching_role_and_declared_asset` and
+`asset_burn_requires_matching_role_declared_asset_and_unit_bind` cover
+mismatched capability/guard and undeclared-asset refusals plus valid
+role-guarded mint and `uint8` unit-bind source.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (10 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (11 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -207,7 +219,13 @@ the same call sequences with the CoreIR reference `Interpreter`:
   Alice -> Bob match CoreIR events, leave balances 60/40/0 in map slot 1 (slot
   0 is AccessControl state), reject an overdraw from Bob atomically while Bob
   stays at 40, and after revoking Minter a further mint fails while balances
-  remain 60/40/0.
+  remain 60/40/0;
+- a full CCL Burnable Token executes through role-gated `AssetBurn`: after
+  admin grants Minter and mints 100 to Alice, burning 40 succeeds and reports
+  balance 60 (including a `Burned` event carrying the unit burn result);
+  burning 100 fails atomically leaving 60; burning the remaining 60 brings the
+  balance to 0; after revoking Minter another burn fails and the balance stays
+  0 (matching slot 1 storage).
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -221,8 +239,8 @@ dependencies, supports `bytes32` ABI arguments, and decodes indexed event
 parameters from topics (for AccessControl `RoleGranted`/`RoleRevoked`).
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, `by actor` guards, `AssetBurn` capability handling,
-queued sends, signature parity, broader edge-case execution vectors,
+deployment path, `by actor` guards, queued sends, signature parity, broader
+edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).
