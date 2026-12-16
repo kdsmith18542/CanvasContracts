@@ -236,7 +236,8 @@ treat the remaining APIs as unstable:
 - `deployment` — deployment planning/monitoring helpers and legacy in-memory
   blue-green/canary simulations; the real `RolloutManager`/`BaalsRolloutBackend`
   staged BaaLS path with `canvas.rollout-receipt.v1` receipts is wired through
-  CLI `deployment rollout ...` and Tauri rollout commands/TS wrappers.
+  CLI `deployment rollout ...`, Tauri rollout commands/TS wrappers and the
+  desktop Monitor **Staged Rollouts** panel.
 - `monitoring` — health checker, metrics, circuit breaker, load balancer,
   profiler.
 - `sdk` — graph builder, plugin registry, template builder.

@@ -8,9 +8,9 @@ status see [plan.md](../../plan.md).
 > `deployment rollout ...` (persistent staged blue/green and canary deployments
 > with real BaaLS receipts) and `monitor profile` (measured
 > compile timing/memory/CPU/gas). The desktop **Monitor** panel shows those
-> local plan/profile results plus BaaLS contract-state refreshes; the Tauri
-> command surface and TypeScript service also expose the staged rollout
-> manager, though dedicated rollout controls are not in the Monitor UI yet.
+> local plan/profile results plus BaaLS contract-state refreshes and a
+> **Staged Rollouts** section for blue/green and canary slots; the Tauri
+> command surface and TypeScript service expose the same manager.
 > The older `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain
 > in-memory library abstractions; there are no generic cloud/IaC rollout,
 > `scale`, `metrics`, `logs` or `health` CLI commands.
@@ -169,6 +169,11 @@ Tauri exposes the same in-memory manager for the desktop session through
 `activateRolloutSlot`, `rollbackRollout`, `updateRolloutSplit`). The deploy
 wrapper passes the private key directly to the command and does not put it in
 rollout state. The desktop manager is session-local (not persisted to disk).
+The Monitor panel's `RolloutPanel.tsx` lets the user create a rollout with the
+current replica bounds, deploy the current graph to either valid slot (the
+private key is requested with a prompt per deployment), activate a deployed
+slot, roll back, and record canary split metadata. It lists backend receipts
+and explicitly labels a mock backend, whose deployment buttons are disabled.
 
 ## 4. Archive with ChronoNode
 

@@ -693,8 +693,10 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   private key, and there is no cross-process file lock yet. Tauri exposes the
   session-local manager through `list_rollouts`/`get_rollout`/`create_rollout`/
   `deploy_rollout_slot`/`activate_rollout_slot`/`rollback_rollout`/
-  `update_rollout_split`, with typed `TauriService` wrappers; no dedicated
-  rollout controls are in the Monitor UI yet. The legacy
+  `update_rollout_split`, with typed `TauriService` wrappers. The Monitor
+  panel's `RolloutPanel.tsx` exposes create/deploy/activate/rollback/split
+  controls, prompts for the deploy key per deployment without storing it, and
+  disables mock-backend deploys. The legacy
   `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain in-memory
   abstractions; no generic cloud/IaC apply backend exists; SDK and marketplace
   modules still have no CLI/Tauri wiring.

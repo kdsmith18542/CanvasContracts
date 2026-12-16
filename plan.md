@@ -31,7 +31,7 @@ Tauri desktop editor.
 | Desktop editor | ✅ React + `@xyflow/react` + Tauri 1.8; toolbar compile/validate/simulate/deploy, save/load, undo/redo, Registry pages backed by real session-built artifact records (`list_artifacts`/`get_artifact`) with WIT ABI, safety-report/value-flow and ChronoNode archive panels (`archive_artifact`); restrictive CSP and user-directory-only fs scope |
 | Debugger | ✅ `DebugSession` breakpoints/step/continue/trace; frontend Debug panel |
 | AI assistant | ✅ Library module (`src/ai/`) with tests and serialized `PatternAnalysis`; Tauri `analyze_patterns` wired to the desktop AI panel (opt-in, local rule-based pre-audit, advisory and outside the signed safety report); `tauriService.toBackendGraph` converts the canvas graph shape to `canvas.graph.v1` for the AI, validate, compile and debug commands |
-| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); `RolloutManager`/`BaalsRolloutBackend` provides real staged blue-green/canary BaaLS deployments with `canvas.rollout-receipt.v1` receipts and mock refusal; CLI `deployment rollout create/deploy/list/show/activate/rollback/split` persists validated `canvas.rollout-state.v1` state, and Tauri commands + TS wrappers expose the session manager (no dedicated rollout UI controls yet; canary split is routing metadata; legacy managers remain in-memory; no generic cloud/IaC apply backend) |
+| Deployment blue-green/canary/monitoring | ⚠️ Library modules compile and have unit tests; CLI `deployment plan` validates scaling + compiles a real graph to a local `canvas.deployment-plan.v1` (no receipt/manifest) and `monitor profile` reports real measured compile timing/memory/CPU/gas via `PerformanceProfiler`; Tauri `deployment_plan`/`monitor_compile_profile`/`monitor_contract_state` commands and TS wrappers are wired; desktop **Monitor** dashboard shows the real compile-backed plan (editable replica bounds), measured compile profile and refreshed BaaLS contract state (mock results explicitly labelled `MOCK`); `RolloutManager`/`BaalsRolloutBackend` provides real staged blue-green/canary BaaLS deployments with `canvas.rollout-receipt.v1` receipts and mock refusal; CLI `deployment rollout create/deploy/list/show/activate/rollback/split` persists validated `canvas.rollout-state.v1` state, and Tauri commands + TS wrappers expose the session manager, and the desktop Monitor **Staged Rollouts** panel (`RolloutPanel.tsx`) provides create/deploy/activate/rollback/split controls with mock-deploy refusal (canary split is routing metadata; legacy managers remain in-memory; no generic cloud/IaC apply backend) |
 | DormancyOracle | ✅ Validates, simulates, lowers end to end to CoreIR (`ExprKind::VerifySignature` -> `env.baals_verify_signature`, constant `DecodeProof` folding, dynamic `If` guarding `WriteStorage`), migrates to CCL (`verify_signature(...)`), builds a verified artifact (`tests/golden/dormancy_oracle/`) through the CoreIR WASM back end and deployed to a local BaaLS node. Local Resurgence nodes (`CalculateDormancyScore`, constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower and build through CoreIR; ChronoNode, network/external Resurgence nodes and dynamic proof JSON still need BaaLS host functions |
 | Hardening | 🚧 Property/fuzz tests for graph and proof JSON parsing (`tests/hardening_property_tests.rs`: proptest roundtrips, arbitrary JSON/text robustness, fixture prefix/mutation fuzz, arbitrary-byte WASM validation, compiled-WASM mutation fuzz) and a malicious WASM corpus (`tests/malicious_wasm_tests.rs`: 7 tests covering forbidden imports/exports/signatures, memory limits, WASI, multi-memory, memory64, threads, start sections, oversize, floats in bodies/types/locals/globals, plus hostile profile-valid modules failing closed under fuel). Validation now stats float types/locals/global initializers, detects `wasi_snapshot_preview1`/`wasi_unstable`, and rejects start sections; `proof::parse_dormancy_proof` is shared by the node and compiler. Coverage-guided `cargo-fuzz` targets live in `fuzz/` (`graph_json`, `proof_json`, `wasm_validate`, `ccl_parse`, `core_json`) wrapping shared entry points in `src/fuzz.rs` (smoke-tested by `cargo test`; `cargo check --manifest-path fuzz/Cargo.toml` compiles on stable); signed release manifests are tracked in the Signed releases row |
 
@@ -1805,8 +1805,8 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `plan.md` status rows. Remaining plan gaps: full external
       SMT/nonlinear/bit-vector solving, ChronoNode/network Resurgence and
       dynamic `DecodeProof` lowering (BaaLS host functions still absent),
-      generic cloud/IaC rollout backends, dedicated rollout UI controls, and
-      CLI/Tauri wiring for the staged rollout manager (implemented in item 85).
+      generic cloud/IaC rollout backends, CLI/Tauri wiring (implemented in
+      item 85) and dedicated rollout UI controls (implemented in item 86).
     - Verified with full
       `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **514 passed, 0 failed,
       13 ignored**; `cargo fmt --all -- --check`,
@@ -1836,7 +1836,7 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `deploy_rollout_slot`, `activate_rollout_slot`, `rollback_rollout`,
       `update_rollout_split`; `TauriService` has matching typed wrappers and
       rollout interfaces in `frontend/src/services/tauriService.ts`. The
-      desktop manager is session-local; no dedicated rollout UI controls yet.
+      desktop manager is session-local; dedicated UI controls follow in item 86.
     - Tests: new `rollout_state_roundtrips_and_rejects_corrupt_snapshots_without_clobbering_state`
       unit test (round-trip receipts/config/split, activation after reload,
       reject bad schema/duplicate ids/unknown slot/bad split/mismatched
@@ -1851,13 +1851,42 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `docs/api/README.md`, `docs/README.md`, `agents.md` and `plan.md`.
       Remaining plan gaps: full external SMT/nonlinear/bit-vector solving,
       ChronoNode/network Resurgence and dynamic `DecodeProof` lowering (BaaLS
-      host functions still absent), generic cloud/IaC rollout backends,
-      dedicated rollout UI controls, and cross-process rollout state locking.
+      host functions still absent), generic cloud/IaC rollout backends and
+      cross-process rollout state locking; dedicated rollout UI controls
+      follow in item 86.
     - Verified: full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`: **518 passed,
       0 failed, 13 ignored**; `cargo fmt --all -- --check`; strict root clippy;
       `cargo check --manifest-path fuzz/Cargo.toml`; Lean `lake build`
       (29 jobs); Tauri `cargo fmt --check`, `cargo check` and strict clippy;
       `cd frontend && npm run build` (tsc + vite); artifact goldens unchanged.
+
+86. **Desktop Monitor staged rollout controls** - done:
+    - Added `frontend/src/components/RolloutPanel.tsx` and rendered it in
+      `ContractMonitor.tsx`. The panel lists desktop-session rollouts with the
+      current backend/mock flag, selects one, and shows mode, active slot,
+      replica bounds and per-slot receipts (contract id, WASM hash/size, gas,
+      deploy time, optional tx hash/block).
+    - Controls create a blue/green or canary rollout using the Monitor's
+      current replica bounds, deploy the current canvas graph to either valid
+      slot, activate a deployed slot, roll back, and record canary split
+      metadata. The deploy key is requested with a one-shot prompt inside each
+      deploy handler, passed directly to `TauriService.deployRolloutSlot`, and
+      never stored in React state or rollout state; the local is cleared in
+      `finally`. Mock backends show an explicit warning and disable deploy
+      buttons so mock results cannot be recorded. Errors/notices use
+      `role="alert"`/`role="status"` regions, and canary split controls state
+      that routing enforcement is external.
+    - Updated `docs/user-guide/visual-editor.md`, `docs/deployment/README.md`,
+      `docs/README.md`, `agents.md` and `plan.md` status/current-gap rows.
+      Remaining plan gaps: full external SMT/nonlinear/bit-vector solving,
+      ChronoNode/network Resurgence and dynamic `DecodeProof` lowering (BaaLS
+      host functions still absent), generic cloud/IaC rollout backends, and
+      cross-process rollout state locking.
+    - Verified with `cd frontend && npm run build` (`tsc` + Vite production
+      build, 1443 modules, clean exit; only pre-existing module-typeless and
+      chunk-size warnings). No Rust/Tauri code changed in this increment, so
+      the previous round's 518-test, clippy, fuzz, Lean and Tauri checks remain
+      the current Rust verification.
 
 ## Working Agreements
 

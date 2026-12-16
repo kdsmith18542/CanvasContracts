@@ -15,6 +15,7 @@ import {
     TauriService,
 } from '../services/tauriService'
 import { VisualGraph } from '../types'
+import { RolloutPanel } from './RolloutPanel'
 
 export interface DeployedContract {
     address: string
@@ -258,6 +259,13 @@ export const ContractMonitor: React.FC<ContractMonitorProps> = ({ graph, contrac
                         </div>
                     )}
                 </section>
+
+                <RolloutPanel
+                    graph={graph}
+                    replicas={replicas}
+                    minReplicas={minReplicas}
+                    maxReplicas={maxReplicas}
+                />
 
                 <section>
                     <div className="flex items-center justify-between mb-2">
