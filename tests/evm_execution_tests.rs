@@ -964,6 +964,368 @@ fn hash_contract() -> CoreContract {
         })
 }
 
+fn bind(id: u32, expr: ExprKind) -> Stmt {
+    Stmt::Bind {
+        result: ValueId(id),
+        linear: false,
+        expr,
+    }
+}
+
+fn arithmetic_parity_contract() -> CoreContract {
+    let uint128 = CoreType::UInt { bits: 128 };
+    let int128 = CoreType::Int { bits: 128 };
+    let pair = |ty: &CoreType, first: &str, second: &str| {
+        vec![
+            Param {
+                name: first.to_string(),
+                ty: ty.clone(),
+            },
+            Param {
+                name: second.to_string(),
+                ty: ty.clone(),
+            },
+        ]
+    };
+    let bin = |id: u32, op: canvas_contracts::core::BinaryOp| {
+        bind(
+            id,
+            ExprKind::CheckedBinOp {
+                op,
+                left: Operand::Param(0),
+                right: Operand::Param(1),
+            },
+        )
+    };
+    let compare = |id: u32, op: canvas_contracts::core::CompareOp| {
+        bind(
+            id,
+            ExprKind::Compare {
+                op,
+                left: Operand::Param(0),
+                right: Operand::Param(1),
+            },
+        )
+    };
+    use canvas_contracts::core::{BinaryOp, CompareOp};
+    let math_body = |event: &str, ids: [u32; 5]| {
+        vec![
+            bin(ids[0], BinaryOp::Add),
+            bin(ids[1], BinaryOp::Sub),
+            bin(ids[2], BinaryOp::Mul),
+            bin(ids[3], BinaryOp::Div),
+            bin(ids[4], BinaryOp::Rem),
+            Stmt::Emit {
+                event: event.to_string(),
+                data: ids.iter().map(|id| Operand::Var(ValueId(*id))).collect(),
+            },
+        ]
+    };
+    CoreContract::new("ParityVectors")
+        .with_handler(Handler {
+            name: "u_math".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: pair(&uint128, "a", "b"),
+            body: math_body("Math", [0, 1, 2, 3, 4]),
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "u_compare".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: pair(&uint128, "a", "b"),
+            body: vec![
+                compare(0, CompareOp::Lt),
+                compare(1, CompareOp::Le),
+                compare(2, CompareOp::Gt),
+                compare(3, CompareOp::Ge),
+                compare(4, CompareOp::Eq),
+                compare(5, CompareOp::Ne),
+                Stmt::Emit {
+                    event: "CompareFlags".to_string(),
+                    data: (0..6).map(|id| Operand::Var(ValueId(id))).collect(),
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "i_math".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: pair(&int128, "a", "b"),
+            body: math_body("SignedMath", [0, 1, 2, 3, 4]),
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "branch".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                Param {
+                    name: "a".to_string(),
+                    ty: uint128.clone(),
+                },
+                Param {
+                    name: "flag".to_string(),
+                    ty: CoreType::Bool,
+                },
+            ],
+            body: vec![
+                bind(
+                    0,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: Operand::Param(0),
+                        right: Operand::Lit(canvas_contracts::core::Literal::UInt(1)),
+                    },
+                ),
+                bind(
+                    1,
+                    ExprKind::Compare {
+                        op: CompareOp::Le,
+                        left: Operand::Param(0),
+                        right: Operand::Lit(canvas_contracts::core::Literal::UInt(10)),
+                    },
+                ),
+                bind(
+                    2,
+                    ExprKind::And {
+                        left: Operand::Var(ValueId(1)),
+                        right: Operand::Param(1),
+                    },
+                ),
+                bind(
+                    3,
+                    ExprKind::Not {
+                        operand: Operand::Param(1),
+                    },
+                ),
+                bind(
+                    4,
+                    ExprKind::Or {
+                        left: Operand::Var(ValueId(2)),
+                        right: Operand::Var(ValueId(3)),
+                    },
+                ),
+                Stmt::If {
+                    condition: Operand::Var(ValueId(4)),
+                    then_body: vec![Stmt::Emit {
+                        event: "Branch".to_string(),
+                        data: vec![
+                            Operand::Var(ValueId(0)),
+                            Operand::Lit(canvas_contracts::core::Literal::Bool(true)),
+                        ],
+                    }],
+                    else_body: vec![Stmt::Emit {
+                        event: "Branch".to_string(),
+                        data: vec![
+                            Operand::Var(ValueId(0)),
+                            Operand::Lit(canvas_contracts::core::Literal::Bool(false)),
+                        ],
+                    }],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+fn checked_arithmetic_comparisons_logic_and_branches_match_evm() {
+    let contract = arithmetic_parity_contract();
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    let calls = json!([
+        {"name": "u_math", "args": ["10", "3"]},
+        {"name": "u_math", "args": ["3", "10"]},
+        {"name": "u_math", "args": ["0", "0"]},
+        {"name": "u_math", "args": ["18446744073709551616", "18446744073709551616"]},
+        {"name": "u_math", "args": ["340282366920938463463374607431768211455", "1"]},
+        {"name": "u_compare", "args": ["5", "7"]},
+        {"name": "u_compare", "args": ["7", "7"]},
+        {"name": "i_math", "args": ["-7", "3"]},
+        {"name": "i_math", "args": ["-7", "-3"]},
+        {"name": "i_math", "args": ["-170141183460469231731687303715884105728", "-1"]},
+        {"name": "i_math", "args": ["-7", "0"]},
+        {"name": "branch", "args": ["5", true]},
+        {"name": "branch", "args": ["50", true]},
+        {"name": "branch", "args": ["50", false]},
+        {"name": "branch", "args": ["5", false]},
+    ]);
+    let Some(evm) = run_evm(&compiled.source, calls.as_array().unwrap(), &[]) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(contract);
+    let u = |value: &str| Value::UInt(value.parse().unwrap());
+    let i = |value: &str| Value::Int(value.parse().unwrap());
+    check_call(
+        &mut interpreter,
+        &evm,
+        0,
+        "u_math",
+        &[u("10"), u("3")],
+        DEPLOYER,
+        "u_math 10 3",
+    );
+    assert_eq!(
+        evm["calls"][0]["logs"][0]["values"],
+        json!(["13", "7", "30", "3", "1"])
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        1,
+        "u_math",
+        &[u("3"), u("10")],
+        DEPLOYER,
+        "u_math underflow",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        2,
+        "u_math",
+        &[u("0"), u("0")],
+        DEPLOYER,
+        "u_math divide by zero",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        3,
+        "u_math",
+        &[u("18446744073709551616"), u("18446744073709551616")],
+        DEPLOYER,
+        "u_math multiply overflow",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        4,
+        "u_math",
+        &[u("340282366920938463463374607431768211455"), u("1")],
+        DEPLOYER,
+        "u_math add overflow",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        5,
+        "u_compare",
+        &[u("5"), u("7")],
+        DEPLOYER,
+        "u_compare 5 7",
+    );
+    assert_eq!(
+        evm["calls"][5]["logs"][0]["values"],
+        json!([true, true, false, false, false, true])
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        6,
+        "u_compare",
+        &[u("7"), u("7")],
+        DEPLOYER,
+        "u_compare 7 7",
+    );
+    assert_eq!(
+        evm["calls"][6]["logs"][0]["values"],
+        json!([false, true, false, true, true, false])
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        7,
+        "i_math",
+        &[i("-7"), i("3")],
+        DEPLOYER,
+        "i_math -7 3",
+    );
+    assert_eq!(
+        evm["calls"][7]["logs"][0]["values"],
+        json!(["-4", "-10", "-21", "-2", "-1"])
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        8,
+        "i_math",
+        &[i("-7"), i("-3")],
+        DEPLOYER,
+        "i_math -7 -3",
+    );
+    assert_eq!(
+        evm["calls"][8]["logs"][0]["values"],
+        json!(["-10", "-4", "21", "2", "-1"])
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        9,
+        "i_math",
+        &[i("-170141183460469231731687303715884105728"), i("-1")],
+        DEPLOYER,
+        "i_math signed underflow",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        10,
+        "i_math",
+        &[i("-7"), i("0")],
+        DEPLOYER,
+        "i_math divide by zero",
+    );
+    check_call(
+        &mut interpreter,
+        &evm,
+        11,
+        "branch",
+        &[u("5"), Value::Bool(true)],
+        DEPLOYER,
+        "branch 5 true",
+    );
+    assert_eq!(evm["calls"][11]["logs"][0]["values"], json!(["6", true]));
+    check_call(
+        &mut interpreter,
+        &evm,
+        12,
+        "branch",
+        &[u("50"), Value::Bool(true)],
+        DEPLOYER,
+        "branch 50 true",
+    );
+    assert_eq!(evm["calls"][12]["logs"][0]["values"], json!(["51", false]));
+    check_call(
+        &mut interpreter,
+        &evm,
+        13,
+        "branch",
+        &[u("50"), Value::Bool(false)],
+        DEPLOYER,
+        "branch 50 false",
+    );
+    assert_eq!(evm["calls"][13]["logs"][0]["values"], json!(["51", true]));
+    check_call(
+        &mut interpreter,
+        &evm,
+        14,
+        "branch",
+        &[u("5"), Value::Bool(false)],
+        DEPLOYER,
+        "branch 5 false",
+    );
+    assert_eq!(evm["calls"][14]["logs"][0]["values"], json!(["6", true]));
+}
+
 #[test]
 fn hash_sha256_text_and_bytes_match_coreir_and_evm_precompile() {
     let contract = hash_contract();

@@ -117,7 +117,7 @@ non-map storage, role guards, undeclared state references and `Payment`.
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (6 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (7 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -144,15 +144,25 @@ the same call sequences with the CoreIR reference `Interpreter`:
 - SHA-256 hashing of UTF-8 text (including empty and non-ASCII text) and raw
   bytes (including empty and arbitrary byte sequences) through the EVM
   `sha256` precompile emits digests matching CoreIR events and known SHA-256
-  vectors.
+  vectors;
+- checked `u128` and `i128` add/sub/mul/div/rem match CoreIR for normal values
+  (including truncation toward zero for negative signed division/remainder),
+  all six numeric comparison flags and eager boolean `And`/`Or`/`Not` match,
+  and run-time `If` selects the correct branch-local emitted event; unsigned
+  underflow, multiply overflow, add overflow, signed underflow and
+  divide-by-zero abort with no logs on both engines. EVM arithmetic panics do
+  not translate CoreIR's structured abort reason text, so those cases compare
+  success/failure and atomicity, not the textual revert reason.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
-source-shape tests still run.
+source-shape tests still run. The harness ABI codec explicitly sign-extends
+negative `int128` arguments to 256-bit ABI words and decodes bool words
+numerically; both were fixed after execution tests exposed them.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
 deployment path, access control and account/capability modeling,
-signature/environment parity, broader arithmetic/logic/branching
-execution-parity vectors, OpenZeppelin and upgradeable storage layout, and
+signature/environment parity, broader edge-case execution vectors,
+OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

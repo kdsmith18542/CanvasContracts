@@ -2315,6 +2315,41 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       `cargo check --manifest-path fuzz/Cargo.toml`, Lean `lake build`, and
       `cd frontend && npm run build`.
 
+99. **EVM arithmetic, signed math, comparisons, logic and branch execution parity** - done:
+    - Added `checked_arithmetic_comparisons_logic_and_branches_match_evm`
+      to `tests/evm_execution_tests.rs` (7 tests total) using a
+      `ParityVectors` contract with `u_math`, `u_compare`, `i_math` and
+      `branch` handlers and 15 EVM calls compared against the CoreIR
+      interpreter.
+    - Covered checked `u128`/`i128` add/sub/mul/div/rem result values
+      (including signed truncation toward zero for `-7 / 3 = -2`,
+      `-7 % 3 = -1`, and `-7` with `-3`), all six comparison flags
+      (`<`, `<=`, `>`, `>=`, `==`, `!=`), eager boolean `And`/`Or`/`Not`,
+      and run-time `If` selecting branch-local emitted events for all
+      `(a <= 10, flag)` truth combinations.
+    - Covered abort outcomes with no emitted logs on both engines: `u128`
+      underflow (3 - 10), divide-by-zero, multiplication overflow
+      (`2^64 * 2^64`), add overflow (`u128::MAX + 1`), signed underflow
+      (`i128::MIN + -1`), and signed divide-by-zero. EVM arithmetic panics do
+      not carry CoreIR's structured abort reason text; the parity harness
+      compares success/failure and atomicity for those cases.
+    - Fixed the test-only EVM harness ABI encoder: negative `int128`
+      arguments were zero-extended in the 32-byte head word instead of
+      sign-extended to 256 bits, causing Solidity ABI decoding to revert
+      before the function ran. Signed heads now validate the narrow width and
+      sign-extend via `BigInt.asUintN(256, value)`.
+    - Updated `docs/reference/evm-backend.md`, `agents.md` and `plan.md`.
+      Remaining EVM gaps: artifact/Tauri integration and production deployment
+      path, role/actor guards and capability modeling, queued sends,
+      signature/environment parity, broader edge-case vectors,
+      OpenZeppelin/upgradeable layout and native-tool integration.
+    - Verified: `cargo test --test evm_execution_tests` (7 passed),
+      `cargo test --test evm_backend_tests` (5 passed including solc),
+      full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**543 passed, 0 failed,
+      13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
+      `cargo check --manifest-path fuzz/Cargo.toml`, Lean `lake build`, and
+      `cd frontend && npm run build`.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

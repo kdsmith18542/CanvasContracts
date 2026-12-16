@@ -53,7 +53,13 @@ function intToBytes(n, bits) {
 
 function encodeStatic(type, value) {
   if (/^uint\d+$/.test(type)) return uintToBytes(value, Number(type.slice(4))).padStart(64, '0');
-  if (/^int\d+$/.test(type)) return intToBytes(value, Number(type.slice(3))).padStart(64, '0');
+  if (/^int\d+$/.test(type)) {
+    // Validate the range at the narrow ABI width, then sign-extend the ABI head
+    // word to 256 bits (unlike uint, negative int128 values need 0xff high bits).
+    const bits = Number(type.slice(3));
+    intToBytes(value, bits);
+    return BigInt.asUintN(256, BigInt(value)).toString(16).padStart(64, '0');
+  }
   if (type === 'bool') return (value === true || value === 'true' ? 1 : 0).toString(16).padStart(64, '0');
   if (type === 'address') {
     const address = value.toLowerCase().replace(/^0x/, '');

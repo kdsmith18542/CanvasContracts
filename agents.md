@@ -624,8 +624,12 @@ signatures never satisfy `--trusted-signers`.
   guards/transitions/SetState, bounded amount map capacity/updates/free-after-
   take/zero entries, bounded scalar zero-value entries and updates while full,
   SHA-256 of UTF-8/empty/non-ASCII text and empty/arbitrary bytes against
-  CoreIR events and known digest vectors).
-  The harness decodes ABI bool words properly and is a test oracle only. See
+  CoreIR events and known digest vectors, checked u128/i128 add/sub/mul/div/rem
+  values + unsigned/signed overflow/underflow/divide-by-zero abort outcomes,
+  all six comparison flags, eager boolean And/Or/Not, and runtime If branches
+  with branch-local events). The harness decodes ABI bool words properly,
+  sign-extends negative int128 arguments to 256-bit ABI words, and is a test
+  oracle only. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)
