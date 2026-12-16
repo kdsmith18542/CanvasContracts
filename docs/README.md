@@ -45,6 +45,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 | Graph validation | ✅ Cycle detection, type checking, reachability |
 | Graph simulation | ✅ Toposort data-flow execution |
 | WASM compilation | ✅ `wasm-encoder` + wasmtime validation for nodes with `baals-wasm-v1` host support |
+| EVM / Solidity prototype | 🚧 Library-only `src/evm/mod.rs` (`canvas.evm-solidity.v1`) generates Solidity 0.8.30 source for a conservative CoreIR subset (u128/i128 values, arithmetic/logic, parameters, unbounded typed maps, `StorageTake`, events, revert, run-time `If`); generated fixtures and a typed token contract compile with pinned `solc 0.8.30`. No CLI/artifact/runtime integration yet; guards, sends, typestate, bounded maps, capabilities, hashing/signature/payment are refused with reasons. See [EVM back end](reference/evm-backend.md) |
 | WASM runtime | ✅ Sandboxed execution + fuel metering |
 | Node-pack registry | ✅ 8 official packs, per-graph `node-pack.lock`, verify-time validation |
 | BaaLS integration | ✅ Trait + Mock + HTTP client + Ed25519 request signing; live deploy receipts |

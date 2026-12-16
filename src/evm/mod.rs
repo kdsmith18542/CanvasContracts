@@ -1,0 +1,813 @@
+//! Conservative CoreIR to Solidity prototype for EVM.
+//!
+//! This is intentionally a narrow first slice: arithmetic (`uint128`/`int128`),
+//! boolean logic, comparisons, parameters, `CallerAddress`, block height/time,
+//! unbounded typed storage maps, `StorageTake` on amount maps, `Emit`, `Revert`
+//! and run-time `If`. Unsupported CoreIR forms are refused with a reason rather
+//! than translated approximately. The generated source targets Solidity
+//! `0.8.30` and is compiled with `solc` in the integration tests.
+
+use crate::core::{
+    BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, ExprKind, Handler, Literal, Operand,
+    Stmt, ValueId,
+};
+use crate::error::{CanvasError, CanvasResult};
+use std::collections::BTreeMap;
+
+/// Schema identifier recorded by callers that emit EVM backend results.
+pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
+/// Pinned Solidity language/compiler compatibility for generated source.
+pub const SOLIDITY_PRAGMA: &str = "^0.8.30";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmCompilation {
+    pub schema_version: String,
+    pub contract_name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SolType {
+    Uint128,
+    Int128,
+    Bool,
+    Address,
+    String,
+    Bytes,
+}
+
+impl SolType {
+    fn base(self) -> &'static str {
+        match self {
+            SolType::Uint128 => "uint128",
+            SolType::Int128 => "int128",
+            SolType::Bool => "bool",
+            SolType::Address => "address",
+            SolType::String => "string",
+            SolType::Bytes => "bytes",
+        }
+    }
+
+    fn variable(self) -> String {
+        match self {
+            SolType::String | SolType::Bytes => format!("{} memory", self.base()),
+            _ => self.base().to_string(),
+        }
+    }
+}
+
+fn reject<T>(message: impl Into<String>) -> CanvasResult<T> {
+    Err(CanvasError::Validation(format!(
+        "EVM Solidity back end: {}",
+        message.into()
+    )))
+}
+
+fn solidity_type(ty: &CoreType) -> CanvasResult<SolType> {
+    match ty {
+        CoreType::UInt { bits: 128 } => Ok(SolType::Uint128),
+        CoreType::Int { bits: 128 } => Ok(SolType::Int128),
+        CoreType::Bool => Ok(SolType::Bool),
+        CoreType::Address { .. } => Ok(SolType::Address),
+        CoreType::Text => Ok(SolType::String),
+        CoreType::Bytes => Ok(SolType::Bytes),
+        CoreType::Asset(_) => Ok(SolType::Uint128),
+        other => reject(format!(
+            "does not support type {} in the current prototype",
+            type_label(other)
+        )),
+    }
+}
+
+fn type_label(ty: &CoreType) -> String {
+    match ty {
+        CoreType::Unit => "unit".to_string(),
+        CoreType::Bool => "bool".to_string(),
+        CoreType::UInt { bits } => format!("u{bits}"),
+        CoreType::Int { bits } => format!("i{bits}"),
+        CoreType::Decimal { digits } => format!("Decimal<{digits}>"),
+        CoreType::Bytes => "bytes".to_string(),
+        CoreType::Text => "text".to_string(),
+        CoreType::Address { chain: Some(chain) } => format!("Address@{chain}"),
+        CoreType::Address { chain: None } => "Address".to_string(),
+        CoreType::Asset(name) => format!("asset {name}"),
+        CoreType::Vault(inner) => format!("Vault<{}>", type_label(inner)),
+        CoreType::Cap(role) => format!("Cap<{role}>"),
+        CoreType::Map { .. } => "Map".to_string(),
+        CoreType::BoundedVec { .. } => "BoundedVec".to_string(),
+        CoreType::Option(inner) => format!("Option<{}>", type_label(inner)),
+        CoreType::Result(ok, err) => {
+            format!("Result<{}, {}>", type_label(ok), type_label(err))
+        }
+    }
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_solidity_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "abstract"
+            | "anonymous"
+            | "as"
+            | "assembly"
+            | "break"
+            | "calldata"
+            | "catch"
+            | "constant"
+            | "constructor"
+            | "continue"
+            | "contract"
+            | "delete"
+            | "do"
+            | "else"
+            | "emit"
+            | "enum"
+            | "event"
+            | "external"
+            | "fallback"
+            | "false"
+            | "for"
+            | "function"
+            | "if"
+            | "immutable"
+            | "import"
+            | "indexed"
+            | "interface"
+            | "internal"
+            | "is"
+            | "library"
+            | "mapping"
+            | "memory"
+            | "modifier"
+            | "new"
+            | "override"
+            | "payable"
+            | "pragma"
+            | "private"
+            | "public"
+            | "pure"
+            | "receive"
+            | "return"
+            | "returns"
+            | "revert"
+            | "storage"
+            | "struct"
+            | "true"
+            | "try"
+            | "type"
+            | "unchecked"
+            | "using"
+            | "view"
+            | "virtual"
+            | "while"
+    )
+}
+
+fn check_identifier(name: &str, what: &str) -> CanvasResult<()> {
+    if !is_identifier(name) || is_solidity_reserved(name) {
+        return reject(format!(
+            "{what} `{name}` is not a usable Solidity identifier; rename it before EVM compilation"
+        ));
+    }
+    Ok(())
+}
+
+fn contract_identifier(name: &str) -> String {
+    let mut identifier = String::from("Canvas");
+    let mut previous_underscore = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            identifier.push(ch);
+            previous_underscore = false;
+        } else if !previous_underscore {
+            identifier.push('_');
+            previous_underscore = true;
+        }
+    }
+    while identifier.ends_with('_') {
+        identifier.pop();
+    }
+    if identifier.len() == "Canvas".len() {
+        identifier.push_str("Contract");
+    }
+    identifier
+}
+
+fn sol_string_literal(text: &str) -> String {
+    let mut literal = String::from("\"");
+    for byte in text.as_bytes() {
+        match byte {
+            b'\\' => literal.push_str("\\\\"),
+            b'"' => literal.push_str("\\\""),
+            b'\n' => literal.push_str("\\n"),
+            b'\r' => literal.push_str("\\r"),
+            b'\t' => literal.push_str("\\t"),
+            0x20..=0x7e => literal.push(*byte as char),
+            other => literal.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+#[derive(Clone)]
+struct MapInfo {
+    name: String,
+    key: SolType,
+    value: SolType,
+    amount: bool,
+}
+
+struct HandlerContext<'a> {
+    handler: &'a Handler,
+    value_types: BTreeMap<ValueId, SolType>,
+    maps: &'a BTreeMap<String, MapInfo>,
+}
+
+impl HandlerContext<'_> {
+    fn param_type(&self, index: u32) -> CanvasResult<SolType> {
+        self.handler
+            .params
+            .get(index as usize)
+            .map(|param| solidity_type(&param.ty))
+            .unwrap_or_else(|| reject(format!("parameter index {index} is out of range")))
+    }
+
+    fn operand(&self, operand: &Operand) -> CanvasResult<(String, SolType)> {
+        match operand {
+            Operand::Var(id) => {
+                let ty = self.value_types.get(id).copied().ok_or_else(|| {
+                    CanvasError::Validation(format!(
+                        "EVM Solidity back end: value v{} is used before it is bound",
+                        id.0
+                    ))
+                })?;
+                Ok((format!("v{}", id.0), ty))
+            }
+            Operand::Param(index) => Ok((format!("p{index}"), self.param_type(*index)?)),
+            Operand::Lit(literal) => literal_code(literal),
+        }
+    }
+}
+
+fn literal_code(literal: &Literal) -> CanvasResult<(String, SolType)> {
+    match literal {
+        Literal::UInt(value) => Ok((format!("uint128({value})"), SolType::Uint128)),
+        Literal::Int(value) => Ok((format!("int128({value})"), SolType::Int128)),
+        Literal::Bool(value) => Ok((value.to_string(), SolType::Bool)),
+        Literal::Text(value) => Ok((sol_string_literal(value), SolType::String)),
+        Literal::Bytes(value) => Ok((format!("hex\"{}\"", hex::encode(value)), SolType::Bytes)),
+        Literal::Unit => reject("does not support unit values in the current prototype"),
+    }
+}
+
+fn map_info(field: &crate::core::StorageField) -> CanvasResult<MapInfo> {
+    let CoreType::Map {
+        key,
+        value,
+        max_entries,
+    } = &field.ty
+    else {
+        return reject(format!(
+            "storage field `{}` is not a Map; only map storage is supported",
+            field.name
+        ));
+    };
+    if max_entries.is_some() {
+        return reject(format!(
+            "bounded map `{}` is not supported yet (max_entries bookkeeping is not generated)",
+            field.name
+        ));
+    }
+    if !is_identifier(&field.name) {
+        return reject(format!(
+            "storage map `{}` is not a usable Solidity identifier suffix",
+            field.name
+        ));
+    }
+    let key = solidity_type(key).map_err(|error| {
+        CanvasError::Validation(format!("storage map `{}` key: {error}", field.name))
+    })?;
+    let amount = matches!(**value, CoreType::UInt { .. } | CoreType::Asset(_));
+    let value = solidity_type(value).map_err(|error| {
+        CanvasError::Validation(format!("storage map `{}` value: {error}", field.name))
+    })?;
+    Ok(MapInfo {
+        name: format!("s_{}", field.name),
+        key,
+        value,
+        amount,
+    })
+}
+
+fn binary_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+    }
+}
+
+fn compare_symbol(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "==",
+        CompareOp::Ne => "!=",
+        CompareOp::Lt => "<",
+        CompareOp::Le => "<=",
+        CompareOp::Gt => ">",
+        CompareOp::Ge => ">=",
+    }
+}
+
+struct Generator {
+    events: BTreeMap<String, Vec<SolType>>,
+}
+
+impl Generator {
+    fn new() -> Self {
+        Self {
+            events: BTreeMap::new(),
+        }
+    }
+
+    fn expression(
+        &mut self,
+        ctx: &HandlerContext<'_>,
+        expr: &ExprKind,
+    ) -> CanvasResult<(String, SolType)> {
+        match expr {
+            ExprKind::Const { value } => literal_code(value),
+            ExprKind::Param { index } => Ok((format!("p{index}"), ctx.param_type(*index)?)),
+            ExprKind::CallerAddress => Ok(("msg.sender".to_string(), SolType::Address)),
+            ExprKind::ContractId => reject(
+                "ExprKind::ContractId is not supported yet (EVM address/text representation differs)",
+            ),
+            ExprKind::BlockHeight => Ok(("_toU128(block.number)".to_string(), SolType::Uint128)),
+            ExprKind::Now => Ok(("_toU128(block.timestamp)".to_string(), SolType::Uint128)),
+            ExprKind::Payment => reject(
+                "ExprKind::Payment is not supported yet (payable call-value handling is not generated)",
+            ),
+            ExprKind::CheckedBinOp { op, left, right } => {
+                let (left_code, left_ty) = ctx.operand(left)?;
+                let (right_code, right_ty) = ctx.operand(right)?;
+                if left_ty != right_ty || !matches!(left_ty, SolType::Uint128 | SolType::Int128) {
+                    return reject(format!(
+                        "checked arithmetic requires matching uint128 or int128 operands, found {} and {}",
+                        left_ty.base(),
+                        right_ty.base()
+                    ));
+                }
+                Ok((
+                    format!("({left_code} {} {right_code})", binary_symbol(*op)),
+                    left_ty,
+                ))
+            }
+            ExprKind::Compare { op, left, right } => {
+                let (left_code, left_ty) = ctx.operand(left)?;
+                let (right_code, right_ty) = ctx.operand(right)?;
+                if left_ty != right_ty {
+                    return reject(format!(
+                        "comparison operands have different Solidity types {} and {}",
+                        left_ty.base(),
+                        right_ty.base()
+                    ));
+                }
+                if matches!(left_ty, SolType::String | SolType::Bytes) {
+                    if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                        return reject(
+                            "ordering comparisons on text/bytes are not supported by Solidity",
+                        );
+                    }
+                    let eq = format!(
+                        "(keccak256(abi.encodePacked({left_code})) == keccak256(abi.encodePacked({right_code})))"
+                    );
+                    let code = if matches!(op, CompareOp::Eq) {
+                        eq
+                    } else {
+                        format!("(!{eq})")
+                    };
+                    return Ok((code, SolType::Bool));
+                }
+                Ok((
+                    format!("({left_code} {} {right_code})", compare_symbol(*op)),
+                    SolType::Bool,
+                ))
+            }
+            ExprKind::And { left, right } => {
+                let (left_code, left_ty) = ctx.operand(left)?;
+                let (right_code, right_ty) = ctx.operand(right)?;
+                if left_ty != SolType::Bool || right_ty != SolType::Bool {
+                    return reject("logical And requires bool operands");
+                }
+                Ok((format!("({left_code} && {right_code})"), SolType::Bool))
+            }
+            ExprKind::Or { left, right } => {
+                let (left_code, left_ty) = ctx.operand(left)?;
+                let (right_code, right_ty) = ctx.operand(right)?;
+                if left_ty != SolType::Bool || right_ty != SolType::Bool {
+                    return reject("logical Or requires bool operands");
+                }
+                Ok((format!("({left_code} || {right_code})"), SolType::Bool))
+            }
+            ExprKind::Not { operand } => {
+                let (code, ty) = ctx.operand(operand)?;
+                if ty != SolType::Bool {
+                    return reject("logical Not requires a bool operand");
+                }
+                Ok((format!("(!{code})"), SolType::Bool))
+            }
+            ExprKind::HashSha256 { .. } => reject(
+                "ExprKind::HashSha256 is not supported yet (EVM bytes/string conversion is pending)",
+            ),
+            ExprKind::VerifySignature { .. } => reject(
+                "ExprKind::VerifySignature is not supported yet (Ed25519 has no EVM precompile)",
+            ),
+            ExprKind::StorageGet { map, key } => {
+                let info = ctx
+                    .maps
+                    .get(map)
+                    .ok_or_else(|| CanvasError::Validation(format!(
+                        "EVM Solidity back end: StorageGet targets undeclared map `{map}`"
+                    )))?;
+                let (key_code, key_ty) = ctx.operand(key)?;
+                if key_ty != info.key {
+                    return reject(format!(
+                        "map `{map}` key type is {} but operand is {}",
+                        info.key.base(),
+                        key_ty.base()
+                    ));
+                }
+                Ok((format!("{0}[{key_code}]", info.name), info.value))
+            }
+            ExprKind::StorageTake { .. } => reject(
+                "internal error: StorageTake must be emitted as a Bind statement",
+            ),
+            ExprKind::AssetMerge { asset, left, right } => {
+                let _ = asset;
+                let (left_code, left_ty) = ctx.operand(left)?;
+                let (right_code, right_ty) = ctx.operand(right)?;
+                if left_ty != SolType::Uint128 || right_ty != SolType::Uint128 {
+                    return reject("AssetMerge requires two uint128 operands");
+                }
+                Ok((
+                    format!("({left_code} + {right_code})"),
+                    SolType::Uint128,
+                ))
+            }
+            ExprKind::AssetMint { .. } | ExprKind::AssetBurn { .. } => reject(
+                "capability-gated AssetMint/AssetBurn are not supported yet (EVM access-control mapping is pending)",
+            ),
+        }
+    }
+
+    fn emit_statement(
+        &mut self,
+        ctx: &HandlerContext<'_>,
+        stmt: &Stmt,
+        indent: usize,
+        out: &mut String,
+    ) -> CanvasResult<()> {
+        let pad = " ".repeat(indent);
+        match stmt {
+            Stmt::Bind { result, expr, .. } => {
+                if let ExprKind::StorageTake { map, key, amount } = expr {
+                    let info = ctx.maps.get(map).ok_or_else(|| {
+                        CanvasError::Validation(format!(
+                            "EVM Solidity back end: StorageTake targets undeclared map `{map}`"
+                        ))
+                    })?;
+                    if !info.amount {
+                        return reject(format!(
+                            "StorageTake requires an amount map (map `{map}` holds scalar values)"
+                        ));
+                    }
+                    let (key_code, key_ty) = ctx.operand(key)?;
+                    let (amount_code, amount_ty) = ctx.operand(amount)?;
+                    if key_ty != info.key || amount_ty != SolType::Uint128 {
+                        return reject(format!(
+                            "StorageTake on `{map}` needs matching key type and uint128 amount"
+                        ));
+                    }
+                    let recorded = ctx.value_types.get(result).copied().ok_or_else(|| {
+                        CanvasError::Validation(format!(
+                            "EVM Solidity back end: internal error: type for v{} was not recorded",
+                            result.0
+                        ))
+                    })?;
+                    if recorded != SolType::Uint128 {
+                        return reject(format!(
+                            "internal error: StorageTake v{} must have type uint128",
+                            result.0
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "{pad}uint128 v{id} = {map_name}[{key_code}];\n{pad}if (v{id} < {amount_code}) {{\n{pad}    revert(\"insufficient balance\");\n{pad}}}\n{pad}{map_name}[{key_code}] = v{id} - {amount_code};\n",
+                        id = result.0,
+                        map_name = info.name
+                    ));
+                    return Ok(());
+                }
+                let (code, ty) = self.expression(ctx, expr)?;
+                ctx.value_types.get(result).copied().ok_or_else(|| {
+                    CanvasError::Validation(format!(
+                        "EVM Solidity back end: internal error: type for v{} was not recorded",
+                        result.0
+                    ))
+                })?;
+                if ty != ctx.value_types[result] {
+                    return reject(format!(
+                        "internal error: type mismatch for v{} ({} vs {})",
+                        result.0,
+                        ty.base(),
+                        ctx.value_types[result].base()
+                    ));
+                }
+                out.push_str(&format!("{pad}{} v{} = {code};\n", ty.variable(), result.0));
+            }
+            Stmt::PutStorage { map, key, value } => {
+                let info = ctx.maps.get(map).ok_or_else(|| {
+                    CanvasError::Validation(format!(
+                        "EVM Solidity back end: PutStorage targets undeclared map `{map}`"
+                    ))
+                })?;
+                let (key_code, key_ty) = ctx.operand(key)?;
+                let (value_code, value_ty) = ctx.operand(value)?;
+                if key_ty != info.key {
+                    return reject(format!(
+                        "map `{map}` key type is {} but operand is {}",
+                        info.key.base(),
+                        key_ty.base()
+                    ));
+                }
+                if value_ty != info.value {
+                    return reject(format!(
+                        "map `{map}` value type is {} but operand is {}",
+                        info.value.base(),
+                        value_ty.base()
+                    ));
+                }
+                if info.amount {
+                    out.push_str(&format!(
+                        "{pad}{0}[{key_code}] += {value_code};\n",
+                        info.name
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{pad}{0}[{key_code}] = {value_code};\n",
+                        info.name
+                    ));
+                }
+            }
+            Stmt::Emit { event, data } => {
+                check_identifier(event, "event")?;
+                let mut codes = Vec::new();
+                let mut types = Vec::new();
+                for operand in data {
+                    let (code, ty) = ctx.operand(operand)?;
+                    codes.push(code);
+                    types.push(ty);
+                }
+                if let Some(existing) = self.events.get(event) {
+                    if existing != &types {
+                        return reject(format!(
+                            "event `{event}` is emitted with conflicting Solidity signatures"
+                        ));
+                    }
+                } else {
+                    self.events.insert(event.clone(), types);
+                }
+                out.push_str(&format!("{pad}emit {event}({});\n", codes.join(", ")));
+            }
+            Stmt::Revert { reason } => {
+                out.push_str(&format!("{pad}revert({});\n", sol_string_literal(reason)));
+            }
+            Stmt::SetState { .. } => {
+                return reject(
+                    "typestate (Stmt::SetState) is not supported yet by the EVM prototype",
+                )
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let (condition_code, condition_ty) = ctx.operand(condition)?;
+                if condition_ty != SolType::Bool {
+                    return reject("If condition must be bool");
+                }
+                out.push_str(&format!("{pad}if ({condition_code}) {{\n"));
+                for inner in then_body {
+                    self.emit_statement(ctx, inner, indent + 4, out)?;
+                }
+                out.push_str(&format!("{pad}}} else {{\n"));
+                for inner in else_body {
+                    self.emit_statement(ctx, inner, indent + 4, out)?;
+                }
+                out.push_str(&format!("{pad}}}\n"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn record_bind_types(
+    ctx: &mut HandlerContext<'_>,
+    stmts: &[Stmt],
+    maps: &BTreeMap<String, MapInfo>,
+) -> CanvasResult<()> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Bind { result, expr, .. } => {
+                let ty = infer_expr_type(ctx, expr, maps)?;
+                if ctx.value_types.insert(*result, ty).is_some() {
+                    return reject(format!("duplicate bind result v{}", result.0));
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                record_bind_types(ctx, then_body, maps)?;
+                record_bind_types(ctx, else_body, maps)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn infer_operand_type(ctx: &HandlerContext<'_>, operand: &Operand) -> CanvasResult<SolType> {
+    Ok(ctx.operand(operand)?.1)
+}
+
+fn infer_expr_type(
+    ctx: &HandlerContext<'_>,
+    expr: &ExprKind,
+    maps: &BTreeMap<String, MapInfo>,
+) -> CanvasResult<SolType> {
+    match expr {
+        ExprKind::Const { value } => literal_code(value).map(|(_, ty)| ty),
+        ExprKind::Param { index } => ctx.param_type(*index),
+        ExprKind::CallerAddress => Ok(SolType::Address),
+        ExprKind::BlockHeight | ExprKind::Now => Ok(SolType::Uint128),
+        ExprKind::CheckedBinOp { left, right, .. } | ExprKind::AssetMerge { left, right, .. } => {
+            let left = infer_operand_type(ctx, left)?;
+            let right = infer_operand_type(ctx, right)?;
+            if left != right {
+                return reject("binary expression operands have different Solidity types");
+            }
+            Ok(left)
+        }
+        ExprKind::Compare { .. }
+        | ExprKind::And { .. }
+        | ExprKind::Or { .. }
+        | ExprKind::Not { .. } => Ok(SolType::Bool),
+        ExprKind::StorageGet { map, .. } => maps.get(map).map(|info| info.value).ok_or_else(|| {
+            CanvasError::Validation(format!(
+                "EVM Solidity back end: StorageGet targets undeclared map `{map}`"
+            ))
+        }),
+        ExprKind::StorageTake { map, .. } => {
+            let info = maps.get(map).ok_or_else(|| {
+                CanvasError::Validation(format!(
+                    "EVM Solidity back end: StorageTake targets undeclared map `{map}`"
+                ))
+            })?;
+            if !info.amount {
+                return reject(format!(
+                    "StorageTake requires an amount map (map `{map}` holds scalar values)"
+                ));
+            }
+            Ok(SolType::Uint128)
+        }
+        ExprKind::ContractId
+        | ExprKind::Payment
+        | ExprKind::HashSha256 { .. }
+        | ExprKind::VerifySignature { .. }
+        | ExprKind::AssetMint { .. }
+        | ExprKind::AssetBurn { .. } => {
+            let mut generator = Generator::new();
+            generator.expression(ctx, expr).map(|(_, ty)| ty)
+        }
+    }
+}
+
+fn emit_handler(
+    generator: &mut Generator,
+    handler: &Handler,
+    maps: &BTreeMap<String, MapInfo>,
+) -> CanvasResult<String> {
+    if !matches!(handler.by, CallerSpec::Anyone) {
+        return reject(format!(
+            "handler `{}` uses a non-`anyone` guard; EVM access-control guards are not supported yet",
+            handler.name
+        ));
+    }
+    if !handler.sends.is_empty() {
+        return reject(format!(
+            "handler `{}` queues outgoing messages; EVM message dispatch is not supported yet",
+            handler.name
+        ));
+    }
+    if handler.in_state.is_some() || handler.next_state.is_some() {
+        return reject(format!(
+            "handler `{}` uses typestate; EVM typestate storage is not generated yet",
+            handler.name
+        ));
+    }
+    check_identifier(&handler.name, "handler")?;
+    let mut params = Vec::new();
+    for (index, param) in handler.params.iter().enumerate() {
+        let ty = solidity_type(&param.ty).map_err(|error| {
+            CanvasError::Validation(format!(
+                "handler `{}` parameter `{}`: {error}",
+                handler.name, param.name
+            ))
+        })?;
+        params.push(format!("{} p{index}", ty.variable()));
+    }
+    let mut ctx = HandlerContext {
+        handler,
+        value_types: BTreeMap::new(),
+        maps,
+    };
+    record_bind_types(&mut ctx, &handler.body, maps)?;
+    let mut body = String::new();
+    for stmt in &handler.body {
+        generator.emit_statement(&ctx, stmt, 8, &mut body)?;
+    }
+    Ok(format!(
+        "    function {}({}) external {{\n{body}    }}\n",
+        handler.name,
+        params.join(", ")
+    ))
+}
+
+/// Compile a CoreIR contract into a Solidity source file.
+pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmCompilation> {
+    if contract.handlers.is_empty() {
+        return reject("contract has no handlers");
+    }
+    let contract_name = contract_identifier(&contract.name);
+    let mut maps = BTreeMap::new();
+    let mut storage_lines = Vec::new();
+    for field in &contract.storage {
+        let info = map_info(field)?;
+        storage_lines.push(format!(
+            "    mapping({} => {}) {};",
+            info.key.base(),
+            info.value.base(),
+            info.name
+        ));
+        maps.insert(field.name.clone(), info);
+    }
+    let mut generator = Generator::new();
+    let mut functions = String::new();
+    for handler in &contract.handlers {
+        functions.push_str(&emit_handler(&mut generator, handler, &maps)?);
+    }
+    let mut events = String::new();
+    for (name, types) in &generator.events {
+        let params = types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| format!("{} arg{index}", ty.base()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        events.push_str(&format!("    event {name}({params});\n"));
+    }
+    let mut source = String::new();
+    source.push_str("// SPDX-License-Identifier: MIT\n");
+    source.push_str("// Generated by CanvasContracts prototype back end canvas.evm-solidity.v1.\n");
+    source.push_str(&format!("pragma solidity {SOLIDITY_PRAGMA};\n\n"));
+    source.push_str(&format!("contract {contract_name} {{\n"));
+    if !events.is_empty() {
+        source.push_str(&events);
+        source.push('\n');
+    }
+    if !storage_lines.is_empty() {
+        source.push_str(&storage_lines.join("\n"));
+        source.push('\n');
+        if !functions.is_empty() {
+            source.push('\n');
+        }
+    }
+    source.push_str(&functions);
+    source.push_str(
+        "\n    function _toU128(uint256 value) internal pure returns (uint128) {\n        require(value <= type(uint128).max, \"u128 overflow\");\n        return uint128(value);\n    }\n",
+    );
+    source.push_str("}\n");
+    Ok(EvmCompilation {
+        schema_version: EVM_BACKEND_SCHEMA.to_string(),
+        contract_name,
+        source,
+    })
+}

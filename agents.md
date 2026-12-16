@@ -579,6 +579,23 @@ signatures never satisfy `--trusted-signers`.
   `metadata.backend = "coreir"` + `core_ir_hash`; non-lowerable graphs fall back
   to legacy `Compiler::compile` (`backend = "legacy"`). Lowerable graphs the
   WASM back end refuses fail with the back-end reason (no silent fallback).
+- **EVM Solidity prototype**: `src/evm/mod.rs`
+  (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
+  `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
+  no sends/typestate, u128/i128/bool/address/text/bytes/asset values,
+  unbounded scalar maps (amount maps use checked `+=`/`take` subtraction,
+  scalar maps overwrite), checked arithmetic, comparisons, logic,
+  `CallerAddress`, checked block height/time conversion, `AssetMerge`,
+  `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
+  codegen and run-time `If`. It is library-only (no CLI/artifact/Tauri or EVM
+  runtime differential harness yet); non-`anyone` guards, sends, typestate,
+  bounded maps, composite types, `Payment`, `ContractId`, `HashSha256`,
+  `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
+  `frontend/package.json` pins dev dependency `solc@0.8.30`;
+  `tests/evm_backend_tests.rs` compiles `simple_arithmetic`, `storage_rw` and a
+  manual typed token-transfer contract with `solc` when
+  `frontend/node_modules/solc` is installed, plus refusal tests. See
+  `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)
   `contract.wasm` via the CoreIR WASM back end with a back-end note; unsupported

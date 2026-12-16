@@ -1,0 +1,268 @@
+use canvas_contracts::{
+    core::{
+        graph_lowering::lower_graph, AssetDecl, AssetKind, BinaryOp, CallerSpec, CoreContract,
+        CoreType, ExprKind, Handler, Literal, Operand, Param, Stmt, StorageField, ValueId,
+    },
+    evm::{compile_core_to_solidity, EVM_BACKEND_SCHEMA},
+    types::VisualGraph,
+};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn load_fixture(name: &str) -> VisualGraph {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name);
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn empty_handler(name: &str) -> Handler {
+    Handler {
+        name: name.to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![],
+        sends: vec![],
+    }
+}
+
+fn assert_solc_compiles(label: &str, source: &str) {
+    let solc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frontend/node_modules/solc");
+    if !solc_path.exists() {
+        eprintln!(
+            "skipping solc semantic check for {label}: frontend/node_modules/solc is not installed"
+        );
+        return;
+    }
+    let script = r#"
+const fs = require('fs');
+const solc = require(process.argv[1]);
+const source = fs.readFileSync(0, 'utf8');
+const input = {
+  language: 'Solidity',
+  sources: { 'Contract.sol': { content: source } },
+  settings: { outputSelection: { '*': { '*': ['abi', 'evm.bytecode.object'] } } }
+};
+let output;
+try {
+  output = JSON.parse(solc.compile(JSON.stringify(input)));
+} catch (error) {
+  console.error(String(error));
+  process.exit(1);
+}
+const errors = (output.errors || []).filter(error => error.severity === 'error');
+if (errors.length > 0) {
+  for (const error of errors) console.error(error.formattedMessage || error.message);
+  process.exit(1);
+}
+const compiled = output.contracts['Contract.sol'];
+const name = Object.keys(compiled)[0];
+if (!name || !compiled[name].evm.bytecode.object) {
+  console.error('solc produced no bytecode');
+  process.exit(1);
+}
+"#;
+    let mut child = Command::new("node")
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frontend"))
+        .args(["-e", script])
+        .arg(&solc_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to launch node for {label}: {error}"));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "solc rejected {label}:\n{}\nsource:\n{source}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn lowered_arithmetic_and_storage_fixtures_compile_to_solidity() {
+    for fixture in ["simple_arithmetic", "storage_rw"] {
+        let graph = load_fixture(&format!("{fixture}.json"));
+        let lowered = lower_graph(&graph).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+        let compiled = compile_core_to_solidity(&lowered.contract)
+            .unwrap_or_else(|error| panic!("{fixture}: {error}"));
+        assert_eq!(compiled.schema_version, EVM_BACKEND_SCHEMA);
+        assert!(compiled
+            .source
+            .contains(&format!("contract {}", compiled.contract_name)));
+        assert!(compiled.source.contains("function main() external"));
+        assert!(compiled.source.contains("event GraphResult(uint128 arg0);"));
+        assert_solc_compiles(fixture, &compiled.source);
+    }
+}
+
+#[test]
+fn typed_parameters_amount_storage_take_and_events_compile_with_solc() {
+    let contract = CoreContract::new("Token Prototype")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_storage(vec![
+            StorageField {
+                name: "balances".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Address { chain: None }),
+                    value: Box::new(CoreType::Asset("Coin".to_string())),
+                    max_entries: None,
+                },
+            },
+            StorageField {
+                name: "paused".to_string(),
+                ty: CoreType::Map {
+                    key: Box::new(CoreType::Bool),
+                    value: Box::new(CoreType::Bool),
+                    max_entries: None,
+                },
+            },
+        ])
+        .with_handler(Handler {
+            name: "transfer".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![
+                Param {
+                    name: "to".to_string(),
+                    ty: CoreType::Address { chain: None },
+                },
+                Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                },
+            ],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::CallerAddress,
+                },
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::StorageTake {
+                        map: "balances".to_string(),
+                        key: Operand::Var(ValueId(0)),
+                        amount: Operand::Param(1),
+                    },
+                },
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: Operand::Param(0),
+                    value: Operand::Var(ValueId(1)),
+                },
+                Stmt::Bind {
+                    result: ValueId(2),
+                    linear: false,
+                    expr: ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: Operand::Param(1),
+                        right: Operand::Lit(Literal::UInt(1)),
+                    },
+                },
+                Stmt::PutStorage {
+                    map: "paused".to_string(),
+                    key: Operand::Lit(Literal::Bool(false)),
+                    value: Operand::Lit(Literal::Bool(true)),
+                },
+                Stmt::Emit {
+                    event: "Moved".to_string(),
+                    data: vec![
+                        Operand::Var(ValueId(0)),
+                        Operand::Param(0),
+                        Operand::Param(1),
+                        Operand::Var(ValueId(2)),
+                    ],
+                },
+            ],
+            sends: vec![],
+        });
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert_eq!(compiled.contract_name, "CanvasToken_Prototype");
+    assert!(compiled
+        .source
+        .contains("mapping(address => uint128) s_balances;"));
+    assert!(compiled.source.contains("mapping(bool => bool) s_paused;"));
+    assert!(compiled
+        .source
+        .contains("function transfer(address p0, uint128 p1) external"));
+    assert!(compiled
+        .source
+        .contains("event Moved(address arg0, address arg1, uint128 arg2, uint128 arg3);"));
+    assert!(compiled.source.contains("if (v1 < p1)"));
+    assert!(compiled.source.contains("s_balances[p0] += v1;"));
+    assert_solc_compiles("token prototype", &compiled.source);
+}
+
+#[test]
+fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
+    let bounded = CoreContract::new("Bounded")
+        .with_storage(vec![StorageField {
+            name: "m".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::UInt { bits: 128 }),
+                max_entries: Some(2),
+            },
+        }])
+        .with_handler(empty_handler("main"));
+    assert!(compile_core_to_solidity(&bounded)
+        .unwrap_err()
+        .to_string()
+        .contains("bounded map"));
+
+    let mut role_handler = empty_handler("mint");
+    role_handler.by = CallerSpec::Role("Minter".to_string());
+    let guarded = CoreContract::new("Guarded").with_handler(role_handler);
+    assert!(compile_core_to_solidity(&guarded)
+        .unwrap_err()
+        .to_string()
+        .contains("non-`anyone` guard"));
+
+    let mut state_handler = empty_handler("open");
+    state_handler.in_state = Some("Open".to_string());
+    state_handler.next_state = Some("Closed".to_string());
+    let stateful = CoreContract::new("Stateful")
+        .with_states(&["Open", "Closed"])
+        .with_handler(state_handler);
+    assert!(compile_core_to_solidity(&stateful)
+        .unwrap_err()
+        .to_string()
+        .contains("typestate"));
+
+    let payment = CoreContract::new("Payment").with_handler(Handler {
+        name: "main".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![],
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body: vec![Stmt::Bind {
+            result: ValueId(0),
+            linear: true,
+            expr: ExprKind::Payment,
+        }],
+        sends: vec![],
+    });
+    assert!(compile_core_to_solidity(&payment)
+        .unwrap_err()
+        .to_string()
+        .contains("Payment"));
+}

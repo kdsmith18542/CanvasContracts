@@ -15,6 +15,7 @@ pub mod config;
 pub mod core;
 pub mod debugger;
 pub mod error;
+pub mod evm;
 pub mod fuzz;
 pub mod node_packs;
 pub mod nodes;
