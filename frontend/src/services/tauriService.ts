@@ -38,6 +38,18 @@ export interface AuditBundleResult {
     archive: ArchiveInfo
 }
 
+export interface EvmCompileResult {
+    contract_name: string
+    source: string
+    source_size_bytes: number
+    source_sha256: string
+    core_ir_hash: string
+    graph_hash: string
+    backend_schema: string
+    solidity_pragma: string
+    lowering_notes: string[]
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -305,6 +317,15 @@ export class TauriService {
             return result as ValidationResult
         } catch (error) {
             throw new Error(`Validation failed: ${error}`)
+        }
+    }
+
+    static async evmCompileGraph(graph: VisualGraph): Promise<EvmCompileResult> {
+        try {
+            const result = await invoke<EvmCompileResult>('evm_compile_graph', { graph: toBackendGraph(graph) })
+            return result
+        } catch (error) {
+            throw new Error(`Solidity generation failed: ${error}`)
         }
     }
 

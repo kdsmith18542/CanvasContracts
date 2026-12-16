@@ -17,6 +17,7 @@ use canvas_contracts::{
         RolloutReceipt, RolloutSlot, StagedRollout,
     },
     error::{CanvasError, CanvasResult},
+    evm::{compile_graph_to_solidity, EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA},
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
     nodes::NodeRegistry,
@@ -176,6 +177,41 @@ async fn compile_contract(
             error: Some(e.to_string()),
         }),
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EvmCompileResponse {
+    contract_name: String,
+    source: String,
+    source_size_bytes: usize,
+    source_sha256: String,
+    core_ir_hash: String,
+    graph_hash: String,
+    backend_schema: String,
+    solidity_pragma: String,
+    lowering_notes: Vec<String>,
+}
+
+/// Generate a Solidity prototype preview for the current graph using the same
+/// validation/lowering/codegen path as `canvas-contracts evm compile`. This
+/// desktop command writes no files and returns only source plus hashes/metadata.
+#[tauri::command]
+fn evm_compile_graph(graph: VisualGraph) -> Result<EvmCompileResponse, String> {
+    let result =
+        compile_graph_to_solidity(&graph, &Config::default()).map_err(|e| e.to_string())?;
+    let source_size_bytes = result.compiled.source.len();
+    let source_sha256 = hash_bytes_prefixed(result.compiled.source.as_bytes());
+    Ok(EvmCompileResponse {
+        contract_name: result.compiled.contract_name,
+        source: result.compiled.source,
+        source_size_bytes,
+        source_sha256,
+        core_ir_hash: result.core_ir_hash,
+        graph_hash: result.graph_hash,
+        backend_schema: EVM_BACKEND_SCHEMA.to_string(),
+        solidity_pragma: SOLIDITY_PRAGMA.to_string(),
+        lowering_notes: result.lowering_notes,
+    })
 }
 
 #[tauri::command]
@@ -645,6 +681,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             compile_contract,
+            evm_compile_graph,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1061,4 +1098,51 @@ async fn archive_artifact(
         record.archive = archive.clone();
     }
     Ok(archive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph_fixture(name: &str) -> VisualGraph {
+        let content = match name {
+            "simple_arithmetic" => include_str!("../../../tests/fixtures/simple_arithmetic.json"),
+            "dormancy_oracle" => include_str!("../../../tests/fixtures/dormancy_oracle.json"),
+            other => panic!("unknown graph fixture {other}"),
+        };
+        serde_json::from_str(content).expect("fixture must deserialize as VisualGraph")
+    }
+
+    #[test]
+    fn evm_compile_graph_command_returns_source_hashes_and_notes() {
+        let response = evm_compile_graph(graph_fixture("simple_arithmetic"))
+            .expect("simple arithmetic graph must generate Solidity");
+        assert_eq!(response.contract_name, "CanvasSimple_Arithmetic");
+        assert!(response.source.contains("function main()"));
+        assert!(response.source.contains("pragma solidity ^0.8.30;"));
+        assert_eq!(response.backend_schema, EVM_BACKEND_SCHEMA);
+        assert_eq!(response.solidity_pragma, SOLIDITY_PRAGMA);
+        assert_eq!(response.source_size_bytes, response.source.len());
+        assert_eq!(
+            response.source_sha256,
+            hash_bytes_prefixed(response.source.as_bytes())
+        );
+        assert!(response.core_ir_hash.starts_with("sha256:"));
+        assert!(response.graph_hash.starts_with("sha256:"));
+        assert!(!response.lowering_notes.is_empty());
+        assert_eq!(
+            response.graph_hash,
+            canonical_graph_hash(&graph_fixture("simple_arithmetic")).unwrap()
+        );
+    }
+
+    #[test]
+    fn evm_compile_graph_command_reports_backend_refusal() {
+        let error = evm_compile_graph(graph_fixture("dormancy_oracle"))
+            .expect_err("dormancy_oracle uses EVM-refused VerifySignature");
+        assert!(
+            error.contains("EVM Solidity back end"),
+            "refusal should identify the EVM back end: {error}"
+        );
+    }
 }

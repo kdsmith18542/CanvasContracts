@@ -27,7 +27,6 @@ use canvas_contracts::{
     compiler::{Compiler, GraphExecutor},
     config::{Config, ConfigManager},
     core::{
-        graph_lowering::lower_graph,
         lean_checker::{locate_core_cli, run_lean_checker},
         schema::check_schema_compatibility,
         wasm_backend::compile_core_contract,
@@ -39,11 +38,11 @@ use canvas_contracts::{
     },
     error::{CanvasError, CanvasResult},
     evm::{
-        build_evm_artifact, compile_core_to_solidity, package_evm_artifact, verify_evm_artifact,
-        verify_evm_build, EvmArtifactInput, EvmCompilation, EvmSolcCompiler,
-        EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE,
-        EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA,
-        EVM_BUILD_SCHEMA, SOLIDITY_PRAGMA,
+        build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
+        package_evm_artifact, verify_evm_artifact, verify_evm_build, EvmArtifactInput,
+        EvmCompilation, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
+        EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA,
+        EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA, SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -1354,20 +1353,10 @@ fn resolve_evm_input(
     } else {
         let graph: VisualGraph =
             serde_json::from_str(&content).map_err(CanvasError::Serialization)?;
-        let compiler = Compiler::new(config_manager.config())?;
-        let validation = compiler.validator()?.validate(&graph)?;
-        if !validation.is_valid {
-            return Err(CanvasError::Validation(format!(
-                "Graph validation failed with {} error(s): {}",
-                validation.errors.len(),
-                validation.errors.join("; ")
-            )));
-        }
-        graph_hash = Some(canonical_graph_hash(&graph)?);
-        let lowered = lower_graph(&graph)
-            .map_err(|error| CanvasError::Validation(format!("Graph lowering failed: {error}")))?;
-        notes = lowered.notes;
-        lowered.contract
+        let helper = compile_graph_to_solidity(&graph, config_manager.config())?;
+        graph_hash = Some(helper.graph_hash);
+        notes = helper.lowering_notes;
+        helper.core
     };
     let compiled = compile_core_to_solidity(&core)?;
     Ok(ResolvedEvmInput {

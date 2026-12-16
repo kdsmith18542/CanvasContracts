@@ -37,9 +37,11 @@ This is a prototype, not yet a production deployment target. It is available
 through the library API and the `evm compile`/`evm package`/`evm verify`/
 `evm build`/`evm verify-build` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
-(see below), but there is no Tauri command, network deployment/broadcast path
-or deployment receipt, OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or
-production EVM node. The local EVM execution harness is a test oracle only.
+(see below). The desktop editor includes a source-only Solidity preview
+(`evm_compile_graph`); there is no desktop packaging/build/deployment UI,
+network deployment/broadcast path or deployment receipt, OpenZeppelin/ERC-7201
+layout, proxy/UUPS wrapper or production EVM node. The local EVM execution
+harness is a test oracle only.
 
 ## Supported CoreIR subset
 
@@ -192,6 +194,34 @@ mapping) occupies slot 0 before generated fields; for example, the CCL Token
 execution test's `balances` map is at slot 1. Treat raw slot numbers as a
 prototype detail; this is not yet an upgrade-safe storage layout.
 
+## Desktop preview (Tauri)
+
+The desktop editor has a **Solidity** toolbar button opening `EvmPanel.tsx`.
+`TauriService.evmCompileGraph(graph)` invokes the `evm_compile_graph` Tauri
+command with the converted visual graph. The command calls the shared library
+helper `evm::compile_graph_to_solidity(&graph, &Config::default())`, which
+validates the graph (reporting all validation errors), lowers it to CoreIR,
+computes `canonical_graph_hash` and `core_ir_hash`, and generates the Solidity
+source. This is the same graph-input path now used by `evm compile`/package/
+build CLI commands; only the CLI performs file I/O around it.
+
+The command returns `contract_name`, `source`, `source_size_bytes`,
+`source_sha256`, `core_ir_hash`, `graph_hash`, `backend_schema`,
+`solidity_pragma` and `lowering_notes`. The panel displays the contract/source
+metadata and generated source, with **Copy source** and **Download .sol**
+actions; changing the graph clears the previous result, backend refusals are
+shown in a `role="alert"` box, and no files are written by the command. It is
+explicitly labelled a prototype preview: desktop packaging, ABI/bytecode build,
+verification and deployment remain CLI/test-layer functionality.
+
+Tauri command unit tests in `frontend/src-tauri/src/main.rs` cover successful
+source/hash generation and the `dormancy_oracle` backend refusal
+(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 2 tests). A live
+WebView2 CDP smoke test opened the Solidity panel for the editor's default
+graph, clicked **Generate Solidity**, and verified rendered source (`pragma
+solidity ^0.8.30;`, `function main()`), contract metadata, hashes and no error
+alerts.
+
 ## Artifact packaging and verification
 
 `evm package --input <graph.json|file.ccl> --out <DIR> [--ccl] [--json]` uses
@@ -298,12 +328,12 @@ manifest/report/settings types.
 
 ## Verification
 
-`tests/evm_backend_tests.rs` (10 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (11 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
 next-state transition, explicit `SetState`, events), plus bounded amount and
-scalar maps (presence/count declarations and capacity checks). When `frontend/node_modules/solc` is
+  scalar maps (presence/count declarations and capacity checks). When `frontend/node_modules/solc` is
 installed (it is a dev dependency), the test runs `solc` and requires
 successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
@@ -316,7 +346,10 @@ mismatched capability/guard and undeclared-asset refusals plus valid
 role-guarded mint and `uint8` unit-bind source.
 `payment_generates_payable_handlers_and_msg_value_conversion` checks a
 Payment handler emits `external payable` and `_toU128(msg.value)` while a
-contract without Payment has neither `payable` nor `msg.value`.
+  contract without Payment has neither `payable` nor `msg.value`.
+  `graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source`
+  checks the shared CLI/desktop helper's graph hash, CoreIR hash, lowering
+  notes, generated source, EVM backend refusal and graph-validation errors.
 `actor_guards_use_dedicated_access_control_roles` checks actor guards import/
 inherit AccessControl, receive the domain-separated actor role modifier,
 grant admin in the constructor, and refuse a CoreIR role name colliding with
@@ -482,9 +515,9 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: Tauri integration and a production deployment
-path/broadcast receipts, typed cross-contract arguments/return values and
-interface imports, signature parity, broader
+Remaining EVM work is substantial: desktop package/build/verify/deployment UI
+and a production deployment path/broadcast receipts, typed cross-contract
+arguments/return values and interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the

@@ -7,11 +7,15 @@
 //! than translated approximately. The generated source targets Solidity
 //! `0.8.30` and is compiled with `solc` in the integration tests.
 
+use crate::artifact::hash::canonical_graph_hash;
+use crate::compiler::Compiler;
+use crate::config::Config;
 use crate::core::{
-    BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Literal,
-    Operand, Stmt, ValueId,
+    graph_lowering::lower_graph, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, Effect,
+    ExprKind, Handler, Literal, Operand, Stmt, ValueId,
 };
 use crate::error::{CanvasError, CanvasResult};
+use crate::types::VisualGraph;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod artifact;
@@ -45,6 +49,51 @@ pub struct EvmCompilation {
     pub schema_version: String,
     pub contract_name: String,
     pub source: String,
+}
+
+/// Result of validating/lowering a visual graph and generating prototype Solidity.
+#[derive(Debug, Clone)]
+pub struct EvmGraphCompilation {
+    pub core: CoreContract,
+    pub compiled: EvmCompilation,
+    pub graph_hash: String,
+    pub core_ir_hash: String,
+    pub lowering_notes: Vec<String>,
+}
+
+/// Validate a visual graph, lower it to CoreIR and generate Solidity source.
+///
+/// This is the shared graph-input path used by the CLI and desktop EVM preview:
+/// validation failures report all graph errors, lowering/backend refusals keep
+/// their reasons, and the returned hashes bind the exact graph/CoreIR inputs.
+pub fn compile_graph_to_solidity(
+    graph: &VisualGraph,
+    config: &Config,
+) -> CanvasResult<EvmGraphCompilation> {
+    let compiler = Compiler::new(config)?;
+    let validation = compiler.validator()?.validate(graph)?;
+    if !validation.is_valid {
+        return Err(CanvasError::Validation(format!(
+            "Graph validation failed with {} error(s): {}",
+            validation.errors.len(),
+            validation.errors.join("; ")
+        )));
+    }
+    let graph_hash = canonical_graph_hash(graph)?;
+    let lowered = lower_graph(graph)
+        .map_err(|error| CanvasError::Validation(format!("Graph lowering failed: {error}")))?;
+    let core_ir_hash = lowered
+        .contract
+        .core_ir_hash()
+        .map_err(|error| CanvasError::Validation(format!("CoreIR hashing failed: {error}")))?;
+    let compiled = compile_core_to_solidity(&lowered.contract)?;
+    Ok(EvmGraphCompilation {
+        core: lowered.contract,
+        compiled,
+        graph_hash,
+        core_ir_hash,
+        lowering_notes: lowered.notes,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

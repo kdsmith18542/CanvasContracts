@@ -15,15 +15,16 @@ import {
     ShieldCheck,
     FileDown,
     Brain,
-    LayoutGrid
+    LayoutGrid,
+    FileCode
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { useCanvasStore } from '../store/useCanvasStore'
 import { TauriService, DeployResult } from '../services/tauriService'
 
 interface ToolbarProps {
-    activeSidebar: 'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit'
-    onSidebarToggle: (sidebar: 'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit') => void
+    activeSidebar: 'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit' | 'evm'
+    onSidebarToggle: (sidebar: 'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit' | 'evm') => void
     showMarketplace: boolean
     onMarketplaceToggle: () => void
     onCustomNodeToggle: () => void
@@ -265,6 +266,18 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 >
                     <FileDown className="w-4 h-4 mr-1" />
                     Audit
+                </button>
+
+                <button
+                    onClick={() => onSidebarToggle(activeSidebar === 'evm' ? 'none' : 'evm')}
+                    className={`flex items-center px-3 py-1.5 text-sm font-medium rounded-md border transition-colors duration-150 ${
+                        activeSidebar === 'evm'
+                            ? 'bg-blue-50 text-blue-600 border-blue-200 hover:bg-blue-100/75'
+                            : 'text-gray-700 bg-white border-gray-300 hover:bg-gray-50'
+                    }`}
+                >
+                    <FileCode className="w-4 h-4 mr-1" />
+                    Solidity
                 </button>
 
                 <button

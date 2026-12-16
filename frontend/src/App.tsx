@@ -11,6 +11,7 @@ import { ContractMonitor, DeployedContract } from './components/ContractMonitor'
 import { ContractHistory } from './components/ContractHistory'
 import { ProofExplorer } from './components/ProofExplorer'
 import { AuditExport } from './components/AuditExport'
+import { EvmPanel } from './components/EvmPanel'
 import { useCanvasStore } from './store/useCanvasStore'
 import { ProjectService } from './services/projectService'
 import { DeployResult, TauriService } from './services/tauriService'
@@ -53,7 +54,7 @@ function RegistryLayout() {
 }
 
 function EditorApp() {
-    const [activeSidebar, setActiveSidebar] = useState<'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit'>('ai')
+    const [activeSidebar, setActiveSidebar] = useState<'none' | 'ai' | 'debugger' | 'monitor' | 'history' | 'proofs' | 'audit' | 'evm'>('ai')
     const [showCustomNodeCreator, setShowCustomNodeCreator] = useState(false)
     const [showMarketplace, setShowMarketplace] = useState(false)
     const [deployedContracts, setDeployedContracts] = useState<DeployedContract[]>([])
@@ -223,6 +224,9 @@ function EditorApp() {
                         )}
                         {activeSidebar === 'proofs' && <ProofExplorer />}
                         {activeSidebar === 'audit' && <AuditExport graph={graph} />}
+                        {activeSidebar === 'evm' && (
+                            <EvmPanel graph={graph} onClose={() => setActiveSidebar('none')} />
+                        )}
                     </>
                 )}
             </div>

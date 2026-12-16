@@ -669,13 +669,29 @@ signatures never satisfy `--trusted-signers`.
   does not embed imported sources; verification requires Node/solc/OZ.
   Library API: `evm::{build_evm_artifact, verify_evm_build,
   read_evm_build_manifest, EvmSolcCompiler, EvmSolidityCompiler}`.
-  No Tauri or production EVM deployment/broadcast path or deployment receipt
-  yet; value-bearing non-native routes, typed cross-contract arguments/return
-  values, composite types and `VerifySignature` are refused with reasons.
+  `evm::compile_graph_to_solidity(&graph, &Config)` / `EvmGraphCompilation`
+  is the shared graph-input helper (validation errors, lowering/backend
+  refusals, canonical graph hash, CoreIR hash, lowering notes, source) used by
+  CLI graph commands and desktop preview.
+  Desktop preview: Tauri `evm_compile_graph` command in
+  `frontend/src-tauri/src/main.rs` calls that helper and returns contract name,
+  source, size, `sha256:` source hash, CoreIR/graph hashes, backend schema,
+  pragma and notes (no files written); registered in `generate_handler!`.
+  `TauriService.evmCompileGraph` invokes it for `EvmPanel.tsx`, opened by the
+  toolbar **Solidity** button: displays source/metadata, Copy source, Download
+  `.sol`, clears on graph change, shows refusals in `role="alert"`. Tauri unit
+  tests cover success + `dormancy_oracle` refusal (`cargo test --manifest-path
+  frontend/src-tauri/Cargo.toml`, 2 tests); a live WebView2 CDP smoke test
+  opened the panel, generated source for the default graph and verified
+  rendered pragma/`function main()`/metadata with no alerts.
+  No desktop packaging/build/verify/deployment UI, production EVM
+  deployment/broadcast path or deployment receipt yet; value-bearing
+  non-native routes, typed cross-contract arguments/return values, composite
+  types and `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (10 tests) compiles `simple_arithmetic`,
+  `tests/evm_backend_tests.rs` (11 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
   installed, plus refusal tests;
@@ -695,6 +711,9 @@ signatures never satisfy `--trusted-signers`.
   helper, no native helper), and refusals for value-bearing custom route,
   invalid route name, text route recipient, value-less native send,
   non-Native asset, text native recipient and missing Native declaration.
+  `graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source`
+  checks the shared CLI/desktop helper's graph/CoreIR hashes, source/notes,
+  backend refusal and graph-validation errors.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the

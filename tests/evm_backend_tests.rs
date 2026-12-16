@@ -1,10 +1,12 @@
 use canvas_contracts::{
+    artifact::hash::canonical_graph_hash,
+    config::Config,
     core::{
         graph_lowering::lower_graph, AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec,
         CoreContract, CoreType, Effect, ExprKind, Handler, Literal, Operand, Param, SendMessage,
         Stmt, StorageField, ValueId,
     },
-    evm::{compile_core_to_solidity, EVM_BACKEND_SCHEMA},
+    evm::{compile_core_to_solidity, compile_graph_to_solidity, EVM_BACKEND_SCHEMA},
     types::VisualGraph,
 };
 use std::io::Write;
@@ -740,4 +742,44 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
         .unwrap_err()
         .to_string()
         .contains("VerifySignature"));
+}
+
+#[test]
+fn graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source() {
+    let graph = load_fixture("simple_arithmetic.json");
+    let lowered = lower_graph(&graph).unwrap();
+    let result = compile_graph_to_solidity(&graph, &Config::default())
+        .expect("simple_arithmetic must compile through the shared helper");
+    assert_eq!(result.compiled.schema_version, EVM_BACKEND_SCHEMA);
+    assert_eq!(result.compiled.contract_name, "CanvasSimple_Arithmetic");
+    assert_eq!(
+        result.graph_hash,
+        canonical_graph_hash(&graph).expect("graph hash")
+    );
+    assert_eq!(
+        result.core_ir_hash,
+        result.core.core_ir_hash().expect("core hash")
+    );
+    assert_eq!(result.lowering_notes, lowered.notes);
+    assert!(result.compiled.source.contains("function main()"));
+    assert!(result.compiled.source.contains("pragma solidity ^0.8.30;"));
+
+    let unsupported = load_fixture("dormancy_oracle.json");
+    let error = compile_graph_to_solidity(&unsupported, &Config::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("EVM Solidity back end"),
+        "EVM backend refusal must pass through the helper: {error}"
+    );
+
+    let mut invalid = graph;
+    invalid.nodes.retain(|node| node.node_type != "Start");
+    let error = compile_graph_to_solidity(&invalid, &Config::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Graph validation failed"),
+        "graph validation errors must be reported by the helper: {error}"
+    );
 }
