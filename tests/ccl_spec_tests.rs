@@ -118,10 +118,10 @@ contract Witness {
 fn ccl_prove_nonlinear_unfalsified_clause_is_unproven_not_failure() {
     let source = r#"
 contract Nonlinear {
-  handler h(amount: u128)
+    handler h(amount: u128)
     by anyone
     uses
-    ensures amount * amount >= 0
+    ensures amount * amount >= amount
   {
   }
 }
@@ -137,6 +137,32 @@ contract Nonlinear {
     assert_eq!(check["kind"], "ensures");
     assert_eq!(check["status"], "unproven");
     assert!(check.get("counterexample").is_none());
+}
+
+#[test]
+fn ccl_prove_nonnegative_unsigned_product_succeeds() {
+    let source = r#"
+contract ProductSpec {
+  handler h(amount: u128, other: u128)
+    by anyone
+    uses
+    ensures amount * amount >= 0
+    ensures other * amount >= 0
+  {
+  }
+}
+"#;
+    let output = run_prove(source, true);
+    assert!(
+        output.status.success(),
+        "nonnegative product proof failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for check in report["checks"].as_array().unwrap() {
+        assert_eq!(check["kind"], "ensures");
+        assert_eq!(check["status"], "proven", "{check}");
+    }
 }
 
 #[test]

@@ -2052,6 +2052,39 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
       `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
 
+92. **CCL spec checker: nonnegative unsigned-product sign reasoning** - done:
+    - Extended `src/ccl/spec.rs` with a conservative `SymValue::NonNegative`
+      sign abstraction. `expr_nonnegative` recognizes unsigned integer
+      parameters, nonnegative locals (including locals bound to such products),
+      nonnegative `old(...)` snapshots, amount-map `get` results, block height/
+      timestamp, and signed `+ - * / %` over such expressions (checked u128
+      abort paths do not produce negative successful values). Multiplying two
+      nonconstant nonnegative expressions yields `NonNegative`.
+    - Comparisons of a nonnegative product against a constant are decided
+      soundly (for example `amount * amount >= 0` is `proven`,
+      `amount * amount < 0` is `refuted`, and both operand orders are
+      supported). General nonlinear comparisons such as
+      `amount * amount >= amount`, signed squares and other non-constant
+      nonlinear bounds still return `unproven`; no full nonlinear or bit-vector
+      solver is claimed.
+    - Tests: unit
+      `nonnegative_unsigned_products_prove_constant_bounds_conservatively`
+      covers squares, two different unsigned factors, reversed comparison
+      order, refutation, general nonlinear unproven, signed-operand soundness
+      (not assumed nonnegative) and a local bound to a product. CLI
+      `ccl_prove_nonnegative_unsigned_product_succeeds` verifies both product
+      clauses report `proven`; the existing nonlinear-unfalsified test now uses
+      `amount * amount >= amount` and remains `unproven`.
+    - Updated module docs, `docs/reference/ccl-text.md`,
+      `docs/reference/cli.md`, `agents.md` and `plan.md`. Remaining spec-check
+      gaps: full external SMT (general nonlinear, bit-vector, real model
+      generation), overflow-abort reasoning and dynamic storage keys.
+    - Verified: `cargo test --lib ccl::spec` (7 passed),
+      `cargo test --test ccl_spec_tests` (6 passed), full
+      `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2` (**528 passed, 0 failed,
+      13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
+      `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

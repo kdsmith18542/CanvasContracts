@@ -113,8 +113,9 @@ contract <Name> {
   pre-body `let` binding/check and round-trips to the same CoreIR. Static
   checking is available through `ccl prove` / `analyze_specs`: a built-in
   conservative linear-arithmetic symbolic checker proves or refutes constant
-  and linear spec clauses and reports everything outside that fragment as
-  `unproven` (see Spec checking below).
+  and linear spec clauses, plus sign comparisons of nonnegative products of
+  unsigned expressions against constants, and reports everything outside that
+  fragment as `unproven` (see Spec checking below).
 - **Limits**: repeatable `limit <expr> <= <bound> per call|day` clauses
   (printed canonically after `ensures`) are checked before the body, after
   `when`/`requires`. A `per call` limit evaluates the expression and bound and
@@ -277,8 +278,8 @@ pre-state snapshots), contract-level storage `invariant` clauses,
 `limit ... per call|day` clauses and `payment` linear call values are modeled
 and lowered (see above). Spec clauses can be checked statically with the
 bundled conservative linear-arithmetic solver (`ccl prove`); general value-flow
-analysis is implemented as `ccl analyze`, while non-linear/bit-vector spec
-reasoning and handler-level `invariant` remain unsupported (`invariant` is
+analysis is implemented as `ccl analyze`, while general non-linear/bit-vector
+spec reasoning and handler-level `invariant` remain unsupported (`invariant` is
 contract-level and refused inside handlers with a message). Payment and
 asset-burning contracts are refused by the WASM back end until BaaLS provides
 call-value and capability host functions.
@@ -475,9 +476,13 @@ sampling, no `by actor` handler sampling, bounded parameter domains, and BMC is
 skipped for a clause kind if a handler body itself reverts with that exact
 reserved reason.
 
-This is a solver-backed constant/linear spec check plus bounded concrete
-interpreter counterexample search, not a full external SMT integration (no
-model generation for reals, bit-vectors, quantifiers or nonlinear arithmetic).
+This is a solver-backed constant/linear spec check plus a conservative sign
+abstraction for products of unsigned nonnegative expressions compared with
+constants (for example `amount * amount >= 0` is proven and
+`amount * amount >= amount` stays unproven), plus bounded concrete interpreter
+counterexample search. It is not a full external SMT integration (no model
+generation for reals, bit-vectors, quantifiers or general nonlinear
+arithmetic).
 
 ## Tests
 

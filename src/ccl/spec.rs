@@ -17,7 +17,11 @@
 //!   the solver hit an arithmetic/constraint cap, or a counterexample cannot be
 //!   ruled out.
 //!
-//! It is not a full SMT solver: non-linear arithmetic, dynamic storage keys,
+//! The only non-linear fragment is a sign abstraction for products of known
+//! unsigned nonnegative expressions, which decides comparisons of such a
+//! product against a constant (`amount * amount >= 0` is proven,
+//! `amount * amount >= amount` stays unproven). It is not a full SMT solver:
+//! general non-linear arithmetic, bit-vectors, dynamic storage keys,
 //! hashing/signature predicates, overflow-abort reasoning and model generation
 //! are outside the fragment and reported as `unproven`.
 
@@ -434,6 +438,10 @@ struct StorageInfo {
 #[derive(Debug, Clone)]
 enum SymValue {
     Num(LinExpr),
+    /// A symbolic integer known to be nonnegative (for example a product of
+    /// two unsigned expressions). Its magnitude is not linearized, so only
+    /// comparisons against constants are decidable.
+    NonNegative,
     Bool(Formula),
     Text(String),
     Unknown,
@@ -442,6 +450,7 @@ enum SymValue {
 #[derive(Debug, Clone)]
 struct SymState {
     locals: BTreeMap<String, SymValue>,
+    nonnegative_locals: BTreeSet<String>,
     storage: BTreeMap<(String, String), SymValue>,
     unknown_maps: BTreeSet<String>,
     assumptions: Vec<Formula>,
@@ -451,6 +460,7 @@ impl SymState {
     fn new() -> Self {
         Self {
             locals: BTreeMap::new(),
+            nonnegative_locals: BTreeSet::new(),
             storage: BTreeMap::new(),
             unknown_maps: BTreeSet::new(),
             assumptions: Vec::new(),
@@ -500,6 +510,9 @@ impl<'a> SpecAnalyzer<'a> {
         for param in &handler.params {
             let value = match &param.ty {
                 TypeExpr::Named(name) if is_integer_type(name) => {
+                    if name.starts_with('u') {
+                        state.nonnegative_locals.insert(param.name.clone());
+                    }
                     SymValue::Num(LinExpr::var(format!("param:{}", param.name)))
                 }
                 TypeExpr::Named(name) if name == "bool" => SymValue::Bool(Formula::BoolAtom {
@@ -513,6 +526,70 @@ impl<'a> SpecAnalyzer<'a> {
         state
     }
 
+    fn compare_nonnegative_to_constant(op: CmpOp, constant: i128) -> Option<Formula> {
+        let result = match op {
+            CmpOp::Eq if constant < 0 => false,
+            CmpOp::Ne if constant < 0 => true,
+            CmpOp::Lt if constant <= 0 => false,
+            CmpOp::Le if constant < 0 => false,
+            CmpOp::Gt if constant < 0 => true,
+            CmpOp::Ge if constant <= 0 => true,
+            _ => return None,
+        };
+        Some(if result {
+            Formula::True
+        } else {
+            Formula::False
+        })
+    }
+
+    fn flip_cmp(op: CmpOp) -> CmpOp {
+        match op {
+            CmpOp::Eq => CmpOp::Eq,
+            CmpOp::Ne => CmpOp::Ne,
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+        }
+    }
+
+    fn expr_nonnegative(
+        &self,
+        expr: &Expr,
+        state: &SymState,
+        old_values: &[(Expr, SymValue)],
+    ) -> bool {
+        match expr {
+            Expr::UInt(_) | Expr::BlockHeight | Expr::Now => true,
+            Expr::Ident(name) => {
+                state.nonnegative_locals.contains(name)
+                    || matches!(state.locals.get(name), Some(SymValue::NonNegative))
+            }
+            Expr::Call {
+                target,
+                method,
+                args,
+                ..
+            } if method == "get" && args.len() == 1 => {
+                self.storage.get(target).is_some_and(|info| info.amount_map)
+            }
+            Expr::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
+                left,
+                right,
+            } => {
+                self.expr_nonnegative(left, state, old_values)
+                    && self.expr_nonnegative(right, state, old_values)
+            }
+            Expr::Old(inner) => old_values
+                .iter()
+                .find(|(candidate, _)| candidate == inner.as_ref())
+                .is_some_and(|(_, value)| matches!(value, SymValue::NonNegative)),
+            _ => false,
+        }
+    }
+
     fn eval_compare(
         &self,
         op: CmpOp,
@@ -524,6 +601,12 @@ impl<'a> SpecAnalyzer<'a> {
         let left = self.eval_value(left, state, old_values);
         let right = self.eval_value(right, state, old_values);
         match (left, right) {
+            (SymValue::NonNegative, SymValue::Num(right)) if right.is_constant() => {
+                Self::compare_nonnegative_to_constant(op, right.constant)
+            }
+            (SymValue::Num(left), SymValue::NonNegative) if left.is_constant() => {
+                Self::compare_nonnegative_to_constant(Self::flip_cmp(op), left.constant)
+            }
             (SymValue::Num(left), SymValue::Num(right)) => {
                 if op == CmpOp::Eq && left == right {
                     return Some(Formula::True);
@@ -654,9 +737,21 @@ impl<'a> SpecAnalyzer<'a> {
                 };
                 self.storage_lookup(state, target, &key)
             }
-            Expr::Binary { op, left, right } => {
-                let left = self.eval_value(left, state, old_values);
-                let right = self.eval_value(right, state, old_values);
+            Expr::Binary {
+                op,
+                left: left_expr,
+                right: right_expr,
+            } => {
+                let left = self.eval_value(left_expr, state, old_values);
+                let right = self.eval_value(right_expr, state, old_values);
+                if matches!(op, BinOp::Mul)
+                    && self.expr_nonnegative(left_expr, state, old_values)
+                    && self.expr_nonnegative(right_expr, state, old_values)
+                    && !matches!(left, SymValue::Num(ref value) if value.is_constant())
+                    && !matches!(right, SymValue::Num(ref value) if value.is_constant())
+                {
+                    return SymValue::NonNegative;
+                }
                 let (SymValue::Num(left), SymValue::Num(right)) = (left, right) else {
                     return SymValue::Unknown;
                 };
@@ -791,6 +886,13 @@ impl<'a> SpecAnalyzer<'a> {
                 match stmt {
                     Stmt::Let { name, expr } => {
                         let value = self.eval_value(expr, &state, old_values);
+                        if matches!(value, SymValue::NonNegative)
+                            || self.expr_nonnegative(expr, &state, old_values)
+                        {
+                            state.nonnegative_locals.insert(name.clone());
+                        } else {
+                            state.nonnegative_locals.remove(name);
+                        }
                         state.locals.insert(name.clone(), value);
                         next.push(state);
                     }
@@ -1384,7 +1486,7 @@ contract NonlinearSpec {
   handler h(amount: u128)
     by anyone
     uses
-    ensures amount * amount >= 0
+    ensures amount * amount >= amount
   {
   }
 }
@@ -1392,6 +1494,59 @@ contract NonlinearSpec {
         );
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].2, SpecStatus::Unproven, "{statuses:?}");
+    }
+
+    fn single_ensures_status(params: &str, clause: &str) -> SpecStatus {
+        let source = format!(
+            "contract ProductSpec {{\n  handler h({params})\n    by anyone\n    uses\n    ensures {clause}\n  {{\n  }}\n}}\n"
+        );
+        let statuses = check_statuses(&source);
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        statuses[0].2
+    }
+
+    #[test]
+    fn nonnegative_unsigned_products_prove_constant_bounds_conservatively() {
+        assert_eq!(
+            single_ensures_status("amount: u128", "amount * amount >= 0"),
+            SpecStatus::Proven
+        );
+        assert_eq!(
+            single_ensures_status("a: u128, b: u128", "a * b >= 0"),
+            SpecStatus::Proven
+        );
+        assert_eq!(
+            single_ensures_status("a: u128, b: u128", "0 <= a * b"),
+            SpecStatus::Proven
+        );
+        assert_eq!(
+            single_ensures_status("amount: u128", "amount * amount < 0"),
+            SpecStatus::Refuted
+        );
+        assert_eq!(
+            single_ensures_status("amount: u128", "amount * amount >= amount"),
+            SpecStatus::Unproven
+        );
+        assert_eq!(
+            single_ensures_status("delta: i64", "delta * delta >= 0"),
+            SpecStatus::Unproven,
+            "signed operands are not assumed nonnegative"
+        );
+
+        let local = check_statuses(
+            r#"
+contract LocalProduct {
+  handler h(amount: u128)
+    by anyone
+    uses
+    ensures squared >= 0
+  {
+    let squared = amount * amount
+  }
+}
+"#,
+        );
+        assert_eq!(local[0].2, SpecStatus::Proven, "{local:?}");
     }
 
     #[test]

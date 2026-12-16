@@ -619,8 +619,11 @@ concrete interpreter counterexample). For `unproven` `ensures`/`invariant`
 clauses a bounded model-checking pass samples deterministic handler arguments
 and runs the CoreIR interpreter; a failing isolated clause adds a
 `counterexample` object (`handler`, `args`, `caller_roles`, `abort_reason`) to
-the check. Non-linear arithmetic, dynamic storage keys, hash/signature
-predicates and other forms outside the linear fragment without a concrete
+the check. The checker also proves/refutes comparisons of products of unsigned
+nonnegative expressions against constants (for example
+`amount * amount >= 0`), including locals bound to such products. General
+non-linear arithmetic, bit-vectors, dynamic storage keys, hash/signature
+predicates and other forms outside the fragment without a concrete
 counterexample remain `unproven`, never silently passed.
 
 ```bash

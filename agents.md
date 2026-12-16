@@ -517,8 +517,11 @@ signatures never satisfy `--trusted-signers`.
   in `old`, linear values, and undeclared effects are refused. Static spec
   checking is wired as `ccl prove` / `ccl::analyze_specs`: a conservative
   built-in linear-arithmetic symbolic checker (Fourier-Motzkin over rationals)
-  proves/refutes constant/linear `requires`/`ensures`/`invariant` clauses and
-  reports everything outside that fragment `unproven` (`canvas.ccl-spec.v1`);
+  proves/refutes constant/linear `requires`/`ensures`/`invariant` clauses plus
+  products of known unsigned nonnegative expressions compared against
+  constants (sign abstraction; signed operands and general nonlinear clauses
+  stay `unproven`), and reports everything outside that fragment `unproven`
+  (`canvas.ccl-spec.v1`);
   unproven `ensures`/`invariant` clauses additionally get a bounded
   model-checking pass using the CoreIR `Interpreter` over deterministic
   parameter samples (isolated clause via cloned contract), attaching a
