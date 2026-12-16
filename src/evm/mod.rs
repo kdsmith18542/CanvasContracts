@@ -12,7 +12,7 @@ use crate::core::{
     Stmt, ValueId,
 };
 use crate::error::{CanvasError, CanvasResult};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema identifier recorded by callers that emit EVM backend results.
 pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
@@ -231,6 +231,7 @@ struct HandlerContext<'a> {
     value_types: BTreeMap<ValueId, SolType>,
     maps: &'a BTreeMap<String, MapInfo>,
     typestate: &'a TypestateInfo,
+    declared_assets: &'a BTreeSet<String>,
 }
 
 struct TypestateInfo {
@@ -513,8 +514,30 @@ impl Generator {
                     SolType::Uint128,
                 ))
             }
-            ExprKind::AssetMint { .. } | ExprKind::AssetBurn { .. } => reject(
-                "capability-gated AssetMint/AssetBurn are not supported yet (EVM access-control mapping is pending)",
+            ExprKind::AssetMint {
+                asset,
+                cap,
+                amount,
+            } => {
+                if !ctx.declared_assets.contains(asset) {
+                    return reject(format!(
+                        "AssetMint references undeclared asset `{asset}`"
+                    ));
+                }
+                let allowed = matches!(&ctx.handler.by, CallerSpec::Role(role) if role == cap);
+                if !allowed {
+                    return reject(format!(
+                        "AssetMint with capability `{cap}` is only allowed in a handler guarded by `by role {cap}`"
+                    ));
+                }
+                let (amount_code, amount_ty) = ctx.operand(amount)?;
+                if amount_ty != SolType::Uint128 {
+                    return reject("AssetMint requires a uint128 amount operand");
+                }
+                Ok((amount_code, SolType::Uint128))
+            }
+            ExprKind::AssetBurn { .. } => reject(
+                "capability-gated AssetBurn is not supported yet by the EVM prototype (unit result handling is pending)",
             ),
         }
     }
@@ -789,6 +812,7 @@ fn emit_handler(
     handler: &Handler,
     maps: &BTreeMap<String, MapInfo>,
     typestate: &TypestateInfo,
+    declared_assets: &BTreeSet<String>,
 ) -> CanvasResult<String> {
     let access_modifier = match &handler.by {
         CallerSpec::Anyone => String::new(),
@@ -838,6 +862,7 @@ fn emit_handler(
         value_types: BTreeMap::new(),
         maps,
         typestate,
+        declared_assets,
     };
     record_bind_types(&mut ctx, &handler.body, maps)?;
     let mut body = prologue;
@@ -861,6 +886,11 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     }
     let contract_name = contract_identifier(&contract.name);
     let typestate = TypestateInfo::from_contract(contract)?;
+    let declared_assets: BTreeSet<String> = contract
+        .assets
+        .iter()
+        .map(|asset| asset.name.clone())
+        .collect();
     let uses_roles = contract
         .handlers
         .iter()
@@ -912,7 +942,13 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     let mut generator = Generator::new();
     let mut functions = String::new();
     for handler in &contract.handlers {
-        functions.push_str(&emit_handler(&mut generator, handler, &maps, &typestate)?);
+        functions.push_str(&emit_handler(
+            &mut generator,
+            handler,
+            &maps,
+            &typestate,
+            &declared_assets,
+        )?);
     }
     let mut events = String::new();
     for (name, types) in &generator.events {

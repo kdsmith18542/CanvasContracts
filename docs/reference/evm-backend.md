@@ -50,6 +50,13 @@ local EVM execution harness is a test oracle only.
   `AccessControl` functions (`hasRole`, `getRoleAdmin`, `grantRole`,
   `revokeRole`, `renounceRole`, `supportsInterface`) are refused when roles
   are used;
+- `ExprKind::AssetMint { asset, cap, amount }` is generated only when the
+  handler is guarded by `by role <cap>` and the asset is declared. The inherited
+  `onlyRole` modifier enforces role membership on every EVM call; the mint
+  expression lowers to its checked uint128 `amount` operand (CoreIR asset
+  amounts are not total-supply-tracked in this prototype). A mismatched
+  capability/guard or undeclared asset is refused. `AssetBurn` remains refused
+  until unit result handling is added;
 - contract typestate: declared `states` are indexed in order and stored in
   `uint256 private _canvasState`; a generated constructor initializes it to
   `initial_state` (or state index 0 when omitted). `in_state` emits a
@@ -109,13 +116,22 @@ local EVM execution harness is a test oracle only.
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`, `unit`);
 - `Payment` (payable value handling), `VerifySignature` (no Ed25519 EVM precompile),
-  `AssetMint`/`AssetBurn` (capability mapping pending);
+  `AssetBurn` (capability-gated burn with a unit result is pending);
 - Solidity reserved words or invalid identifiers for handlers/events/storage
   suffixes; contract names are sanitized with a `Canvas` prefix.
 
+## Storage layout caveat
+
+Generated storage variables are declared directly in the derived contract, not
+under ERC-7201 namespaces. Role-guarded contracts inherit OpenZeppelin
+`AccessControl`, whose base state (its `_roles` mapping) occupies slot 0 before
+generated fields; for example, the CCL Token execution test's `balances` map is
+at slot 1. Treat raw slot numbers as a prototype detail; this is not yet an
+upgrade-safe storage layout.
+
 ## Verification
 
-`tests/evm_backend_tests.rs` (5 tests) generates Solidity for the lowered
+`tests/evm_backend_tests.rs` (6 tests) generates Solidity for the lowered
 `simple_arithmetic` and `storage_rw` fixtures, a manually built typed
 token-transfer contract (address-keyed amount map, `StorageTake`, bool scalar
 map, parameters, arithmetic, event), and a two-state gate (in-state guard,
@@ -125,14 +141,17 @@ installed (it is a dev dependency), the test runs `solc` and requires
 successful semantic compilation to EVM bytecode with no error diagnostics.
 Without the npm install, the test prints a skip message for the semantic compile
 check but still checks the generated source shape. Refusal tests cover
-non-map storage, role guards, undeclared state references and `Payment`.
+non-map storage, `by actor` guards, undeclared state references and `Payment`;
+`asset_mint_requires_matching_role_and_declared_asset` covers mismatched
+capability/guard and undeclared-asset refusals plus valid role-guarded mint
+source.
 
 `tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
 written for an unsupported contract.
 
-`tests/evm_execution_tests.rs` (9 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (10 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
@@ -181,7 +200,14 @@ the same call sequences with the CoreIR reference `Interpreter`:
   handler fail again while Guardian remains effective, a non-admin grant fails
   and does not assign the role, and `by anyone` remains callable. The generated
   role id is verified against OpenZeppelin's `RoleGranted` event hash and
-  equals `keccak256("Minter")`/`keccak256("Guardian")`.
+  equals `keccak256("Minter")`/`keccak256("Guardian")`;
+- the full CCL Token contract (`parse_contract` -> `to_core`) executes through
+  `AssetMint`: a transfer without funds and a mint without Minter fail; after
+  the admin grants Minter, minting 100 to Alice and transferring 40
+  Alice -> Bob match CoreIR events, leave balances 60/40/0 in map slot 1 (slot
+  0 is AccessControl state), reject an overdraw from Bob atomically while Bob
+  stays at 40, and after revoking Minter a further mint fails while balances
+  remain 60/40/0.
 
 The harness is test-only (not a node or deployment backend). Without the
 frontend npm install, execution-parity tests print a skip message; the Rust
@@ -195,9 +221,8 @@ dependencies, supports `bytes32` ABI arguments, and decodes indexed event
 parameters from topics (for AccessControl `RoleGranted`/`RoleRevoked`).
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, `by actor` guards, capability-gated `AssetMint`/`AssetBurn`
-(including role capability modeling beyond guard checks), queued sends,
-signature parity, broader edge-case execution vectors,
+deployment path, `by actor` guards, `AssetBurn` capability handling,
+queued sends, signature parity, broader edge-case execution vectors,
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

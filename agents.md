@@ -602,6 +602,9 @@ signatures never satisfy `--trusted-signers`.
   `DEFAULT_ADMIN_ROLE` to deployer `msg.sender`; admin uses inherited
   `grantRole`/`revokeRole`/`hasRole`; role id is keccak256 of UTF-8 role name;
   inherited AccessControl function names are refused as handler names),
+  capability-gated `AssetMint { asset, cap, amount }` only when the asset is
+  declared and handler guard is exactly `by role <cap>` (onlyRole enforces
+  membership; expression lowers to checked uint128 amount, no supply tracking),
   `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
   calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
   operands refused until CoreIR's hex-text hashing is mirrored),
@@ -615,15 +618,17 @@ signatures never satisfy `--trusted-signers`.
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri integration or production EVM deployment node
   yet; `by actor` guards, sends,
-  composite types, `Payment`, `VerifySignature`, capability-gated
-  `AssetMint`/`AssetBurn` are refused with reasons.
+  composite types, `Payment`, `VerifySignature`, `AssetBurn` (unit result
+  handling pending) are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (5 tests) compiles `simple_arithmetic`,
+  `tests/evm_backend_tests.rs` (6 tests) compiles `simple_arithmetic`,
   `storage_rw`, a typed token-transfer contract, a two-state typestate gate and
   bounded amount/scalar maps with `solc` when `frontend/node_modules/solc` is
-  installed, plus refusal tests.
+  installed, plus refusal tests; `asset_mint_requires_matching_role_and_declared_asset`
+  checks mismatched capability/guard and undeclared-asset refusals and valid
+  role-guarded mint source.
   `tests/evm_execution_tests.rs` runs compiled bytecode on the local
   ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
   events, storage slots, revert reasons/atomicity and typestate with the
@@ -639,7 +644,11 @@ signatures never satisfy `--trusted-signers`.
   guards: unauthenticated calls fail, deployer admin grantRole/revokeRole and
   hasRole, granting roles matches CoreIR callers, revoking Minter blocks that
   handler while Guardian remains, non-admin grant fails without assigning,
-  anyone stays open, and role ids match OpenZeppelin RoleGranted hashes).
+  anyone stays open, role ids match OpenZeppelin RoleGranted hashes, and a full
+  CCL Token executes through role-gated AssetMint: admin grants Minter, mint 100
+  to Alice, transfer 40 Alice→Bob, balance events/storage 60/40/0 (role-guarded
+  balances mapping is slot 1 after inherited AccessControl state), overdraw
+  atomicity, revoke Minter blocks further mint while balances stay 60/40/0).
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports

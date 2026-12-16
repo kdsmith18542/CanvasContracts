@@ -1,4 +1,5 @@
 use canvas_contracts::{
+    ccl::parse_contract,
     core::{
         graph_lowering::lower_graph, AbortReason, AssetDecl, AssetKind, Caller, CallerSpec,
         CoreContract, CoreType, Effect, EmittedEvent, ExprKind, Handler, Interpreter, Operand,
@@ -1204,6 +1205,200 @@ fn role_guards_match_access_control_membership_and_admin() {
         &none,
         "guardian after revoke",
     );
+}
+
+#[test]
+fn ccl_token_role_mint_and_transfer_execute_on_evm() {
+    const MINTER_ROLE: &str = "0x6e58ad548d72b425ea94c15f453bf26caddb061d82b2551db7fdd3cefe0e9940";
+    const TOKEN_CCL: &str = r#"
+contract Token {
+  asset Coin: u128
+  role Minter
+
+  storage {
+    balances: Map<Address, Coin>
+  }
+
+  handler transfer(to: Address, amount: u128)
+    by anyone
+    uses write(balances), emit(Moved)
+  {
+    let c = balances.take(sender, amount)
+    balances.put(to, c)
+    emit Moved(sender, to, amount)
+  }
+
+  handler mint(to: Address, amount: u128)
+    by role Minter
+    uses write(balances), emit(Minted)
+  {
+    balances.put(to, Coin.mint(cap, amount))
+    emit Minted(to, amount)
+  }
+
+  handler balance_of(who: Address)
+    by anyone
+    uses read(balances), emit(Balance)
+  {
+    emit Balance(who, balances.get(who))
+  }
+}
+"#;
+    let contract = parse_contract(TOKEN_CCL).expect("token CCL must parse");
+    let core = contract.to_core().expect("token CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled.source.contains(
+        "function mint(address p0, uint128 p1) external onlyRole(keccak256(bytes(\"Minter\")))"
+    ));
+    let calls = json!([
+        {"name": "transfer", "args": [ALICE, "5"], "caller": BOB},
+        {"name": "mint", "args": [ALICE, "100"], "caller": BOB},
+        {"name": "grantRole", "args": [MINTER_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "hasRole", "args": [MINTER_ROLE, BOB]},
+        {"name": "mint", "args": [ALICE, "100"], "caller": BOB},
+        {"name": "transfer", "args": [BOB, "40"], "caller": ALICE},
+        {"name": "balance_of", "args": [ALICE]},
+        {"name": "balance_of", "args": [BOB]},
+        {"name": "transfer", "args": [CAROL, "100"], "caller": BOB},
+        {"name": "balance_of", "args": [BOB]},
+        {"name": "revokeRole", "args": [MINTER_ROLE, BOB], "caller": DEPLOYER},
+        {"name": "mint", "args": [ALICE, "1"], "caller": BOB},
+        {"name": "balance_of", "args": [ALICE]},
+        {"name": "balance_of", "args": [CAROL]},
+    ]);
+    let reads = json!([
+        {"keyType": "address", "key": ALICE, "slotIndex": 1, "valueType": "uint128"},
+        {"keyType": "address", "key": BOB, "slotIndex": 1, "valueType": "uint128"},
+        {"keyType": "address", "key": CAROL, "slotIndex": 1, "valueType": "uint128"},
+    ]);
+    let Some(evm) = run_evm(
+        &compiled.source,
+        calls.as_array().unwrap(),
+        reads.as_array().unwrap(),
+    ) else {
+        return;
+    };
+    let mut interpreter = Interpreter::new(core);
+    let alice = Caller::anyone().with_address(ALICE);
+    let bob = Caller::anyone().with_address(BOB);
+    let deployer = Caller::anyone().with_address(DEPLOYER);
+    let bob_minter = Caller::anyone().with_address(BOB).with_role("Minter");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][0],
+        "transfer",
+        &[Value::Text(ALICE.to_string()), Value::UInt(5)],
+        &bob,
+        "transfer before mint",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][1],
+        "mint",
+        &[Value::Text(ALICE.to_string()), Value::UInt(100)],
+        &bob,
+        "mint without Minter role",
+    );
+    assert_eq!(evm["calls"][2]["ok"], true, "admin grant must succeed");
+    assert_eq!(
+        evm["calls"][3]["returnValue"],
+        format!("0x{}1", "0".repeat(63)),
+        "granted Minter role must be visible"
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][4],
+        "mint",
+        &[Value::Text(ALICE.to_string()), Value::UInt(100)],
+        &bob_minter,
+        "mint with Minter role",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][5],
+        "transfer",
+        &[Value::Text(BOB.to_string()), Value::UInt(40)],
+        &alice,
+        "transfer from alice to bob",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][6],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance alice",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][7],
+        "balance_of",
+        &[Value::Text(BOB.to_string())],
+        &deployer,
+        "balance bob",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][8],
+        "transfer",
+        &[Value::Text(CAROL.to_string()), Value::UInt(100)],
+        &bob_minter,
+        "transfer insufficient bob",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][9],
+        "balance_of",
+        &[Value::Text(BOB.to_string())],
+        &deployer,
+        "balance bob after failed transfer",
+    );
+    assert_eq!(evm["calls"][10]["ok"], true, "admin revoke must succeed");
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][11],
+        "mint",
+        &[Value::Text(ALICE.to_string()), Value::UInt(1)],
+        &bob,
+        "mint after Minter revoke",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][12],
+        "balance_of",
+        &[Value::Text(ALICE.to_string())],
+        &deployer,
+        "balance alice final",
+    );
+    compare_call_outcome(
+        &mut interpreter,
+        &evm["calls"][13],
+        "balance_of",
+        &[Value::Text(CAROL.to_string())],
+        &deployer,
+        "balance carol final",
+    );
+    assert_eq!(
+        interpreter
+            .balance("balances", &Value::Text(ALICE.to_string()))
+            .unwrap(),
+        60
+    );
+    assert_eq!(
+        interpreter
+            .balance("balances", &Value::Text(BOB.to_string()))
+            .unwrap(),
+        40
+    );
+    assert_eq!(
+        interpreter
+            .balance("balances", &Value::Text(CAROL.to_string()))
+            .unwrap(),
+        0
+    );
+    assert_eq!(evm["storage"][0]["value"], "60");
+    assert_eq!(evm["storage"][1]["value"], "40");
+    assert_eq!(evm["storage"][2]["value"], "0");
 }
 
 fn hash_contract() -> CoreContract {
