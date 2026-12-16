@@ -212,6 +212,61 @@ fn typed_parameters_amount_storage_take_and_events_compile_with_solc() {
 }
 
 #[test]
+fn typestate_guards_transitions_and_set_state_compile_with_solc() {
+    let contract = CoreContract::new("Gate")
+        .with_states(&["Open", "Closed"])
+        .with_handler(Handler {
+            name: "close".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: Some("Open".to_string()),
+            next_state: Some("Closed".to_string()),
+            params: vec![],
+            body: vec![Stmt::Emit {
+                event: "Closed".to_string(),
+                data: vec![],
+            }],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "reopen".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: Some("Closed".to_string()),
+            next_state: None,
+            params: vec![],
+            body: vec![
+                Stmt::SetState {
+                    state: "Open".to_string(),
+                },
+                Stmt::Emit {
+                    event: "Reopened".to_string(),
+                    data: vec![],
+                },
+            ],
+            sends: vec![],
+        });
+    let compiled = compile_core_to_solidity(&contract).unwrap();
+    assert!(compiled.source.contains("uint256 private _canvasState;"));
+    assert!(compiled
+        .source
+        .contains("constructor() {\n        _canvasState = 0;"));
+    assert!(compiled.source.contains(
+        "function close() external {\n        require(_canvasState == 0, \"wrong state\");"
+    ));
+    assert!(compiled
+        .source
+        .contains("emit Closed();\n        _canvasState = 1;"));
+    assert!(compiled.source.contains(
+        "function reopen() external {\n        require(_canvasState == 1, \"wrong state\");"
+    ));
+    assert!(compiled
+        .source
+        .contains("_canvasState = 0;\n        emit Reopened();"));
+    assert_solc_compiles("typestate gate", &compiled.source);
+}
+
+#[test]
 fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
     let bounded = CoreContract::new("Bounded")
         .with_storage(vec![StorageField {
@@ -238,14 +293,13 @@ fn evm_prototype_refuses_unsupported_coreir_with_reasons() {
 
     let mut state_handler = empty_handler("open");
     state_handler.in_state = Some("Open".to_string());
-    state_handler.next_state = Some("Closed".to_string());
     let stateful = CoreContract::new("Stateful")
-        .with_states(&["Open", "Closed"])
+        .with_states(&["Closed"])
         .with_handler(state_handler);
     assert!(compile_core_to_solidity(&stateful)
         .unwrap_err()
         .to_string()
-        .contains("typestate"));
+        .contains("undeclared state `Open`"));
 
     let payment = CoreContract::new("Payment").with_handler(Handler {
         name: "main".to_string(),

@@ -582,7 +582,10 @@ signatures never satisfy `--trusted-signers`.
 - **EVM Solidity prototype**: `src/evm/mod.rs`
   (`compile_core_to_solidity`, schema `canvas.evm-solidity.v1`, pragma
   `^0.8.30`) emits Solidity for a narrow CoreIR subset: `by anyone` handlers,
-  no sends/typestate, u128/i128/bool/address/text/bytes/asset values,
+  no sends, typed contract typestate (declared states indexed into
+  `uint256 _canvasState`, constructor initial state, `in_state` require,
+  `next_state` post-body assignment, `SetState` assignment; undeclared states
+  refused), u128/i128/bool/address/text/bytes/asset values,
   unbounded scalar maps (amount maps use checked `+=`/`take` subtraction,
   scalar maps overwrite), checked arithmetic, comparisons, logic,
   `CallerAddress`, checked block height/time conversion, `AssetMerge`,
@@ -592,7 +595,7 @@ signatures never satisfy `--trusted-signers`.
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
   output). No artifact/Tauri or EVM runtime differential harness yet;
-  non-`anyone` guards, sends, typestate,
+  non-`anyone` guards, sends,
   bounded maps, composite types, `Payment`, `ContractId`, `HashSha256`,
   `VerifySignature`, `AssetMint`/`AssetBurn` are refused with reasons.
   `frontend/package.json` pins dev dependency `solc@0.8.30`;

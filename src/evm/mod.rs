@@ -227,6 +227,40 @@ struct HandlerContext<'a> {
     handler: &'a Handler,
     value_types: BTreeMap<ValueId, SolType>,
     maps: &'a BTreeMap<String, MapInfo>,
+    typestate: &'a TypestateInfo,
+}
+
+struct TypestateInfo {
+    ids: BTreeMap<String, usize>,
+    initial: usize,
+}
+
+impl TypestateInfo {
+    fn from_contract(contract: &CoreContract) -> CanvasResult<Self> {
+        let mut ids = BTreeMap::new();
+        for (index, state) in contract.states.iter().enumerate() {
+            if ids.insert(state.clone(), index).is_some() {
+                return reject(format!("duplicate state name `{state}`"));
+            }
+        }
+        let initial = match &contract.initial_state {
+            Some(state) => *ids.get(state).ok_or_else(|| {
+                CanvasError::Validation(format!(
+                    "EVM Solidity back end: initial_state references undeclared state `{state}`"
+                ))
+            })?,
+            None => 0,
+        };
+        Ok(Self { ids, initial })
+    }
+
+    fn id_for(&self, state: &str, context: &str) -> CanvasResult<usize> {
+        self.ids.get(state).copied().ok_or_else(|| {
+            CanvasError::Validation(format!(
+                "EVM Solidity back end: {context} references undeclared state `{state}`"
+            ))
+        })
+    }
 }
 
 impl HandlerContext<'_> {
@@ -588,10 +622,9 @@ impl Generator {
             Stmt::Revert { reason } => {
                 out.push_str(&format!("{pad}revert({});\n", sol_string_literal(reason)));
             }
-            Stmt::SetState { .. } => {
-                return reject(
-                    "typestate (Stmt::SetState) is not supported yet by the EVM prototype",
-                )
+            Stmt::SetState { state } => {
+                let id = ctx.typestate.id_for(state, "Stmt::SetState")?;
+                out.push_str(&format!("{pad}_canvasState = {id};\n"));
             }
             Stmt::If {
                 condition,
@@ -704,6 +737,7 @@ fn emit_handler(
     generator: &mut Generator,
     handler: &Handler,
     maps: &BTreeMap<String, MapInfo>,
+    typestate: &TypestateInfo,
 ) -> CanvasResult<String> {
     if !matches!(handler.by, CallerSpec::Anyone) {
         return reject(format!(
@@ -717,13 +751,20 @@ fn emit_handler(
             handler.name
         ));
     }
-    if handler.in_state.is_some() || handler.next_state.is_some() {
-        return reject(format!(
-            "handler `{}` uses typestate; EVM typestate storage is not generated yet",
-            handler.name
+    check_identifier(&handler.name, "handler")?;
+    let mut prologue = String::new();
+    if let Some(expected) = &handler.in_state {
+        let id = typestate.id_for(expected, &format!("handler `{}` in_state", handler.name))?;
+        prologue.push_str(&format!(
+            "        require(_canvasState == {id}, \"wrong state\");\n"
         ));
     }
-    check_identifier(&handler.name, "handler")?;
+    let next_state = match &handler.next_state {
+        Some(next) => {
+            Some(typestate.id_for(next, &format!("handler `{}` next_state", handler.name))?)
+        }
+        None => None,
+    };
     let mut params = Vec::new();
     for (index, param) in handler.params.iter().enumerate() {
         let ty = solidity_type(&param.ty).map_err(|error| {
@@ -738,11 +779,15 @@ fn emit_handler(
         handler,
         value_types: BTreeMap::new(),
         maps,
+        typestate,
     };
     record_bind_types(&mut ctx, &handler.body, maps)?;
-    let mut body = String::new();
+    let mut body = prologue;
     for stmt in &handler.body {
         generator.emit_statement(&ctx, stmt, 8, &mut body)?;
+    }
+    if let Some(next) = next_state {
+        body.push_str(&format!("        _canvasState = {next};\n"));
     }
     Ok(format!(
         "    function {}({}) external {{\n{body}    }}\n",
@@ -757,6 +802,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
         return reject("contract has no handlers");
     }
     let contract_name = contract_identifier(&contract.name);
+    let typestate = TypestateInfo::from_contract(contract)?;
     let mut maps = BTreeMap::new();
     let mut storage_lines = Vec::new();
     for field in &contract.storage {
@@ -772,7 +818,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     let mut generator = Generator::new();
     let mut functions = String::new();
     for handler in &contract.handlers {
-        functions.push_str(&emit_handler(&mut generator, handler, &maps)?);
+        functions.push_str(&emit_handler(&mut generator, handler, &maps, &typestate)?);
     }
     let mut events = String::new();
     for (name, types) in &generator.events {
@@ -793,12 +839,23 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
         source.push_str(&events);
         source.push('\n');
     }
+    if !typestate.ids.is_empty() {
+        source.push_str("    uint256 private _canvasState;\n");
+        if storage_lines.is_empty() {
+            source.push('\n');
+        }
+    }
     if !storage_lines.is_empty() {
         source.push_str(&storage_lines.join("\n"));
         source.push('\n');
-        if !functions.is_empty() {
-            source.push('\n');
-        }
+    }
+    if !typestate.ids.is_empty() {
+        source.push_str(&format!(
+            "\n    constructor() {{\n        _canvasState = {};\n    }}\n\n",
+            typestate.initial
+        ));
+    } else if !functions.is_empty() && (!events.is_empty() || !storage_lines.is_empty()) {
+        source.push('\n');
     }
     source.push_str(&functions);
     source.push_str(
