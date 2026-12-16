@@ -31,7 +31,10 @@ use canvas_contracts::{
         wasm_backend::compile_core_contract,
         CoreContract,
     },
-    deployment::{build_deployment_plan, DeploymentConfig, DeploymentPlan},
+    deployment::{
+        build_deployment_plan, DeploymentConfig, DeploymentPlan, RolloutManager, RolloutMode,
+        RolloutReceipt, RolloutSlot, RolloutState, StagedRollout,
+    },
     error::{CanvasError, CanvasResult},
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -559,6 +562,170 @@ enum DeploymentCommands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Create, deploy, inspect and switch a persistent staged BaaLS rollout
+    Rollout {
+        #[command(subcommand)]
+        action: RolloutCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RolloutCommands {
+    /// Register a blue/green or canary rollout without deploying anything
+    Create {
+        /// Rollout id used by later commands
+        #[arg(long)]
+        id: String,
+        /// Human-readable rollout name
+        #[arg(long)]
+        name: String,
+        /// Rollout strategy
+        #[arg(long, value_enum)]
+        mode: RolloutModeArg,
+        /// Initial replica count
+        #[arg(long, default_value = "1")]
+        replicas: u32,
+        /// Minimum replica count
+        #[arg(long = "min-replicas", default_value = "1")]
+        min_replicas: u32,
+        /// Maximum replica count
+        #[arg(long = "max-replicas", default_value = "10")]
+        max_replicas: u32,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compile a graph and deploy it to a rollout slot through the real BaaLS backend
+    Deploy {
+        /// Rollout id
+        #[arg(long)]
+        id: String,
+        /// Slot to deploy (`blue`/`green` for blue-green, `stable`/`canary` for canary)
+        #[arg(long, value_enum)]
+        slot: RolloutSlotArg,
+        /// Input graph JSON file
+        #[arg(short, long)]
+        input: String,
+        /// Constructor arguments (JSON; default null)
+        #[arg(short, long)]
+        args: Option<String>,
+        /// Private key file (mode 600); falls back to --key-env, CANVAS_PRIVATE_KEY, or a TTY prompt
+        #[arg(short, long)]
+        key: Option<String>,
+        /// Name of an environment variable holding the private key
+        #[arg(long = "key-env")]
+        key_env: Option<String>,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List persisted rollouts and deployed slots
+    List {
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show one rollout, its traffic split and deployment receipts
+    Show {
+        /// Rollout id
+        #[arg(long)]
+        id: String,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Point active traffic at a deployed slot (records routing metadata only)
+    Activate {
+        /// Rollout id
+        #[arg(long)]
+        id: String,
+        /// Deployed slot to make active
+        #[arg(long, value_enum)]
+        slot: RolloutSlotArg,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Roll back to the other deployed blue/green slot or the stable canary slot
+    Rollback {
+        /// Rollout id
+        #[arg(long)]
+        id: String,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Record a canary traffic split after both slots are deployed (metadata only)
+    Split {
+        /// Rollout id
+        #[arg(long)]
+        id: String,
+        /// Percentage routed to `stable` (must total 100 with --canary)
+        #[arg(long)]
+        stable: f64,
+        /// Percentage routed to `canary` (must total 100 with --stable)
+        #[arg(long)]
+        canary: f64,
+        /// Persistent rollout state JSON file
+        #[arg(long, default_value = "rollout-state.json")]
+        state: String,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum RolloutModeArg {
+    #[value(name = "blue-green", alias = "blue_green", alias = "bluegreen")]
+    BlueGreen,
+    Canary,
+}
+
+impl From<RolloutModeArg> for RolloutMode {
+    fn from(value: RolloutModeArg) -> Self {
+        match value {
+            RolloutModeArg::BlueGreen => RolloutMode::BlueGreen,
+            RolloutModeArg::Canary => RolloutMode::Canary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum RolloutSlotArg {
+    Blue,
+    Green,
+    Stable,
+    Canary,
+}
+
+impl From<RolloutSlotArg> for RolloutSlot {
+    fn from(value: RolloutSlotArg) -> Self {
+        match value {
+            RolloutSlotArg::Blue => RolloutSlot::Blue,
+            RolloutSlotArg::Green => RolloutSlot::Green,
+            RolloutSlotArg::Stable => RolloutSlot::Stable,
+            RolloutSlotArg::Canary => RolloutSlot::Canary,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -835,6 +1002,7 @@ fn main() -> CanvasResult<()> {
                 *json,
                 &config_manager,
             )?,
+            DeploymentCommands::Rollout { action } => rollout_command(action, &config_manager)?,
         },
 
         Some(Commands::Monitor { action }) => match action {
@@ -1290,6 +1458,261 @@ fn monitor_profile(input: &str, json: bool, config_manager: &ConfigManager) -> C
         wasm_hash
     );
     Ok(())
+}
+
+fn load_rollout_manager(
+    config_manager: &ConfigManager,
+    state_path: &str,
+) -> CanvasResult<RolloutManager> {
+    let manager = RolloutManager::from_config(config_manager.config())?;
+    let path = std::path::Path::new(state_path);
+    if path.exists() {
+        let content = std::fs::read_to_string(path).map_err(CanvasError::Io)?;
+        let state: RolloutState =
+            serde_json::from_str(&content).map_err(CanvasError::Serialization)?;
+        manager.load_state(&state)?;
+    }
+    Ok(manager)
+}
+
+fn save_rollout_state(state_path: &str, manager: &RolloutManager) -> CanvasResult<()> {
+    let path = std::path::Path::new(state_path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(CanvasError::Io)?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(&manager.export_state()).map_err(CanvasError::Serialization)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        CanvasError::Validation("Rollout state path has no file name".to_string())
+    })?;
+    let temp_path = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&temp_path, bytes).map_err(CanvasError::Io)?;
+    let first_error = match std::fs::rename(&temp_path, path) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    // Windows may refuse to rename over an existing file. Replace it only
+    // after a successful temp write; clean the temp file on failure.
+    if path.exists() {
+        if let Err(error) = std::fs::remove_file(path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(CanvasError::Io(error));
+        }
+        if let Err(error) = std::fs::rename(&temp_path, path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(CanvasError::Io(error));
+        }
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&temp_path);
+    Err(CanvasError::Io(first_error))
+}
+
+fn sorted_receipts(rollout: &StagedRollout) -> Vec<&RolloutReceipt> {
+    let mut receipts: Vec<&RolloutReceipt> = rollout.slots.values().collect();
+    receipts.sort_by_key(|receipt| match receipt.slot {
+        RolloutSlot::Blue => 0,
+        RolloutSlot::Green => 1,
+        RolloutSlot::Stable => 2,
+        RolloutSlot::Canary => 3,
+    });
+    receipts
+}
+
+fn print_rollout_receipt(receipt: &RolloutReceipt, json: bool) -> CanvasResult<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(receipt)?);
+        return Ok(());
+    }
+    println!(
+        "Deployed rollout `{}` slot `{}` through backend `{}`",
+        receipt.rollout_id, receipt.slot, receipt.backend
+    );
+    println!("  contract id: {}", receipt.contract_id);
+    println!(
+        "  wasm: {} bytes, hash {}",
+        receipt.wasm_size_bytes, receipt.wasm_hash
+    );
+    println!("  gas used: {}", receipt.gas_used);
+    if let Some(hash) = &receipt.transaction_hash {
+        println!("  transaction hash: {hash}");
+    }
+    if let Some(height) = receipt.block_height {
+        println!("  block height: {height}");
+    }
+    println!("  deployed at: {}", receipt.deployed_at);
+    Ok(())
+}
+
+fn print_rollout_summary(rollout: &StagedRollout, json: bool) -> CanvasResult<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(rollout)?);
+        return Ok(());
+    }
+    println!("Rollout {} ({})", rollout.id, rollout.name);
+    println!("  mode: {}", rollout.mode.as_str());
+    println!("  active slot: {}", rollout.active_slot);
+    println!(
+        "  replicas: {} ({}..={})",
+        rollout.config.replicas,
+        rollout.config.scaling.min_replicas,
+        rollout.config.scaling.max_replicas
+    );
+    if let Some(split) = &rollout.traffic_split {
+        println!(
+            "  canary split: stable {:.3}% / canary {:.3}% (routing metadata only)",
+            split.stable_percentage, split.canary_percentage
+        );
+    }
+    let receipts = sorted_receipts(rollout);
+    if receipts.is_empty() {
+        println!("  deployed slots: none");
+    } else {
+        println!("  deployed slots: {}", receipts.len());
+        for receipt in receipts {
+            println!(
+                "    {}: contract {}, wasm {} ({} bytes), gas {}",
+                receipt.slot,
+                receipt.contract_id,
+                receipt.wasm_hash,
+                receipt.wasm_size_bytes,
+                receipt.gas_used
+            );
+            if let Some(hash) = &receipt.transaction_hash {
+                println!("      transaction: {hash}");
+            }
+            if let Some(height) = receipt.block_height {
+                println!("      block: {height}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rollout_command(action: &RolloutCommands, config_manager: &ConfigManager) -> CanvasResult<()> {
+    match action {
+        RolloutCommands::Create {
+            id,
+            name,
+            mode,
+            replicas,
+            min_replicas,
+            max_replicas,
+            state,
+            json,
+        } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            let rollout = manager.create_rollout(
+                id,
+                name,
+                (*mode).into(),
+                DeploymentConfig::for_replicas(*replicas, *min_replicas, *max_replicas),
+            )?;
+            save_rollout_state(state, &manager)?;
+            print_rollout_summary(&rollout, *json)
+        }
+        RolloutCommands::Deploy {
+            id,
+            slot,
+            input,
+            args,
+            key,
+            key_env,
+            state,
+            json,
+        } => {
+            let graph_content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
+            let graph: VisualGraph =
+                serde_json::from_str(&graph_content).map_err(CanvasError::Serialization)?;
+            let constructor_args = match args {
+                Some(args) => serde_json::from_str(args).map_err(CanvasError::Serialization)?,
+                None => serde_json::Value::Null,
+            };
+            let manager = load_rollout_manager(config_manager, state)?;
+            let private_key = resolve_deploy_private_key(key.as_deref(), key_env.as_deref())?;
+            let receipt =
+                manager.deploy_slot(id, (*slot).into(), &graph, &private_key, &constructor_args)?;
+            save_rollout_state(state, &manager)?;
+            print_rollout_receipt(&receipt, *json)
+        }
+        RolloutCommands::List { state, json } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            let rollouts = manager.list_rollouts();
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&rollouts)?);
+            } else if rollouts.is_empty() {
+                println!("No staged rollouts in {state}");
+            } else {
+                for rollout in &rollouts {
+                    let slot_names: Vec<String> = sorted_receipts(rollout)
+                        .iter()
+                        .map(|receipt| receipt.slot.to_string())
+                        .collect();
+                    println!(
+                        "{} ({}) mode={} active={} deployed=[{}]",
+                        rollout.id,
+                        rollout.name,
+                        rollout.mode.as_str(),
+                        rollout.active_slot,
+                        slot_names.join(", ")
+                    );
+                }
+            }
+            Ok(())
+        }
+        RolloutCommands::Show { id, state, json } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            let rollout = manager
+                .get_rollout(id)
+                .ok_or_else(|| CanvasError::NotFound(format!("Rollout '{id}' not found")))?;
+            print_rollout_summary(&rollout, *json)
+        }
+        RolloutCommands::Activate {
+            id,
+            slot,
+            state,
+            json,
+        } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            manager.activate_slot(id, (*slot).into())?;
+            save_rollout_state(state, &manager)?;
+            let rollout = manager
+                .get_rollout(id)
+                .ok_or_else(|| CanvasError::NotFound(format!("Rollout '{id}' not found")))?;
+            print_rollout_summary(&rollout, *json)
+        }
+        RolloutCommands::Rollback { id, state, json } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            manager.rollback(id)?;
+            save_rollout_state(state, &manager)?;
+            let rollout = manager
+                .get_rollout(id)
+                .ok_or_else(|| CanvasError::NotFound(format!("Rollout '{id}' not found")))?;
+            print_rollout_summary(&rollout, *json)
+        }
+        RolloutCommands::Split {
+            id,
+            stable,
+            canary,
+            state,
+            json,
+        } => {
+            let manager = load_rollout_manager(config_manager, state)?;
+            manager.update_canary_split(id, *stable, *canary)?;
+            save_rollout_state(state, &manager)?;
+            let rollout = manager
+                .get_rollout(id)
+                .ok_or_else(|| CanvasError::NotFound(format!("Rollout '{id}' not found")))?;
+            print_rollout_summary(&rollout, *json)
+        }
+    }
 }
 
 fn ccl_migrate(input: &str, out: Option<&str>, json: bool) -> CanvasResult<()> {

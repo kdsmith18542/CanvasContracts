@@ -4,12 +4,16 @@ This guide covers deploying Canvas Contracts artifacts to BaaLS and archiving
 them with ChronoNode. It reflects the current CLI and library; for capability
 status see [plan.md](../../plan.md).
 
-> The CLI exposes `deployment plan` (local compile-backed plan, no receipt) and
-> `monitor profile` (measured compile timing/memory/CPU/gas), and the desktop
-> **Monitor** panel shows those real results plus BaaLS contract-state refreshes.
-> The `src/deployment/` blue-green/canary managers remain in-memory library
-> operations; there are no `blue-green`, `canary`, `scale`, `metrics`, `logs`,
-> `health` CLI commands or cloud/IaC rollout back end yet.
+> The CLI exposes `deployment plan` (local compile-backed plan, no receipt),
+> `deployment rollout ...` (persistent staged blue/green and canary deployments
+> with real BaaLS receipts) and `monitor profile` (measured
+> compile timing/memory/CPU/gas). The desktop **Monitor** panel shows those
+> local plan/profile results plus BaaLS contract-state refreshes; the Tauri
+> command surface and TypeScript service also expose the staged rollout
+> manager, though dedicated rollout controls are not in the Monitor UI yet.
+> The older `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain
+> in-memory library abstractions; there are no generic cloud/IaC rollout,
+> `scale`, `metrics`, `logs` or `health` CLI commands.
 
 ## Supported Flow
 
@@ -96,7 +100,7 @@ profile; it also refreshes deployed contract state via
 `monitor_contract_state`. Results from the explicit in-memory mock client are
 labelled `MOCK` and never presented as real node state.
 
-### Staged BaaLS rollout backend (library)
+### Staged BaaLS rollouts (CLI, Tauri and library)
 
 `canvas_contracts::deployment::{RolloutManager, BaalsRolloutBackend}` supports
 staged blue/green (`blue`/`green`) and canary (`stable`/`canary`) rollouts over
@@ -110,6 +114,61 @@ be created. `activate_slot`/`rollback` switch the active slot pointer; canary
 weighted routing must be enforced by the caller because BaaLS has no traffic
 router. The older `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain
 in-memory abstractions; generic cloud/IaC apply backends are not implemented.
+
+The CLI persists this orchestration state in a JSON file (default
+`rollout-state.json`, schema `canvas.rollout-state.v1`). Rollouts and receipts
+survive separate CLI invocations; each command validates the file before use
+and saves only after a successful action. The state contains no deploy private
+key. Failed deployments leave the file unchanged, and an explicit mock BaaLS
+client is refused for rollout deployment so mock results never become saved
+receipts. There is no cross-process lock yet; drive one state file from one
+operator at a time.
+
+```bash
+canvas-contracts deployment rollout create --id release --name "Release" \
+  --mode blue-green --replicas 2 --min-replicas 1 --max-replicas 4 \
+  --state rollout-state.json
+canvas-contracts deployment rollout deploy --id release --slot blue \
+  --input tests/fixtures/simple_arithmetic.json \
+  --key-env CANVAS_PRIVATE_KEY --state rollout-state.json --json
+canvas-contracts deployment rollout deploy --id release --slot green \
+  --input tests/fixtures/multi_arithmetic.json \
+  --key-env CANVAS_PRIVATE_KEY --state rollout-state.json
+canvas-contracts deployment rollout list --state rollout-state.json
+canvas-contracts deployment rollout activate --id release --slot green \
+  --state rollout-state.json
+canvas-contracts deployment rollout rollback --id release --state rollout-state.json
+```
+
+Canary rollouts use `stable`/`canary` slots and add:
+
+```bash
+canvas-contracts deployment rollout create --id canary --name "Canary" \
+  --mode canary --state rollout-state.json
+canvas-contracts deployment rollout deploy --id canary --slot stable \
+  --input tests/fixtures/simple_arithmetic.json --key-env CANVAS_PRIVATE_KEY \
+  --state rollout-state.json
+canvas-contracts deployment rollout deploy --id canary --slot canary \
+  --input tests/fixtures/multi_arithmetic.json --key-env CANVAS_PRIVATE_KEY \
+  --state rollout-state.json
+canvas-contracts deployment rollout split --id canary --stable 80 --canary 20 \
+  --state rollout-state.json
+```
+
+`activate`, `rollback` and `split` only update orchestration metadata (active
+slot and canary split); BaaLS does not have a weighted router, so the caller's
+routing layer must enforce the recorded split. See the
+[CLI reference](../reference/cli.md#deployment-rollout) for every option and
+output shape.
+
+Tauri exposes the same in-memory manager for the desktop session through
+`list_rollouts`, `get_rollout`, `create_rollout`, `deploy_rollout_slot`,
+`activate_rollout_slot`, `rollback_rollout` and `update_rollout_split`;
+`frontend/src/services/tauriService.ts` contains typed wrappers
+(`listRollouts`, `getRollout`, `createRollout`, `deployRolloutSlot`,
+`activateRolloutSlot`, `rollbackRollout`, `updateRolloutSplit`). The deploy
+wrapper passes the private key directly to the command and does not put it in
+rollout state. The desktop manager is session-local (not persisted to disk).
 
 ## 4. Archive with ChronoNode
 

@@ -685,7 +685,16 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
   failed deploys record nothing and the in-memory mock client is refused.
   `activate_slot`/`rollback` switch the active slot pointer and canary
   `update_canary_split` validates recorded split metadata (routing enforcement
-  is external; BaaLS has no weighted router). The legacy
+  is external; BaaLS has no weighted router). CLI `deployment rollout
+  create/deploy/list/show/activate/rollback/split` loads and validates a
+  persistent `canvas.rollout-state.v1` JSON file (default `rollout-state.json`),
+  performs one action and saves only on success; state contains rollout
+  definitions, routing metadata and real backend receipts, never the deploy
+  private key, and there is no cross-process file lock yet. Tauri exposes the
+  session-local manager through `list_rollouts`/`get_rollout`/`create_rollout`/
+  `deploy_rollout_slot`/`activate_rollout_slot`/`rollback_rollout`/
+  `update_rollout_split`, with typed `TauriService` wrappers; no dedicated
+  rollout controls are in the Monitor UI yet. The legacy
   `BlueGreenDeploymentManager`/`CanaryDeploymentManager` remain in-memory
   abstractions; no generic cloud/IaC apply backend exists; SDK and marketplace
   modules still have no CLI/Tauri wiring.

@@ -723,6 +723,48 @@ canvas-contracts deployment plan --input <FILE> [--name <NAME>] \
 | `--max-replicas <N>` | Maximum replica count [default: 10] |
 | `--json` | Emit the plan as JSON on stdout |
 
+### `deployment rollout`
+
+Create and operate persistent staged blue/green and canary rollouts over the
+real BaaLS deployment backend. Commands load a local state file (default
+`rollout-state.json`), validate it (`canvas.rollout-state.v1`), perform one
+action, and save the updated file only when the action succeeds. State contains
+rollout definitions, the active slot, routing metadata and
+`canvas.rollout-receipt.v1` receipts produced by successful backend
+deployments; it never contains the deploy private key. Use one state file per
+operator because there is no cross-process file lock yet.
+
+```bash
+canvas-contracts deployment rollout create --id release --name "Release" \
+  --mode blue-green --replicas 2 --state rollout-state.json
+canvas-contracts deployment rollout deploy --id release --slot blue \
+  --input tests/fixtures/simple_arithmetic.json \
+  --key-env CANVAS_PRIVATE_KEY --state rollout-state.json --json
+canvas-contracts deployment rollout list --state rollout-state.json --json
+canvas-contracts deployment rollout activate --id release --slot green \
+  --state rollout-state.json --json
+canvas-contracts deployment rollout rollback --id release --state rollout-state.json
+```
+
+| Command | Purpose and main options |
+|---------|--------------------------|
+| `create` | Register a rollout without deploying: `--id`, `--name`, `--mode blue-green\|canary`, optional replica bounds, `--state`, `--json` |
+| `deploy` | Compile `-i, --input <GRAPH>` and deploy one slot through BaaLS: `--id`, `--slot blue\|green\|stable\|canary`, optional `-a, --args <JSON>`, `-k, --key <FILE>`, `--key-env <VAR>`, `--state`, `--json`. Key resolution matches `deploy` (`CANVAS_PRIVATE_KEY` and a TTY prompt are fallbacks). |
+| `list` | List rollouts with mode, active slot and deployed slot names: `--state`, `--json` |
+| `show` | Show one rollout, replica bounds, traffic split and receipts: `--id`, `--state`, `--json` |
+| `activate` | Point the active slot at an already deployed slot: `--id`, `--slot`, `--state`, `--json` |
+| `rollback` | Switch blue/green to the other deployed slot, or canary traffic back to the deployed `stable` slot: `--id`, `--state`, `--json` |
+| `split` | For a canary rollout with both slots deployed, record percentages totaling 100: `--id`, `--stable <PCT>`, `--canary <PCT>`, `--state`, `--json` |
+
+Blue/green rollouts use `blue` and `green`; canary rollouts use `stable` and
+`canary`. `activate`, `rollback` and `split` change orchestration metadata
+only: BaaLS has no weighted traffic router, so an external router must honor
+the active slot and recorded split. A failed deploy records no receipt and
+leaves the state file unchanged. An explicitly configured mock BaaLS client
+(`baals.node_url = "mock"` or `development.mock_baals = true`) is refused for
+rollout deploys, so mock results can never be saved as receipts. Rollout state
+is a local CLI file, not an additional signed artifact.
+
 ### `monitor profile`
 
 Compile a graph under the monitoring module's `PerformanceProfiler` and report

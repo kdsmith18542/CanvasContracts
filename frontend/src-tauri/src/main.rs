@@ -12,7 +12,10 @@ use canvas_contracts::{
     config::Config,
     create_client,
     debugger::DebugSession,
-    deployment::{build_deployment_plan, DeploymentConfig, DeploymentPlan},
+    deployment::{
+        build_deployment_plan, DeploymentConfig, DeploymentPlan, RolloutManager, RolloutMode,
+        RolloutReceipt, RolloutSlot, StagedRollout,
+    },
     error::{CanvasError, CanvasResult},
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
@@ -31,6 +34,9 @@ struct AppState {
     chrononode_client: Mutex<Option<Box<dyn ChronoNodeClient>>>,
     /// In-memory registry of artifact bundles built during this desktop session.
     registry: Mutex<Vec<ArtifactRecord>>,
+    /// Staged rollout orchestration state for this desktop session. Deployment
+    /// receipts are recorded only from a real rollout backend.
+    rollouts: Mutex<Option<RolloutManager>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +300,140 @@ async fn monitor_contract_state(
     }
 }
 
+fn with_rollout_manager<T>(
+    state: &AppState,
+    operation: impl FnOnce(&RolloutManager) -> Result<T, String>,
+) -> Result<T, String> {
+    let manager = lock_mut(&state.rollouts)?;
+    let manager = manager.as_ref().ok_or("Rollout manager not initialized")?;
+    operation(manager)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RolloutCreateRequest {
+    id: String,
+    name: String,
+    mode: RolloutMode,
+    replicas: Option<u32>,
+    min_replicas: Option<u32>,
+    max_replicas: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RolloutListResponse {
+    backend: String,
+    is_mock: bool,
+    rollouts: Vec<StagedRollout>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RolloutDeployRequest {
+    id: String,
+    slot: RolloutSlot,
+    graph: VisualGraph,
+    private_key: String,
+    #[serde(default)]
+    constructor_args: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+async fn list_rollouts(state: State<'_, AppState>) -> Result<RolloutListResponse, String> {
+    with_rollout_manager(&state, |manager| {
+        Ok(RolloutListResponse {
+            backend: manager.backend_name().to_string(),
+            is_mock: manager.backend_is_mock(),
+            rollouts: manager.list_rollouts(),
+        })
+    })
+}
+
+#[tauri::command]
+async fn get_rollout(state: State<'_, AppState>, id: String) -> Result<StagedRollout, String> {
+    with_rollout_manager(&state, |manager| {
+        manager
+            .get_rollout(&id)
+            .ok_or_else(|| format!("Rollout '{id}' not found"))
+    })
+}
+
+#[tauri::command]
+async fn create_rollout(
+    state: State<'_, AppState>,
+    request: RolloutCreateRequest,
+) -> Result<StagedRollout, String> {
+    with_rollout_manager(&state, |manager| {
+        let config = DeploymentConfig::for_replicas(
+            request.replicas.unwrap_or(1),
+            request.min_replicas.unwrap_or(1),
+            request.max_replicas.unwrap_or(10),
+        );
+        manager
+            .create_rollout(&request.id, &request.name, request.mode, config)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+async fn deploy_rollout_slot(
+    state: State<'_, AppState>,
+    request: RolloutDeployRequest,
+) -> Result<RolloutReceipt, String> {
+    with_rollout_manager(&state, |manager| {
+        manager
+            .deploy_slot(
+                &request.id,
+                request.slot,
+                &request.graph,
+                &request.private_key,
+                &request.constructor_args.unwrap_or(serde_json::Value::Null),
+            )
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+async fn activate_rollout_slot(
+    state: State<'_, AppState>,
+    id: String,
+    slot: RolloutSlot,
+) -> Result<StagedRollout, String> {
+    with_rollout_manager(&state, |manager| {
+        manager
+            .activate_slot(&id, slot)
+            .map_err(|error| error.to_string())?;
+        manager
+            .get_rollout(&id)
+            .ok_or_else(|| format!("Rollout '{id}' not found"))
+    })
+}
+
+#[tauri::command]
+async fn rollback_rollout(state: State<'_, AppState>, id: String) -> Result<StagedRollout, String> {
+    with_rollout_manager(&state, |manager| {
+        manager.rollback(&id).map_err(|error| error.to_string())?;
+        manager
+            .get_rollout(&id)
+            .ok_or_else(|| format!("Rollout '{id}' not found"))
+    })
+}
+
+#[tauri::command]
+async fn update_rollout_split(
+    state: State<'_, AppState>,
+    id: String,
+    stable_percentage: f64,
+    canary_percentage: f64,
+) -> Result<StagedRollout, String> {
+    with_rollout_manager(&state, |manager| {
+        manager
+            .update_canary_split(&id, stable_percentage, canary_percentage)
+            .map_err(|error| error.to_string())?;
+        manager
+            .get_rollout(&id)
+            .ok_or_else(|| format!("Rollout '{id}' not found"))
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct DebugStartResponse {
     success: bool,
@@ -463,6 +603,7 @@ fn main() {
             baals_client: Mutex::new(None),
             chrononode_client: Mutex::new(None),
             registry: Mutex::new(Vec::new()),
+            rollouts: Mutex::new(None),
         })
         .setup(|app| {
             let config = canvas_contracts::config::Config::default();
@@ -482,6 +623,10 @@ fn main() {
             if let Ok(client) = canvas_contracts::adapter::create_chrononode_client(&config) {
                 *lock_mut(&app.state::<AppState>().chrononode_client)
                     .unwrap_or_else(|_| panic!("lock")) = Some(client);
+            }
+            if let Ok(manager) = RolloutManager::from_config(&config) {
+                *lock_mut(&app.state::<AppState>().rollouts).unwrap_or_else(|_| panic!("lock")) =
+                    Some(manager);
             }
 
             Ok(())
@@ -506,6 +651,13 @@ fn main() {
             deployment_plan,
             monitor_compile_profile,
             monitor_contract_state,
+            list_rollouts,
+            get_rollout,
+            create_rollout,
+            deploy_rollout_slot,
+            activate_rollout_slot,
+            rollback_rollout,
+            update_rollout_split,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub const ROLLOUT_SCHEMA: &str = "canvas.rollout.v1";
 /// Schema identifier of a single deployed rollout slot receipt.
 pub const ROLLOUT_RECEIPT_SCHEMA: &str = "canvas.rollout-receipt.v1";
+/// Schema identifier of a persisted collection of rollouts (CLI state file).
+pub const ROLLOUT_STATE_SCHEMA: &str = "canvas.rollout-state.v1";
 
 fn unix_timestamp_secs() -> u64 {
     std::time::SystemTime::now()
@@ -151,6 +153,65 @@ impl RolloutSlot {
             RolloutSlot::Canary => "canary",
         }
     }
+
+    pub fn parse(value: &str) -> CanvasResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "blue" => Ok(RolloutSlot::Blue),
+            "green" => Ok(RolloutSlot::Green),
+            "stable" => Ok(RolloutSlot::Stable),
+            "canary" => Ok(RolloutSlot::Canary),
+            _ => Err(CanvasError::Validation(format!(
+                "Unknown rollout slot `{value}`; expected blue, green, stable or canary"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for RolloutSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RolloutSlot {
+    type Err = CanvasError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl RolloutMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolloutMode::BlueGreen => "blue-green",
+            RolloutMode::Canary => "canary",
+        }
+    }
+
+    pub fn parse(value: &str) -> CanvasResult<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "blue-green" | "bluegreen" => Ok(RolloutMode::BlueGreen),
+            "canary" => Ok(RolloutMode::Canary),
+            _ => Err(CanvasError::Validation(format!(
+                "Unknown rollout mode `{value}`; expected blue-green or canary"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for RolloutMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RolloutMode {
+    type Err = CanvasError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
 }
 
 fn validate_slot_for_mode(mode: RolloutMode, slot: RolloutSlot) -> CanvasResult<()> {
@@ -210,6 +271,131 @@ impl StagedRollout {
     }
 }
 
+/// Persisted collection of rollouts and receipts. This is orchestration state,
+/// not an additional deployment receipt: every receipt inside was produced by
+/// a real [`RolloutBackend`] deployment when it was recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutState {
+    pub schema_version: String,
+    pub rollouts: Vec<StagedRollout>,
+}
+
+impl Default for RolloutState {
+    fn default() -> Self {
+        Self {
+            schema_version: ROLLOUT_STATE_SCHEMA.to_string(),
+            rollouts: Vec::new(),
+        }
+    }
+}
+
+fn validate_split(rollout: &StagedRollout) -> CanvasResult<()> {
+    match rollout.mode {
+        RolloutMode::BlueGreen => {
+            if rollout.traffic_split.is_some() {
+                return Err(CanvasError::Validation(format!(
+                    "Blue/green rollout '{}' must not carry a traffic split",
+                    rollout.id
+                )));
+            }
+        }
+        RolloutMode::Canary => {
+            let Some(split) = &rollout.traffic_split else {
+                return Err(CanvasError::Validation(format!(
+                    "Canary rollout '{}' is missing its traffic split",
+                    rollout.id
+                )));
+            };
+            if !split.stable_percentage.is_finite() || !split.canary_percentage.is_finite() {
+                return Err(CanvasError::Validation(format!(
+                    "Canary rollout '{}' traffic percentages must be finite",
+                    rollout.id
+                )));
+            }
+            if split.stable_percentage < 0.0 || split.canary_percentage < 0.0 {
+                return Err(CanvasError::Validation(format!(
+                    "Canary rollout '{}' traffic percentages must be non-negative",
+                    rollout.id
+                )));
+            }
+            let total = split.stable_percentage + split.canary_percentage;
+            if (total - 100.0).abs() > 0.001 {
+                return Err(CanvasError::Validation(format!(
+                    "Canary rollout '{}' traffic split must total 100.0, got {:.3}",
+                    rollout.id, total
+                )));
+            }
+            // The initial split is 100/0 before either slot is deployed, and
+            // activating a deployed slot can record 0/100 without requiring
+            // the other slot to exist. Updates that would route to an
+            // undeployed slot are refused by `RolloutManager::update_canary_split`.
+        }
+    }
+    Ok(())
+}
+
+fn validate_staged_rollout(rollout: &StagedRollout) -> CanvasResult<()> {
+    if rollout.schema_version != ROLLOUT_SCHEMA {
+        return Err(CanvasError::Validation(format!(
+            "Rollout '{}' uses unsupported schema `{}`; expected `{ROLLOUT_SCHEMA}`",
+            rollout.id, rollout.schema_version
+        )));
+    }
+    if rollout.id.trim().is_empty() {
+        return Err(CanvasError::Validation(
+            "Rollout id cannot be empty".to_string(),
+        ));
+    }
+    if rollout.name.trim().is_empty() {
+        return Err(CanvasError::Validation(format!(
+            "Rollout '{}' name cannot be empty",
+            rollout.id
+        )));
+    }
+    validate_deployment_config(&rollout.config)?;
+    validate_slot_for_mode(rollout.mode, rollout.active_slot)?;
+    for (key, receipt) in &rollout.slots {
+        let slot = RolloutSlot::parse(key)?;
+        validate_slot_for_mode(rollout.mode, slot)?;
+        if receipt.schema_version != ROLLOUT_RECEIPT_SCHEMA {
+            return Err(CanvasError::Validation(format!(
+                "Rollout '{}' slot `{key}` uses unsupported receipt schema `{}`",
+                rollout.id, receipt.schema_version
+            )));
+        }
+        if receipt.rollout_id != rollout.id || receipt.slot != slot {
+            return Err(CanvasError::Validation(format!(
+                "Rollout '{}' slot `{key}` carries a receipt for a different rollout or slot",
+                rollout.id
+            )));
+        }
+        if receipt.backend.trim().is_empty()
+            || receipt.graph_name.trim().is_empty()
+            || receipt.wasm_hash.trim().is_empty()
+            || receipt.wasm_size_bytes == 0
+            || receipt.contract_id.trim().is_empty()
+            || receipt.deployed_at == 0
+        {
+            return Err(CanvasError::Validation(format!(
+                "Rollout '{}' slot `{key}` has an incomplete deployment receipt",
+                rollout.id
+            )));
+        }
+        if receipt
+            .transaction_hash
+            .as_deref()
+            .is_some_and(|hash| hash.trim().is_empty())
+            || receipt.block_height == Some(0)
+        {
+            return Err(CanvasError::Validation(format!(
+                "Rollout '{}' slot `{key}` has invalid optional receipt fields",
+                rollout.id
+            )));
+        }
+    }
+    validate_split(rollout)
+}
+
 /// Manages staged blue/green and canary rollouts backed by a real
 /// [`RolloutBackend`].
 pub struct RolloutManager {
@@ -225,6 +411,14 @@ impl RolloutManager {
             backend,
             rollouts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Build a manager backed by the configured BaaLS client. A mock client
+    /// stays visibly flagged by [`backend_is_mock`](Self::backend_is_mock) and
+    /// is refused for deployments by [`deploy_slot`](Self::deploy_slot).
+    pub fn from_config(config: &Config) -> CanvasResult<Self> {
+        let backend = Arc::new(BaalsRolloutBackend::from_config(config)?);
+        Ok(Self::new(config, backend))
     }
 
     pub fn backend_name(&self) -> &str {
@@ -500,6 +694,42 @@ impl RolloutManager {
             self.rollouts.lock().unwrap().values().cloned().collect();
         rollouts.sort_by(|a, b| a.id.cmp(&b.id));
         rollouts
+    }
+
+    /// Export all rollout state (including real backend receipts) for durable
+    /// CLI state files or API responses.
+    pub fn export_state(&self) -> RolloutState {
+        RolloutState {
+            schema_version: ROLLOUT_STATE_SCHEMA.to_string(),
+            rollouts: self.list_rollouts(),
+        }
+    }
+
+    /// Replace in-memory rollout state with a validated persisted snapshot.
+    /// Invalid schemas, malformed receipts, slot/mode mismatches, bad splits
+    /// and duplicate ids are rejected before any existing state is changed.
+    pub fn load_state(&self, state: &RolloutState) -> CanvasResult<()> {
+        if state.schema_version != ROLLOUT_STATE_SCHEMA {
+            return Err(CanvasError::Validation(format!(
+                "Unsupported rollout state schema `{}`; expected `{ROLLOUT_STATE_SCHEMA}`",
+                state.schema_version
+            )));
+        }
+        let mut validated = HashMap::new();
+        for rollout in &state.rollouts {
+            validate_staged_rollout(rollout)?;
+            if validated
+                .insert(rollout.id.clone(), rollout.clone())
+                .is_some()
+            {
+                return Err(CanvasError::Validation(format!(
+                    "Duplicate rollout id `{}` in rollout state",
+                    rollout.id
+                )));
+            }
+        }
+        *self.rollouts.lock().unwrap() = validated;
+        Ok(())
     }
 }
 
@@ -952,5 +1182,130 @@ mod tests {
             "{error}"
         );
         assert!(manager.get_rollout("mock").unwrap().slots.is_empty());
+    }
+
+    #[test]
+    fn rollout_state_roundtrips_and_rejects_corrupt_snapshots_without_clobbering_state() {
+        let config = Config::default();
+        let backend = Arc::new(RecordingBackend::new(false));
+        let manager = RolloutManager::new(&config, backend.clone());
+        manager
+            .create_rollout(
+                "canary",
+                "Canary Release",
+                RolloutMode::Canary,
+                DeploymentConfig::for_replicas(2, 1, 4),
+            )
+            .unwrap();
+        let graph = VisualGraph::new("CanaryGraph");
+        let stable = manager
+            .deploy_slot(
+                "canary",
+                RolloutSlot::Stable,
+                &graph,
+                "secret-key",
+                &serde_json::json!(null),
+            )
+            .unwrap();
+        let canary = manager
+            .deploy_slot(
+                "canary",
+                RolloutSlot::Canary,
+                &graph,
+                "secret-key",
+                &serde_json::json!(null),
+            )
+            .unwrap();
+        manager.update_canary_split("canary", 80.0, 20.0).unwrap();
+
+        let state = manager.export_state();
+        assert_eq!(state.schema_version, ROLLOUT_STATE_SCHEMA);
+        assert_eq!(state.rollouts.len(), 1);
+        let encoded = serde_json::to_string_pretty(&state).unwrap();
+        let decoded: RolloutState = serde_json::from_str(&encoded).unwrap();
+
+        let restored_backend = Arc::new(RecordingBackend::new(false));
+        let restored = RolloutManager::new(&config, restored_backend.clone());
+        restored.load_state(&decoded).unwrap();
+        let loaded = restored.get_rollout("canary").unwrap();
+        assert_eq!(loaded.mode, RolloutMode::Canary);
+        assert_eq!(loaded.active_slot, RolloutSlot::Stable);
+        assert_eq!(loaded.slots.len(), 2);
+        assert_eq!(loaded.receipt(RolloutSlot::Stable).unwrap(), &stable);
+        assert_eq!(loaded.receipt(RolloutSlot::Canary).unwrap(), &canary);
+        let split = loaded.traffic_split.as_ref().unwrap();
+        assert_eq!(split.stable_percentage, 80.0);
+        assert_eq!(split.canary_percentage, 20.0);
+        assert_eq!(loaded.config.replicas, 2);
+        assert_eq!(loaded.config.scaling.min_replicas, 1);
+        assert_eq!(loaded.config.scaling.max_replicas, 4);
+
+        restored
+            .activate_slot("canary", RolloutSlot::Canary)
+            .unwrap();
+        let active = restored.get_rollout("canary").unwrap();
+        assert_eq!(active.active_slot, RolloutSlot::Canary);
+        assert_eq!(
+            active.traffic_split.as_ref().unwrap().canary_percentage,
+            100.0
+        );
+
+        let mut bad_schema = decoded.clone();
+        bad_schema.schema_version = "canvas.rollout-state.v0".to_string();
+        assert!(restored
+            .load_state(&bad_schema)
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported rollout state schema"));
+
+        let mut duplicate = decoded.clone();
+        duplicate.rollouts.push(decoded.rollouts[0].clone());
+        assert!(restored
+            .load_state(&duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("Duplicate rollout id"));
+
+        let mut bad_slot = decoded.clone();
+        {
+            let rollout = &mut bad_slot.rollouts[0];
+            let receipt = rollout.slots.values().next().unwrap().clone();
+            rollout.slots.insert("purple".to_string(), receipt);
+        }
+        assert!(restored
+            .load_state(&bad_slot)
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown rollout slot"));
+
+        let mut bad_split = decoded.clone();
+        bad_split.rollouts[0]
+            .traffic_split
+            .as_mut()
+            .unwrap()
+            .stable_percentage = 70.0;
+        assert!(restored
+            .load_state(&bad_split)
+            .unwrap_err()
+            .to_string()
+            .contains("must total 100.0"));
+
+        let mut bad_receipt = decoded.clone();
+        bad_receipt.rollouts[0]
+            .slots
+            .get_mut("stable")
+            .unwrap()
+            .rollout_id = "other".to_string();
+        assert!(restored
+            .load_state(&bad_receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("different rollout or slot"));
+
+        // Every rejected load left the previously active in-memory state
+        // untouched.
+        let still_active = restored.get_rollout("canary").unwrap();
+        assert_eq!(still_active.active_slot, RolloutSlot::Canary);
+        assert_eq!(still_active.slots.len(), 2);
     }
 }

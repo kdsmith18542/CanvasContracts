@@ -1,0 +1,696 @@
+use canvas_contracts::{
+    artifact::hash::hash_bytes_prefixed,
+    compiler::Compiler,
+    config::Config,
+    deployment::{RolloutState, ROLLOUT_RECEIPT_SCHEMA, ROLLOUT_STATE_SCHEMA},
+    types::VisualGraph,
+};
+use serde_json::Value;
+use std::{
+    io::{ErrorKind, Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+const DEPLOY_KEY_ENV: &str = "CANVAS_TEST_ROLLOUT_DEPLOY_KEY";
+const TEST_PRIVATE_KEY: &str = "0303030303030303030303030303030303030303030303030303030303030303";
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn run_cli(cwd: &Path, config: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(cwd)
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .expect("canvas-contracts runs")
+}
+
+fn assert_success(output: &Output, operation: &str) {
+    assert!(
+        output.status.success(),
+        "{operation} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn rollout_cli_persists_state_and_rejects_invalid_switches_atomically() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    let state = temp.path().join("rollouts").join("state.json");
+    let state_arg = state.to_str().unwrap();
+
+    let create = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "canary",
+            "--name",
+            "Canary CLI",
+            "--mode",
+            "canary",
+            "--replicas",
+            "2",
+            "--min-replicas",
+            "1",
+            "--max-replicas",
+            "4",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+    );
+    assert_success(&create, "rollout create");
+    let rollout: Value = serde_json::from_slice(&create.stdout).unwrap();
+    assert_eq!(rollout["schema_version"], "canvas.rollout.v1");
+    assert_eq!(rollout["id"], "canary");
+    assert_eq!(rollout["mode"], "canary");
+    assert_eq!(rollout["active_slot"], "stable");
+    assert_eq!(rollout["config"]["replicas"], 2);
+    assert_eq!(rollout["config"]["scaling"]["min_replicas"], 1);
+    assert_eq!(rollout["config"]["scaling"]["max_replicas"], 4);
+    assert_eq!(rollout["traffic_split"]["stable_percentage"], 100.0);
+    assert_eq!(rollout["traffic_split"]["canary_percentage"], 0.0);
+    assert!(rollout["slots"].as_object().unwrap().is_empty());
+
+    let persisted: RolloutState =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(persisted.schema_version, ROLLOUT_STATE_SCHEMA);
+    assert_eq!(persisted.rollouts.len(), 1);
+    assert_eq!(persisted.rollouts[0].id, "canary");
+    let unchanged = std::fs::read(&state).unwrap();
+
+    let activate = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "activate",
+            "--id",
+            "canary",
+            "--slot",
+            "canary",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!activate.status.success());
+    assert!(
+        String::from_utf8_lossy(&activate.stderr).contains("before it is deployed"),
+        "{}",
+        String::from_utf8_lossy(&activate.stderr)
+    );
+    assert_eq!(std::fs::read(&state).unwrap(), unchanged);
+
+    let rollback = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "rollback",
+            "--id",
+            "canary",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!rollback.status.success());
+    assert!(String::from_utf8_lossy(&rollback.stderr).contains("not deployed"));
+    assert_eq!(std::fs::read(&state).unwrap(), unchanged);
+
+    let split = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "split",
+            "--id",
+            "canary",
+            "--stable",
+            "80",
+            "--canary",
+            "20",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!split.status.success());
+    assert!(String::from_utf8_lossy(&split.stderr).contains("before it is deployed"));
+    assert_eq!(std::fs::read(&state).unwrap(), unchanged);
+
+    let duplicate = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "canary",
+            "--name",
+            "Duplicate",
+            "--mode",
+            "canary",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already exists"));
+    assert_eq!(std::fs::read(&state).unwrap(), unchanged);
+
+    let invalid_bounds = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "bad",
+            "--name",
+            "Bad Bounds",
+            "--mode",
+            "blue-green",
+            "--replicas",
+            "3",
+            "--min-replicas",
+            "1",
+            "--max-replicas",
+            "2",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!invalid_bounds.status.success());
+    assert_eq!(std::fs::read(&state).unwrap(), unchanged);
+
+    let list = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "list",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+    );
+    assert_success(&list, "rollout list");
+    let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], "canary");
+
+    let show = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "show",
+            "--id",
+            "canary",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+    );
+    assert_success(&show, "rollout show");
+    let shown: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown["id"], "canary");
+    assert_eq!(shown["active_slot"], "stable");
+
+    let create_blue_green = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "bg",
+            "--name",
+            "Blue Green CLI",
+            "--mode",
+            "blue-green",
+            "--replicas",
+            "3",
+            "--min-replicas",
+            "1",
+            "--max-replicas",
+            "5",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert_success(&create_blue_green, "blue-green rollout create");
+    assert!(String::from_utf8_lossy(&create_blue_green.stdout).contains("active slot: blue"));
+
+    let list = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "list",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+    );
+    assert_success(&list, "rollout list after second create");
+    let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rollout| rollout["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["bg", "canary"]);
+
+    let missing = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "show",
+            "--id",
+            "missing",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
+
+    std::fs::write(
+        &state,
+        r#"{"schema_version":"canvas.rollout-state.v0","rollouts":[]}"#,
+    )
+    .unwrap();
+    let corrupt = run_cli(
+        temp.path(),
+        &config,
+        &["deployment", "rollout", "list", "--state", state_arg],
+    );
+    assert!(!corrupt.status.success());
+    assert!(
+        String::from_utf8_lossy(&corrupt.stderr).contains("Unsupported rollout state schema"),
+        "{}",
+        String::from_utf8_lossy(&corrupt.stderr)
+    );
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers =
+                        String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => panic!("failed to read deploy request: {error}"),
+        }
+        assert!(buffer.len() < 2 * 1024 * 1024, "deploy request too large");
+    }
+    buffer
+}
+
+fn serve_mock_deploys(contract_ids: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let mut deployed = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while deployed < contract_ids.len() && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_http_request(&mut stream);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let (status, body) = if text.starts_with("POST /api/v1/auth/token ") {
+                        ("200 OK", r#"{"token":"rollout-test-token"}"#.to_string())
+                    } else if text.starts_with("POST /api/v1/contracts/deploy ") {
+                        let body = format!(r#"{{"contract_id":"{}"}}"#, contract_ids[deployed]);
+                        deployed += 1;
+                        ("200 OK", body)
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"error":"unexpected test request"}"#.to_string(),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    requests.push(text);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("deploy test server accept failed: {error}"),
+            }
+        }
+        requests
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[test]
+fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
+    let first_id = "1".repeat(64);
+    let second_id = "2".repeat(64);
+    let (node_url, server) = serve_mock_deploys(vec![first_id.clone(), second_id.clone()]);
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    let state = temp.path().join("rollout-state.json");
+    let state_arg = state.to_str().unwrap();
+    let graph_path = fixture_path("simple_arithmetic.json");
+    let graph_path_arg = graph_path.to_str().unwrap();
+
+    let create = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "bg",
+            "--name",
+            "HTTP Rollout",
+            "--mode",
+            "blue-green",
+            "--replicas",
+            "2",
+            "--min-replicas",
+            "1",
+            "--max-replicas",
+            "4",
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "rollout create with live HTTP config");
+
+    let deploy_blue = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "deploy",
+            "--id",
+            "bg",
+            "--slot",
+            "blue",
+            "--input",
+            graph_path_arg,
+            "--args",
+            r#"{"arg":1}"#,
+            "--key-env",
+            DEPLOY_KEY_ENV,
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&deploy_blue, "deploy blue slot");
+    let blue: Value = serde_json::from_slice(&deploy_blue.stdout).unwrap();
+    let graph: VisualGraph =
+        serde_json::from_str(&std::fs::read_to_string(&graph_path).unwrap()).unwrap();
+    let expected_wasm = Compiler::new(&Config::default())
+        .unwrap()
+        .compile(&graph)
+        .unwrap()
+        .wasm_bytes;
+    assert_eq!(blue["schema_version"], ROLLOUT_RECEIPT_SCHEMA);
+    assert_eq!(blue["rollout_id"], "bg");
+    assert_eq!(blue["slot"], "blue");
+    assert_eq!(blue["backend"], "baals");
+    assert_eq!(blue["graph_name"], graph.name);
+    assert_eq!(blue["contract_id"], first_id);
+    assert_eq!(blue["transaction_hash"], Value::Null);
+    assert_eq!(blue["block_height"], Value::Null);
+    assert_eq!(blue["wasm_hash"], hash_bytes_prefixed(&expected_wasm));
+    assert_eq!(blue["wasm_size_bytes"], expected_wasm.len());
+    assert!(blue["gas_used"].as_u64().unwrap() >= 1000);
+    assert!(blue["deployed_at"].as_u64().unwrap() > 0);
+
+    let deploy_green = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "deploy",
+            "--id",
+            "bg",
+            "--slot",
+            "green",
+            "--input",
+            graph_path_arg,
+            "--key-env",
+            DEPLOY_KEY_ENV,
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&deploy_green, "deploy green slot");
+    let green: Value = serde_json::from_slice(&deploy_green.stdout).unwrap();
+    assert_eq!(green["slot"], "green");
+    assert_eq!(green["contract_id"], second_id);
+
+    let persisted: RolloutState =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(persisted.schema_version, ROLLOUT_STATE_SCHEMA);
+    assert_eq!(persisted.rollouts.len(), 1);
+    let rollout = &persisted.rollouts[0];
+    assert_eq!(
+        rollout.active_slot,
+        canvas_contracts::deployment::RolloutSlot::Blue
+    );
+    assert_eq!(rollout.slots.len(), 2);
+    assert_eq!(
+        rollout.slots["blue"].contract_id, first_id,
+        "persisted receipt keeps the backend contract id"
+    );
+    assert_eq!(rollout.slots["green"].contract_id, second_id);
+    assert!(!std::fs::read_to_string(&state)
+        .unwrap()
+        .contains(TEST_PRIVATE_KEY));
+
+    let activate = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "activate",
+            "--id",
+            "bg",
+            "--slot",
+            "green",
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&activate, "activate green slot");
+    let activated: Value = serde_json::from_slice(&activate.stdout).unwrap();
+    assert_eq!(activated["active_slot"], "green");
+
+    let rollback = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "rollback",
+            "--id",
+            "bg",
+            "--state",
+            state_arg,
+            "--json",
+        ],
+    );
+    assert_success(&rollback, "rollback to blue slot");
+    let rolled_back: Value = serde_json::from_slice(&rollback.stdout).unwrap();
+    assert_eq!(rolled_back["active_slot"], "blue");
+
+    let invalid_slot = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "deployment",
+            "rollout",
+            "activate",
+            "--id",
+            "bg",
+            "--slot",
+            "canary",
+            "--state",
+            state_arg,
+        ],
+    );
+    assert!(!invalid_slot.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_slot.stderr).contains("not valid for a BlueGreen rollout")
+    );
+
+    let requests = server.join().unwrap();
+    let deploy_requests: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.starts_with("POST /api/v1/contracts/deploy "))
+        .collect();
+    let auth_requests: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.starts_with("POST /api/v1/auth/token "))
+        .collect();
+    assert_eq!(deploy_requests.len(), 2);
+    assert_eq!(auth_requests.len(), 2);
+    for request in deploy_requests {
+        assert!(
+            request.starts_with("POST /api/v1/contracts/deploy HTTP/1.1\r\n"),
+            "{}",
+            &request[..request.len().min(200)]
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("\r\nauthorization: bearer rollout-test-token"));
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["wasm_hex"], hex::encode(&expected_wasm));
+        assert_eq!(json["deployer_hex"].as_str().unwrap().len(), 64);
+        assert!(json["init_hex"].is_string());
+    }
+}
+
+#[test]
+fn rollout_cli_refuses_mock_deploy_and_leaves_the_state_file_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    let state = temp.path().join("rollout-state.json");
+    let state_arg = state.to_str().unwrap();
+    let graph_path = fixture_path("simple_arithmetic.json");
+
+    let create = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", "mock")
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "create",
+            "--id",
+            "mock-rollout",
+            "--name",
+            "Mock Refusal",
+            "--mode",
+            "blue-green",
+            "--state",
+            state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "create rollout with mock config");
+    let before = std::fs::read(&state).unwrap();
+    let persisted: RolloutState = serde_json::from_slice(&before).unwrap();
+    assert!(persisted.rollouts[0].slots.is_empty());
+
+    let deploy = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deployment",
+            "rollout",
+            "deploy",
+            "--id",
+            "mock-rollout",
+            "--slot",
+            "blue",
+            "--input",
+            graph_path.to_str().unwrap(),
+            "--key-env",
+            DEPLOY_KEY_ENV,
+            "--state",
+            state_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!deploy.status.success());
+    assert!(
+        String::from_utf8_lossy(&deploy.stderr).contains("mock backend"),
+        "{}",
+        String::from_utf8_lossy(&deploy.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        before,
+        "refused mock deploy must not add a receipt to state"
+    );
+    let after: RolloutState = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert!(after.rollouts[0].slots.is_empty());
+}

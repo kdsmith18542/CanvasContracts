@@ -102,6 +102,49 @@ export interface ContractStateSnapshot {
     error: string | null
 }
 
+export type RolloutMode = 'blue_green' | 'canary'
+export type RolloutSlot = 'blue' | 'green' | 'stable' | 'canary'
+
+export interface RolloutReceipt {
+    schema_version: string
+    rollout_id: string
+    slot: RolloutSlot
+    backend: string
+    graph_name: string
+    wasm_hash: string
+    wasm_size_bytes: number
+    contract_id: string
+    transaction_hash: string | null
+    block_height: number | null
+    gas_used: number
+    deployed_at: number
+}
+
+export interface RolloutTrafficSplit {
+    stable_percentage: number
+    canary_percentage: number
+    routing_rules: unknown[]
+}
+
+export interface StagedRollout {
+    schema_version: string
+    id: string
+    name: string
+    mode: RolloutMode
+    active_slot: RolloutSlot
+    config: Record<string, any>
+    slots: Partial<Record<RolloutSlot, RolloutReceipt>>
+    traffic_split: RolloutTrafficSplit | null
+    created_at: number
+    updated_at: number
+}
+
+export interface RolloutListResponse {
+    backend: string
+    is_mock: boolean
+    rollouts: StagedRollout[]
+}
+
 export type AiSeverity = 'low' | 'medium' | 'high' | 'critical'
 export type AiPatternCategory = 'token' | 'voting' | 'escrow' | 'marketplace' | 'governance' | 'custom'
 
@@ -448,6 +491,105 @@ export class TauriService {
             }) as ContractStateSnapshot
         } catch (error) {
             throw new Error(`Contract state query failed: ${error}`)
+        }
+    }
+
+    static async listRollouts(): Promise<RolloutListResponse> {
+        try {
+            return await invoke('list_rollouts') as RolloutListResponse
+        } catch (error) {
+            throw new Error(`Rollout list failed: ${error}`)
+        }
+    }
+
+    static async getRollout(id: string): Promise<StagedRollout> {
+        try {
+            return await invoke('get_rollout', { id }) as StagedRollout
+        } catch (error) {
+            throw new Error(`Rollout lookup failed: ${error}`)
+        }
+    }
+
+    static async createRollout(options: {
+        id: string
+        name: string
+        mode: RolloutMode
+        replicas?: number
+        minReplicas?: number
+        maxReplicas?: number
+    }): Promise<StagedRollout> {
+        try {
+            return await invoke('create_rollout', {
+                request: {
+                    id: options.id,
+                    name: options.name,
+                    mode: options.mode,
+                    replicas: options.replicas,
+                    min_replicas: options.minReplicas,
+                    max_replicas: options.maxReplicas,
+                },
+            }) as StagedRollout
+        } catch (error) {
+            throw new Error(`Rollout create failed: ${error}`)
+        }
+    }
+
+    /**
+     * Compiles and deploys the graph to a rollout slot through the backend.
+     * The key is passed directly to the command and is never stored in
+     * rollout state; mock backends are refused by the backend manager.
+     */
+    static async deployRolloutSlot(options: {
+        id: string
+        slot: RolloutSlot
+        graph: VisualGraph
+        privateKey: string
+        constructorArgs?: unknown
+    }): Promise<RolloutReceipt> {
+        try {
+            return await invoke('deploy_rollout_slot', {
+                request: {
+                    id: options.id,
+                    slot: options.slot,
+                    graph: toBackendGraph(options.graph),
+                    private_key: options.privateKey,
+                    constructor_args: options.constructorArgs ?? null,
+                },
+            }) as RolloutReceipt
+        } catch (error) {
+            throw new Error(`Rollout slot deploy failed: ${error}`)
+        }
+    }
+
+    static async activateRolloutSlot(id: string, slot: RolloutSlot): Promise<StagedRollout> {
+        try {
+            return await invoke('activate_rollout_slot', { id, slot }) as StagedRollout
+        } catch (error) {
+            throw new Error(`Rollout activation failed: ${error}`)
+        }
+    }
+
+    static async rollbackRollout(id: string): Promise<StagedRollout> {
+        try {
+            return await invoke('rollback_rollout', { id }) as StagedRollout
+        } catch (error) {
+            throw new Error(`Rollout rollback failed: ${error}`)
+        }
+    }
+
+    static async updateRolloutSplit(
+        id: string,
+        stablePercentage: number,
+        canaryPercentage: number,
+    ): Promise<StagedRollout> {
+        try {
+            return await invoke('update_rollout_split', {
+                id,
+                stablePercentage,
+                canaryPercentage,
+            }) as StagedRollout
+        } catch (error) {
+            throw new Error(`Rollout split update failed: ${error}`)
         }
     }
 }

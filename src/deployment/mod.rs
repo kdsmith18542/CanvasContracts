@@ -4,7 +4,8 @@ pub mod rollout;
 
 pub use rollout::{
     BaalsRolloutBackend, RolloutBackend, RolloutDeployResult, RolloutManager, RolloutMode,
-    RolloutReceipt, RolloutSlot, StagedRollout, ROLLOUT_RECEIPT_SCHEMA, ROLLOUT_SCHEMA,
+    RolloutReceipt, RolloutSlot, RolloutState, StagedRollout, ROLLOUT_RECEIPT_SCHEMA,
+    ROLLOUT_SCHEMA, ROLLOUT_STATE_SCHEMA,
 };
 
 use crate::{
