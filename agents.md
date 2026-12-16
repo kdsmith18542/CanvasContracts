@@ -690,7 +690,7 @@ signatures never satisfy `--trusted-signers`.
   back panel **Artifact folder** (prefilled, editable; no native dialog),
   **Package & verify** (auto-verifies and shows contract/manifest/files/core
   hash card; failures role=alert) and **Manifest path** + **Verify manifest**
-  controls; graph change resets artifact state. Tauri unit tests (4) cover
+  controls; graph change resets artifact state. Tauri unit tests (5) cover
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
   sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
@@ -699,9 +699,25 @@ signatures never satisfy `--trusted-signers`.
   "7 checks passed | graph input" with CoreIR hash; after appending 36 bytes to
   `contract.sol`, Verify manifest showed `contract.sol size mismatch: manifest
   509 != actual 545` and removed the verified card; test folder cleaned.
-  Desktop ABI/bytecode build (`evm build`/`verify-build`) and deployment UI
-  remain unimplemented, and there is no production EVM deployment/broadcast
-  path or receipt yet; value-bearing non-native routes, typed cross-contract
+  Desktop bytecode build/verification: Tauri `evm_build_graph` (shared helper +
+  `build_evm_artifact` + `EvmSolcCompiler::resolve(None)`; returns manifest/
+  files, same 8 files as CLI), `evm_verify_build_command` (`verify_evm_build`
+  ten-check report) and `evm_default_build_dir`
+  (Downloads/`<sanitized>.build`) are registered.
+  `TauriService.{evmBuildGraph, evmVerifyBuild, evmDefaultBuildDir}` back panel
+  **Bytecode build (pinned solc)**: prefilled/editable **Build folder**,
+  **Build ABI & bytecode & verify** (auto-verifies, shows compiler version,
+  ABI/creation/runtime sizes and 10-check card), **Build manifest path** +
+  **Verify build**, role=alert errors and graph reset. Requires local Node +
+  frontend `node_modules` pinned solc 0.8.30/OZ; not bundled into distributed
+  desktop; no deployment. Tauri build test (skips if Node/solc unavailable)
+  covers build→verify round-trip and ABI tamper rejection. Second live CDP run:
+  prefilled `Downloads/CanvasMyContract.build`, built 8 files (129 B ABI, 132 B
+  creation, 106 B runtime), solc 0.8.30, verified 10 checks; appended 1 byte
+  to `contract.abi.json`, Verify build showed size mismatch 129 vs 130 and
+  removed the verified card; folder cleaned.
+  Desktop deployment UI and a production EVM deployment/broadcast path or
+  receipt remain unimplemented; value-bearing non-native routes, typed cross-contract
   arguments/return values, composite types and `VerifySignature` are refused
   with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,

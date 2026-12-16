@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle, Copy, Download, FileCode, Loader, ShieldCheck, X } from 'lucide-react'
 import {
     EvmArtifactVerifyResult,
+    EvmBuildResult,
+    EvmBuildVerifyResult,
     EvmCompileResult,
     EvmPackageResult,
     TauriService,
@@ -25,6 +27,13 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [packageResult, setPackageResult] = useState<EvmPackageResult | null>(null)
     const [verifyResult, setVerifyResult] = useState<EvmArtifactVerifyResult | null>(null)
     const [artifactError, setArtifactError] = useState<string | null>(null)
+    const [buildDir, setBuildDir] = useState('')
+    const [buildManifestPath, setBuildManifestPath] = useState('')
+    const [building, setBuilding] = useState(false)
+    const [verifyingBuild, setVerifyingBuild] = useState(false)
+    const [buildResult, setBuildResult] = useState<EvmBuildResult | null>(null)
+    const [buildVerifyResult, setBuildVerifyResult] = useState<EvmBuildVerifyResult | null>(null)
+    const [buildError, setBuildError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
@@ -35,6 +44,11 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setPackageResult(null)
         setVerifyResult(null)
         setArtifactError(null)
+        setBuildDir('')
+        setBuildManifestPath('')
+        setBuildResult(null)
+        setBuildVerifyResult(null)
+        setBuildError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -50,10 +64,20 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setArtifactError(null)
             setManifestPath('')
             setArtifactDir('')
+            setBuildResult(null)
+            setBuildVerifyResult(null)
+            setBuildError(null)
+            setBuildManifestPath('')
+            setBuildDir('')
             try {
                 setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
             } catch {
                 // The user can still type an output folder manually.
+            }
+            try {
+                setBuildDir(await TauriService.evmDefaultBuildDir(generated.contract_name))
+            } catch {
+                // The user can still type a build folder manually.
             }
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Solidity generation failed')
@@ -104,6 +128,51 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setArtifactError(err instanceof Error ? err.message : 'Artifact verification failed')
         } finally {
             setVerifying(false)
+        }
+    }
+
+    const handleBuild = async () => {
+        if (!result) return
+        const outDir = buildDir.trim()
+        if (!outDir) {
+            setBuildError('Enter a new or empty build folder path first.')
+            return
+        }
+        setBuilding(true)
+        setBuildError(null)
+        setBuildResult(null)
+        setBuildVerifyResult(null)
+        try {
+            const built = await TauriService.evmBuildGraph(graph, outDir)
+            setBuildResult(built)
+            setBuildManifestPath(built.manifest_path)
+            try {
+                setBuildVerifyResult(await TauriService.evmVerifyBuild(built.manifest_path))
+            } catch (err) {
+                setBuildError(err instanceof Error ? err.message : 'Build verification failed')
+            }
+        } catch (err) {
+            setBuildError(err instanceof Error ? err.message : 'Bytecode build failed')
+        } finally {
+            setBuilding(false)
+        }
+    }
+
+    const handleVerifyBuild = async () => {
+        const manifest = buildManifestPath.trim()
+        if (!manifest) {
+            setBuildError('Enter the path of a canvas.evm-build.json manifest first.')
+            return
+        }
+        setVerifyingBuild(true)
+        setBuildError(null)
+        setBuildVerifyResult(null)
+        try {
+            setBuildVerifyResult(await TauriService.evmVerifyBuild(manifest))
+        } catch (err) {
+            setBuildError(err instanceof Error ? err.message : 'Build verification failed')
+        } finally {
+            setVerifyingBuild(false)
         }
     }
 
@@ -314,6 +383,89 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                     </div>
                                     <div className="font-mono text-emerald-300/70 break-all">
                                         {verifyResult.core_ir_hash}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="border-t border-slate-800 pt-3 space-y-2">
+                            <div className="text-[10px] uppercase tracking-wider text-slate-500">Bytecode build (pinned solc)</div>
+                            <p className="text-[10px] text-slate-400 leading-relaxed">
+                                Compile ABI, creation bytecode and runtime bytecode locally with Node and solc 0.8.30
+                                (requires the frontend dev dependencies). Verification rechecks the source artifact and
+                                recompiles to compare ABI/bytecode.
+                            </p>
+                            <label className="block text-[10px] text-slate-400">
+                                Build folder
+                                <input
+                                    data-testid="evm-build-dir"
+                                    value={buildDir}
+                                    onChange={(event) => setBuildDir(event.target.value)}
+                                    placeholder="Path for a new or empty build folder"
+                                    spellCheck={false}
+                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                data-testid="evm-build-button"
+                                onClick={handleBuild}
+                                disabled={building || verifyingBuild}
+                                className="w-full bg-slate-950 hover:bg-slate-900 disabled:opacity-50 border border-slate-800 text-slate-200 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                            >
+                                {building ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <FileCode className="w-3.5 h-3.5" />}
+                                {building ? 'Building & verifying...' : 'Build ABI & bytecode & verify'}
+                            </button>
+                            <label className="block text-[10px] text-slate-400">
+                                Build manifest path
+                                <input
+                                    data-testid="evm-build-manifest-path"
+                                    value={buildManifestPath}
+                                    onChange={(event) => setBuildManifestPath(event.target.value)}
+                                    placeholder="Path to canvas.evm-build.json"
+                                    spellCheck={false}
+                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                data-testid="evm-verify-build-button"
+                                onClick={handleVerifyBuild}
+                                disabled={verifyingBuild || building}
+                                className="w-full bg-slate-950 hover:bg-slate-900 disabled:opacity-50 border border-slate-800 text-slate-200 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                            >
+                                {verifyingBuild ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                {verifyingBuild ? 'Verifying build...' : 'Verify build'}
+                            </button>
+                            {buildError && (
+                                <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                    <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                    <span className="break-words">{buildError}</span>
+                                </div>
+                            )}
+                            {buildResult && (
+                                <div data-testid="evm-build-result" className="bg-slate-950 border border-slate-800 rounded p-2 text-[10px] space-y-1">
+                                    <div className="text-emerald-300 font-medium">Built {buildResult.manifest.contract_name}</div>
+                                    <div className="text-slate-400 break-all">manifest: {buildResult.manifest_path}</div>
+                                    <div className="text-slate-400">
+                                        {buildResult.manifest.compiler.name} {buildResult.manifest.compiler.version}
+                                    </div>
+                                    <div className="text-slate-400">
+                                        {buildResult.files.length} files | ABI {buildResult.manifest.abi_size_bytes} B | creation {buildResult.manifest.bytecode_bytes} B | runtime {buildResult.manifest.runtime_bytecode_bytes} B
+                                    </div>
+                                </div>
+                            )}
+                            {buildVerifyResult && (
+                                <div data-testid="evm-build-verify-result" className="bg-emerald-950/30 border border-emerald-900 rounded p-2 text-[10px] text-emerald-200 space-y-1">
+                                    <div className="flex items-center gap-1.5 font-medium">
+                                        <CheckCircle className="w-3.5 h-3.5" />
+                                        Verified build {buildVerifyResult.contract_name}
+                                    </div>
+                                    <div className="text-emerald-300/80">
+                                        {buildVerifyResult.checks.length} checks passed | {buildVerifyResult.compiler_version}
+                                    </div>
+                                    <div className="text-emerald-300/70">
+                                        {buildVerifyResult.bytecode_bytes} B creation | {buildVerifyResult.runtime_bytecode_bytes} B runtime
                                     </div>
                                 </div>
                             )}

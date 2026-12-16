@@ -37,10 +37,12 @@ This is a prototype, not yet a production deployment target. It is available
 through the library API and the `evm compile`/`evm package`/`evm verify`/
 `evm build`/`evm verify-build` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
-(see below). The desktop editor includes a Solidity preview plus source artifact
+(see below). The desktop editor includes a Solidity preview, source artifact
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
-`evm_verify_artifact`); there is no desktop ABI/bytecode build/deployment UI,
-network deployment/broadcast path or deployment receipt,
+`evm_verify_artifact`) and, when local Node + pinned solc are available, ABI/
+creation/runtime bytecode build and `evm verify-build` recompilation
+(`evm_build_graph`, `evm_verify_build_command`); there is no desktop deployment
+UI, network deployment/broadcast path or deployment receipt,
 OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
 local EVM execution harness is a test oracle only.
 
@@ -234,17 +236,42 @@ The panel also packages and verifies **source artifacts**:
   path** field. Failures appear in a `role="alert"` box and clear the previous
   verified card. Changing the graph resets all artifact state.
 
-Desktop integration is source packaging/verification only; ABI/bytecode build
-and `evm verify-build` recompilation remain CLI functionality, and there is no
-desktop deployment. `TauriService.evmPackageGraph`,
-`TauriService.evmVerifyArtifact` and `TauriService.evmDefaultArtifactDir`
-wrap the three commands.
+`TauriService.evmPackageGraph`, `TauriService.evmVerifyArtifact` and
+`TauriService.evmDefaultArtifactDir` wrap the three source-artifact commands.
+
+The panel also offers a **Bytecode build (pinned solc)** section:
+
+- `evm_build_graph(graph, out_dir)` compiles through the shared helper and
+  `build_evm_artifact` with `EvmSolcCompiler::resolve(None)` (the local Node
+  `solc` helper with pinned `solc@0.8.30`, optimizer disabled/runs 200,
+  `evmVersion: cancun`, and recursive OpenZeppelin imports from
+  `frontend/node_modules`). It returns `{ artifact_dir, manifest_path, files,
+  manifest }` and writes the same eight files as CLI `evm build`, including
+  `contract.abi.json`, both bytecode hex files and `canvas.evm-build.json`.
+- `evm_verify_build_command(manifest)` calls `verify_evm_build` for the
+  ten-check source + recompilation verification and returns
+  `canvas.evm-build-verify.v1`.
+- `evm_default_build_dir(contract_name)` returns the prefilled
+  `Downloads/<sanitized-name>.build` folder (same sanitizer as `.evm`).
+- The UI shows an editable **Build folder**, **Build ABI & bytecode & verify**
+  (which auto-verifies and displays compiler version, file count, ABI/creation/
+  runtime byte sizes and the ten-check verified card), a **Build manifest
+  path**, **Verify build**, and `role="alert"` errors that clear stale verified
+  state. Changing the graph resets build state.
+
+This desktop build path is a local dev-checkout feature: it requires Node, the
+frontend `node_modules` (`solc@0.8.30`, `@openzeppelin/contracts@5.6.1`) and
+the helper script to be available. It does not bundle solc/Node into a
+distributed desktop application and does not deploy or broadcast. Desktop
+integration remains deployment-free.
 
 Tauri command unit tests in `frontend/src-tauri/src/main.rs` cover successful
 source/hash generation and the `dormancy_oracle` backend refusal, source
 packaging → verify round-trip, non-empty output preservation, tampered-source
-rejection, and default-folder name sanitization
-(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 4 tests). A live
+rejection, default-folder name sanitization, and local pinned-solc build/verify
+with ABI tamper rejection
+(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 5 tests; the build
+test skips if Node/solc are unavailable). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
 graph, generated `CanvasMyContract` (509 bytes), saw the prefilled
 `Downloads/CanvasMyContract.evm` folder, clicked **Package & verify** (four
@@ -253,6 +280,15 @@ checks, graph input, CoreIR hash), then tampered `contract.sol` by 36 bytes and
 clicked **Verify manifest**: the UI showed the `contract.sol size mismatch:
 manifest 509 != actual 545` alert and removed the verified card. The test
 artifact folder was cleaned afterward.
+
+A second live CDP run clicked **Build ABI & bytecode & verify** with the
+prefilled `Downloads/CanvasMyContract.build`: the UI showed **Built
+CanvasMyContract**, `solc 0.8.30+commit.73712a01.Emscripten.clang`, 8 files
+(129-byte ABI, 132-byte creation bytecode, 106-byte runtime bytecode) and
+**Verified build** with 10 checks and no alerts. Appending one byte to
+`contract.abi.json` and clicking **Verify build** showed `contract.abi.json
+size mismatch: expected 129, found 130` and removed the verified card. The
+build folder was cleaned afterward.
 
 ## Artifact packaging and verification
 
@@ -547,8 +583,8 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: desktop ABI/bytecode build/verify/deployment
-UI and a production deployment path/broadcast receipts, typed cross-contract
+Remaining EVM work is substantial: desktop deployment UI and a production
+deployment path/broadcast receipts, typed cross-contract
 arguments/return values and interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and

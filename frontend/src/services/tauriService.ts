@@ -102,6 +102,68 @@ export interface EvmArtifactVerifyResult {
     checks: string[]
 }
 
+export interface EvmBuildManifestInfo {
+    schema: string
+    backend_schema: string
+    artifact_schema: string
+    contract: string
+    contract_name: string
+    handlers: string[]
+    solidity_pragma: string
+    compiler: {
+        name: string
+        version: string
+        optimizer_enabled: boolean
+        optimizer_runs: number
+        evm_version: string
+    }
+    source_file: string
+    source_size_bytes: number
+    source_sha256: string
+    artifact_manifest_file: string
+    artifact_manifest_sha256: string
+    abi_file: string
+    abi_size_bytes: number
+    abi_sha256: string
+    bytecode_file: string
+    bytecode_size_bytes: number
+    bytecode_sha256: string
+    bytecode_bytes: number
+    runtime_bytecode_file: string
+    runtime_bytecode_size_bytes: number
+    runtime_bytecode_sha256: string
+    runtime_bytecode_bytes: number
+    notes: string[]
+}
+
+export interface EvmBuildResult {
+    artifact_dir: string
+    manifest_path: string
+    files: string[]
+    manifest: EvmBuildManifestInfo
+}
+
+export interface EvmBuildVerifyResult {
+    schema: string
+    manifest_path: string
+    artifact_manifest_path: string
+    verified: boolean
+    checks: string[]
+    contract: string
+    contract_name: string
+    handlers: string[]
+    compiler_version: string
+    optimizer_enabled: boolean
+    optimizer_runs: number
+    evm_version: string
+    source_sha256: string
+    abi_sha256: string
+    bytecode_sha256: string
+    runtime_bytecode_sha256: string
+    bytecode_bytes: number
+    runtime_bytecode_bytes: number
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -405,6 +467,33 @@ export class TauriService {
             return await invoke<string>('evm_default_artifact_dir', { contractName })
         } catch (error) {
             throw new Error(`Default artifact folder lookup failed: ${error}`)
+        }
+    }
+
+    static async evmBuildGraph(graph: VisualGraph, outDir: string): Promise<EvmBuildResult> {
+        try {
+            return await invoke<EvmBuildResult>('evm_build_graph', {
+                graph: toBackendGraph(graph),
+                outDir,
+            })
+        } catch (error) {
+            throw new Error(`EVM bytecode build failed: ${error}`)
+        }
+    }
+
+    static async evmVerifyBuild(manifest: string): Promise<EvmBuildVerifyResult> {
+        try {
+            return await invoke<EvmBuildVerifyResult>('evm_verify_build_command', { manifest })
+        } catch (error) {
+            throw new Error(`EVM bytecode build verification failed: ${error}`)
+        }
+    }
+
+    static async evmDefaultBuildDir(contractName: string): Promise<string> {
+        try {
+            return await invoke<string>('evm_default_build_dir', { contractName })
+        } catch (error) {
+            throw new Error(`Default build folder lookup failed: ${error}`)
         }
     }
 

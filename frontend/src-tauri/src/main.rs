@@ -18,9 +18,11 @@ use canvas_contracts::{
     },
     error::{CanvasError, CanvasResult},
     evm::{
-        compile_graph_to_solidity, package_evm_artifact, verify_evm_artifact, EvmArtifactInput,
-        EvmArtifactManifest, EvmArtifactVerifyReport, EVM_ARTIFACT_MANIFEST_FILE,
-        EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA,
+        build_evm_artifact, compile_graph_to_solidity, package_evm_artifact, verify_evm_artifact,
+        verify_evm_build, EvmArtifactInput, EvmArtifactManifest, EvmArtifactVerifyReport,
+        EvmBuildManifest, EvmBuildVerifyReport, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
+        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA,
+        EVM_BUILD_MANIFEST_FILE, SOLIDITY_PRAGMA,
     },
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
@@ -262,21 +264,87 @@ fn evm_verify_artifact(manifest: String) -> Result<EvmArtifactVerifyReport, Stri
     verify_evm_artifact(std::path::Path::new(&manifest)).map_err(|e| e.to_string())
 }
 
-/// Default artifact directory under the user's Downloads folder. The contract
-/// name is reduced to a safe file-name component before appending `.evm`.
-#[tauri::command]
-fn evm_default_artifact_dir(contract_name: String) -> Result<String, String> {
+fn default_evm_output_directory(contract_name: &str, extension: &str) -> String {
     let safe: String = contract_name
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
         .collect();
-    let filename = format!("{}.evm", if safe.is_empty() { "contract" } else { &safe });
+    let filename = format!(
+        "{}.{}",
+        if safe.is_empty() { "contract" } else { &safe },
+        extension
+    );
     let base = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
         .map(|home| home.join("Downloads"))
         .unwrap_or_else(std::env::temp_dir);
-    Ok(base.join(filename).display().to_string())
+    base.join(filename).display().to_string()
+}
+
+/// Default artifact directory under the user's Downloads folder. The contract
+/// name is reduced to a safe file-name component before appending `.evm`.
+#[tauri::command]
+fn evm_default_artifact_dir(contract_name: String) -> Result<String, String> {
+    Ok(default_evm_output_directory(&contract_name, "evm"))
+}
+
+/// Default build directory under Downloads for `evm_build_graph` output.
+#[tauri::command]
+fn evm_default_build_dir(contract_name: String) -> Result<String, String> {
+    Ok(default_evm_output_directory(&contract_name, "build"))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EvmBuildResponse {
+    artifact_dir: String,
+    manifest_path: String,
+    files: Vec<String>,
+    manifest: EvmBuildManifest,
+}
+
+/// Build ABI/creation/runtime bytecode and the `canvas.evm-build.v1` manifest
+/// with the pinned local Node/solc helper (dev checkout prerequisite).
+#[tauri::command]
+fn evm_build_graph(graph: VisualGraph, out_dir: String) -> Result<EvmBuildResponse, String> {
+    let result =
+        compile_graph_to_solidity(&graph, &Config::default()).map_err(|e| e.to_string())?;
+    let input = EvmArtifactInput {
+        input_kind: "graph".to_string(),
+        core: result.core,
+        compiled: result.compiled,
+        graph_hash: Some(result.graph_hash),
+        ccl_text_hash: None,
+        lowering_notes: result.lowering_notes,
+    };
+    let compiler = EvmSolcCompiler::resolve(None).map_err(|e| e.to_string())?;
+    let (manifest, manifest_path) =
+        build_evm_artifact(std::path::Path::new(&out_dir), &input, &compiler)
+            .map_err(|e| e.to_string())?;
+    let files = vec![
+        manifest.source_file.clone(),
+        EVM_ARTIFACT_CORE_JSON_FILE.to_string(),
+        EVM_ARTIFACT_CORE_CBOR_FILE.to_string(),
+        manifest.artifact_manifest_file.clone(),
+        manifest.abi_file.clone(),
+        manifest.bytecode_file.clone(),
+        manifest.runtime_bytecode_file.clone(),
+        EVM_BUILD_MANIFEST_FILE.to_string(),
+    ];
+    Ok(EvmBuildResponse {
+        artifact_dir: out_dir,
+        manifest_path: manifest_path.display().to_string(),
+        files,
+        manifest,
+    })
+}
+
+/// Verify ABI/bytecode outputs by source verification plus pinned-solc
+/// recompilation (requires local Node/solc and resolvable imports).
+#[tauri::command]
+fn evm_verify_build_command(manifest: String) -> Result<EvmBuildVerifyReport, String> {
+    let compiler = EvmSolcCompiler::resolve(None).map_err(|e| e.to_string())?;
+    verify_evm_build(std::path::Path::new(&manifest), &compiler).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -750,6 +818,9 @@ fn main() {
             evm_package_graph,
             evm_verify_artifact,
             evm_default_artifact_dir,
+            evm_default_build_dir,
+            evm_build_graph,
+            evm_verify_build_command,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1283,5 +1354,72 @@ mod tests {
             empty.ends_with("contract.evm"),
             "empty names must fall back to contract.evm: {empty}"
         );
+        let build = evm_default_build_dir("CanvasSimple_Arithmetic".to_string()).unwrap();
+        assert!(
+            build.ends_with("CanvasSimple_Arithmetic.build"),
+            "build folder must use the .build extension: {build}"
+        );
+    }
+
+    #[test]
+    fn evm_build_and_verify_commands_roundtrip_with_pinned_solc() {
+        let helper = canvas_contracts::evm::default_evm_solc_script();
+        let node_modules = helper
+            .parent()
+            .and_then(|scripts| scripts.parent())
+            .map(|frontend| frontend.join("node_modules/solc"))
+            .unwrap_or_default();
+        let node_ready = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !helper.is_file() || !node_modules.exists() || !node_ready {
+            eprintln!("skipping Tauri EVM build test: pinned solc/Node unavailable");
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("canvas-evm-tauri-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("build");
+        let response = evm_build_graph(
+            graph_fixture("simple_arithmetic"),
+            out.to_string_lossy().into_owned(),
+        )
+        .expect("desktop build command must compile with pinned solc");
+        assert_eq!(response.manifest.contract_name, "CanvasSimple_Arithmetic");
+        assert!(response.manifest.compiler.version.starts_with("0.8.30"));
+        assert_eq!(response.manifest.compiler.optimizer_enabled, false);
+        assert_eq!(response.manifest.compiler.optimizer_runs, 200);
+        assert_eq!(response.manifest.compiler.evm_version, "cancun");
+        assert_eq!(response.files.len(), 8);
+        for file in &response.files {
+            assert!(out.join(file).is_file(), "missing build file {file}");
+        }
+        let abi: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("contract.abi.json")).unwrap()).unwrap();
+        assert!(abi.is_array());
+        assert!(std::fs::read_to_string(out.join("contract.bytecode.hex"))
+            .unwrap()
+            .starts_with("0x"));
+        let report = evm_verify_build_command(response.manifest_path.clone())
+            .expect("built artifact must recompile and verify");
+        assert!(report.verified);
+        assert_eq!(report.checks.len(), 10);
+        assert_eq!(report.compiler_version, response.manifest.compiler.version);
+        assert_eq!(report.bytecode_bytes, response.manifest.bytecode_bytes);
+        assert_eq!(report.abi_sha256, response.manifest.abi_sha256);
+
+        let abi_path = out.join("contract.abi.json");
+        let mut abi_bytes = std::fs::read(&abi_path).unwrap();
+        abi_bytes.extend_from_slice(b"\n");
+        std::fs::write(&abi_path, abi_bytes).unwrap();
+        let error = evm_verify_build_command(response.manifest_path)
+            .expect_err("tampered ABI must fail verification");
+        assert!(
+            error.contains("contract.abi.json"),
+            "tamper error should identify contract.abi.json: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
