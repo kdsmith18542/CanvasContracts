@@ -37,11 +37,12 @@ This is a prototype, not yet a production deployment target. It is available
 through the library API and the `evm compile`/`evm package`/`evm verify`/
 `evm build`/`evm verify-build` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
-(see below). The desktop editor includes a source-only Solidity preview
-(`evm_compile_graph`); there is no desktop packaging/build/deployment UI,
-network deployment/broadcast path or deployment receipt, OpenZeppelin/ERC-7201
-layout, proxy/UUPS wrapper or production EVM node. The local EVM execution
-harness is a test oracle only.
+(see below). The desktop editor includes a Solidity preview plus source artifact
+packaging/verification (`evm_compile_graph`, `evm_package_graph`,
+`evm_verify_artifact`); there is no desktop ABI/bytecode build/deployment UI,
+network deployment/broadcast path or deployment receipt,
+OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
+local EVM execution harness is a test oracle only.
 
 ## Supported CoreIR subset
 
@@ -203,7 +204,7 @@ helper `evm::compile_graph_to_solidity(&graph, &Config::default())`, which
 validates the graph (reporting all validation errors), lowers it to CoreIR,
 computes `canonical_graph_hash` and `core_ir_hash`, and generates the Solidity
 source. This is the same graph-input path now used by `evm compile`/package/
-build CLI commands; only the CLI performs file I/O around it.
+build CLI commands; desktop packaging writes the same artifact files around it.
 
 The command returns `contract_name`, `source`, `source_size_bytes`,
 `source_sha256`, `core_ir_hash`, `graph_hash`, `backend_schema`,
@@ -211,16 +212,47 @@ The command returns `contract_name`, `source`, `source_size_bytes`,
 metadata and generated source, with **Copy source** and **Download .sol**
 actions; changing the graph clears the previous result, backend refusals are
 shown in a `role="alert"` box, and no files are written by the command. It is
-explicitly labelled a prototype preview: desktop packaging, ABI/bytecode build,
-verification and deployment remain CLI/test-layer functionality.
+explicitly labelled a prototype preview.
+
+The panel also packages and verifies **source artifacts**:
+
+- `evm_package_graph(graph, out_dir)` compiles through the shared helper and
+  calls `package_evm_artifact`, returning `{ artifact_dir, manifest_path,
+  files, manifest }`. It writes `contract.sol`, `core.json`, `core.cbor` and
+  `canvas.evm-artifact.json` only into a non-existent/empty directory; a
+  non-empty target is refused without modifying or deleting existing files.
+- `evm_verify_artifact(manifest)` calls `verify_evm_artifact` and returns the
+  seven-check `canvas.evm-artifact-verify.v1` report.
+- `evm_default_artifact_dir(contract_name)` returns
+  `Downloads/<sanitized-name>.evm` (only ASCII alphanumerics, `_` and `-` are
+  kept; an empty result becomes `contract.evm`) and prefills the panel's
+  **Artifact folder** field. The user can edit the path; no native file dialog
+  is required.
+- **Package & verify** creates the folder and then automatically verifies its
+  manifest, showing a success card with contract, manifest path, file count and
+  `core_ir_hash`; **Verify manifest** re-verifies a path in the **Manifest
+  path** field. Failures appear in a `role="alert"` box and clear the previous
+  verified card. Changing the graph resets all artifact state.
+
+Desktop integration is source packaging/verification only; ABI/bytecode build
+and `evm verify-build` recompilation remain CLI functionality, and there is no
+desktop deployment. `TauriService.evmPackageGraph`,
+`TauriService.evmVerifyArtifact` and `TauriService.evmDefaultArtifactDir`
+wrap the three commands.
 
 Tauri command unit tests in `frontend/src-tauri/src/main.rs` cover successful
-source/hash generation and the `dormancy_oracle` backend refusal
-(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 2 tests). A live
+source/hash generation and the `dormancy_oracle` backend refusal, source
+packaging → verify round-trip, non-empty output preservation, tampered-source
+rejection, and default-folder name sanitization
+(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 4 tests). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
-graph, clicked **Generate Solidity**, and verified rendered source (`pragma
-solidity ^0.8.30;`, `function main()`), contract metadata, hashes and no error
-alerts.
+graph, generated `CanvasMyContract` (509 bytes), saw the prefilled
+`Downloads/CanvasMyContract.evm` folder, clicked **Package & verify** (four
+files written, auto-verification reported **Verified CanvasMyContract**, 7
+checks, graph input, CoreIR hash), then tampered `contract.sol` by 36 bytes and
+clicked **Verify manifest**: the UI showed the `contract.sol size mismatch:
+manifest 509 != actual 545` alert and removed the verified card. The test
+artifact folder was cleaned afterward.
 
 ## Artifact packaging and verification
 
@@ -515,8 +547,8 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: desktop package/build/verify/deployment UI
-and a production deployment path/broadcast receipts, typed cross-contract
+Remaining EVM work is substantial: desktop ABI/bytecode build/verify/deployment
+UI and a production deployment path/broadcast receipts, typed cross-contract
 arguments/return values and interface imports, signature parity, broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and

@@ -50,6 +50,58 @@ export interface EvmCompileResult {
     lowering_notes: string[]
 }
 
+export interface EvmArtifactManifestInfo {
+    schema: string
+    backend_schema: string
+    input_kind: string
+    contract: string
+    contract_name: string
+    handlers: string[]
+    solidity_pragma: string
+    source_file: string
+    source_size_bytes: number
+    source_sha256: string
+    core_json_file: string
+    core_json_size_bytes: number
+    core_json_sha256: string
+    core_ir_file: string
+    core_ir_size_bytes: number
+    core_ir_sha256: string
+    core_ir_hash: string
+    graph_hash: string | null
+    ccl_text_hash: string | null
+    lowering_notes: string[]
+    notes: string[]
+}
+
+export interface EvmPackageResult {
+    artifact_dir: string
+    manifest_path: string
+    files: string[]
+    manifest: EvmArtifactManifestInfo
+}
+
+export interface EvmArtifactVerifyResult {
+    schema: string
+    manifest_path: string
+    artifact_schema: string
+    backend_schema: string
+    contract: string
+    contract_name: string
+    handlers: string[]
+    input_kind: string
+    graph_hash: string | null
+    ccl_text_hash: string | null
+    source_file: string
+    source_size_bytes: number
+    source_sha256: string
+    core_json_sha256: string
+    core_ir_hash: string
+    core_ir_sha256: string
+    verified: boolean
+    checks: string[]
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -326,6 +378,33 @@ export class TauriService {
             return result
         } catch (error) {
             throw new Error(`Solidity generation failed: ${error}`)
+        }
+    }
+
+    static async evmPackageGraph(graph: VisualGraph, outDir: string): Promise<EvmPackageResult> {
+        try {
+            return await invoke<EvmPackageResult>('evm_package_graph', {
+                graph: toBackendGraph(graph),
+                outDir,
+            })
+        } catch (error) {
+            throw new Error(`EVM source artifact packaging failed: ${error}`)
+        }
+    }
+
+    static async evmVerifyArtifact(manifest: string): Promise<EvmArtifactVerifyResult> {
+        try {
+            return await invoke<EvmArtifactVerifyResult>('evm_verify_artifact', { manifest })
+        } catch (error) {
+            throw new Error(`EVM source artifact verification failed: ${error}`)
+        }
+    }
+
+    static async evmDefaultArtifactDir(contractName: string): Promise<string> {
+        try {
+            return await invoke<string>('evm_default_artifact_dir', { contractName })
+        } catch (error) {
+            throw new Error(`Default artifact folder lookup failed: ${error}`)
         }
     }
 

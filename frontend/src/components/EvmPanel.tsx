@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle, Copy, Download, FileCode, Loader, X } from 'lucide-react'
-import { EvmCompileResult, TauriService } from '../services/tauriService'
+import { AlertTriangle, CheckCircle, Copy, Download, FileCode, Loader, ShieldCheck, X } from 'lucide-react'
+import {
+    EvmArtifactVerifyResult,
+    EvmCompileResult,
+    EvmPackageResult,
+    TauriService,
+} from '../services/tauriService'
 import { VisualGraph } from '../types'
 
 interface EvmPanelProps {
@@ -13,11 +18,23 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [result, setResult] = useState<EvmCompileResult | null>(null)
     const [error, setError] = useState<string | null>(null)
     const [copied, setCopied] = useState(false)
+    const [artifactDir, setArtifactDir] = useState('')
+    const [manifestPath, setManifestPath] = useState('')
+    const [packaging, setPackaging] = useState(false)
+    const [verifying, setVerifying] = useState(false)
+    const [packageResult, setPackageResult] = useState<EvmPackageResult | null>(null)
+    const [verifyResult, setVerifyResult] = useState<EvmArtifactVerifyResult | null>(null)
+    const [artifactError, setArtifactError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
         setError(null)
         setCopied(false)
+        setArtifactDir('')
+        setManifestPath('')
+        setPackageResult(null)
+        setVerifyResult(null)
+        setArtifactError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -28,10 +45,65 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         try {
             const generated = await TauriService.evmCompileGraph(graph)
             setResult(generated)
+            setPackageResult(null)
+            setVerifyResult(null)
+            setArtifactError(null)
+            setManifestPath('')
+            setArtifactDir('')
+            try {
+                setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
+            } catch {
+                // The user can still type an output folder manually.
+            }
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Solidity generation failed')
         } finally {
             setLoading(false)
+        }
+    }
+
+    const handlePackage = async () => {
+        if (!result) return
+        const outDir = artifactDir.trim()
+        if (!outDir) {
+            setArtifactError('Enter a new or empty artifact folder path first.')
+            return
+        }
+        setPackaging(true)
+        setArtifactError(null)
+        setPackageResult(null)
+        setVerifyResult(null)
+        try {
+            const packaged = await TauriService.evmPackageGraph(graph, outDir)
+            setPackageResult(packaged)
+            setManifestPath(packaged.manifest_path)
+            try {
+                setVerifyResult(await TauriService.evmVerifyArtifact(packaged.manifest_path))
+            } catch (err) {
+                setArtifactError(err instanceof Error ? err.message : 'Artifact verification failed')
+            }
+        } catch (err) {
+            setArtifactError(err instanceof Error ? err.message : 'Artifact packaging failed')
+        } finally {
+            setPackaging(false)
+        }
+    }
+
+    const handleVerify = async () => {
+        const manifest = manifestPath.trim()
+        if (!manifest) {
+            setArtifactError('Enter the path of a canvas.evm-artifact.json manifest first.')
+            return
+        }
+        setVerifying(true)
+        setArtifactError(null)
+        setVerifyResult(null)
+        try {
+            setVerifyResult(await TauriService.evmVerifyArtifact(manifest))
+        } catch (err) {
+            setArtifactError(err instanceof Error ? err.message : 'Artifact verification failed')
+        } finally {
+            setVerifying(false)
         }
     }
 
@@ -166,6 +238,85 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                             >
                                 {result.source}
                             </pre>
+                        </div>
+
+                        <div className="border-t border-slate-800 pt-3 space-y-2">
+                            <div className="text-[10px] uppercase tracking-wider text-slate-500">Source artifact</div>
+                            <p className="text-[10px] text-slate-400 leading-relaxed">
+                                Package contract.sol, core.json, core.cbor and canvas.evm-artifact.json into a new or
+                                empty folder, then verify by recomputing file hashes, CoreIR bytes and Solidity source.
+                            </p>
+                            <label className="block text-[10px] text-slate-400">
+                                Artifact folder
+                                <input
+                                    data-testid="evm-artifact-dir"
+                                    value={artifactDir}
+                                    onChange={(event) => setArtifactDir(event.target.value)}
+                                    placeholder="Path for a new or empty artifact folder"
+                                    spellCheck={false}
+                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                data-testid="evm-package-button"
+                                onClick={handlePackage}
+                                disabled={packaging || verifying}
+                                className="w-full bg-slate-950 hover:bg-slate-900 disabled:opacity-50 border border-slate-800 text-slate-200 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                            >
+                                {packaging ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                                {packaging ? 'Packaging & verifying...' : 'Package & verify'}
+                            </button>
+                            <label className="block text-[10px] text-slate-400">
+                                Manifest path
+                                <input
+                                    data-testid="evm-manifest-path"
+                                    value={manifestPath}
+                                    onChange={(event) => setManifestPath(event.target.value)}
+                                    placeholder="Path to canvas.evm-artifact.json"
+                                    spellCheck={false}
+                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                data-testid="evm-verify-button"
+                                onClick={handleVerify}
+                                disabled={verifying || packaging}
+                                className="w-full bg-slate-950 hover:bg-slate-900 disabled:opacity-50 border border-slate-800 text-slate-200 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                            >
+                                {verifying ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                {verifying ? 'Verifying...' : 'Verify manifest'}
+                            </button>
+                            {artifactError && (
+                                <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                    <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                    <span className="break-words">{artifactError}</span>
+                                </div>
+                            )}
+                            {packageResult && (
+                                <div data-testid="evm-package-result" className="bg-slate-950 border border-slate-800 rounded p-2 text-[10px] space-y-1">
+                                    <div className="text-emerald-300 font-medium">Packaged {packageResult.manifest.contract_name}</div>
+                                    <div className="text-slate-400 break-all">manifest: {packageResult.manifest_path}</div>
+                                    <div className="text-slate-400">
+                                        {packageResult.files.length} files | core_ir_hash {packageResult.manifest.core_ir_hash}
+                                    </div>
+                                </div>
+                            )}
+                            {verifyResult && (
+                                <div data-testid="evm-verify-result" className="bg-emerald-950/30 border border-emerald-900 rounded p-2 text-[10px] text-emerald-200 space-y-1">
+                                    <div className="flex items-center gap-1.5 font-medium">
+                                        <CheckCircle className="w-3.5 h-3.5" />
+                                        Verified {verifyResult.contract_name}
+                                    </div>
+                                    <div className="text-emerald-300/80">
+                                        {verifyResult.checks.length} checks passed | {verifyResult.input_kind} input
+                                    </div>
+                                    <div className="font-mono text-emerald-300/70 break-all">
+                                        {verifyResult.core_ir_hash}
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     </div>
                 )}

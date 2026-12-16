@@ -17,7 +17,11 @@ use canvas_contracts::{
         RolloutReceipt, RolloutSlot, StagedRollout,
     },
     error::{CanvasError, CanvasResult},
-    evm::{compile_graph_to_solidity, EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA},
+    evm::{
+        compile_graph_to_solidity, package_evm_artifact, verify_evm_artifact, EvmArtifactInput,
+        EvmArtifactManifest, EvmArtifactVerifyReport, EVM_ARTIFACT_MANIFEST_FILE,
+        EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA,
+    },
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
     nodes::NodeRegistry,
@@ -212,6 +216,67 @@ fn evm_compile_graph(graph: VisualGraph) -> Result<EvmCompileResponse, String> {
         solidity_pragma: SOLIDITY_PRAGMA.to_string(),
         lowering_notes: result.lowering_notes,
     })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EvmPackageResponse {
+    artifact_dir: String,
+    manifest_path: String,
+    files: Vec<String>,
+    manifest: EvmArtifactManifest,
+}
+
+/// Package the current graph's Solidity/CoreIR source artifact into a
+/// non-existent or empty directory (same files/manifest as `evm package`).
+#[tauri::command]
+fn evm_package_graph(graph: VisualGraph, out_dir: String) -> Result<EvmPackageResponse, String> {
+    let result =
+        compile_graph_to_solidity(&graph, &Config::default()).map_err(|e| e.to_string())?;
+    let input = EvmArtifactInput {
+        input_kind: "graph".to_string(),
+        core: result.core,
+        compiled: result.compiled,
+        graph_hash: Some(result.graph_hash),
+        ccl_text_hash: None,
+        lowering_notes: result.lowering_notes,
+    };
+    let (manifest, manifest_path) =
+        package_evm_artifact(std::path::Path::new(&out_dir), &input).map_err(|e| e.to_string())?;
+    let files = vec![
+        manifest.source_file.clone(),
+        manifest.core_json_file.clone(),
+        manifest.core_ir_file.clone(),
+        EVM_ARTIFACT_MANIFEST_FILE.to_string(),
+    ];
+    Ok(EvmPackageResponse {
+        artifact_dir: out_dir,
+        manifest_path: manifest_path.display().to_string(),
+        files,
+        manifest,
+    })
+}
+
+/// Verify an EVM source artifact manifest (`canvas.evm-artifact.json`).
+#[tauri::command]
+fn evm_verify_artifact(manifest: String) -> Result<EvmArtifactVerifyReport, String> {
+    verify_evm_artifact(std::path::Path::new(&manifest)).map_err(|e| e.to_string())
+}
+
+/// Default artifact directory under the user's Downloads folder. The contract
+/// name is reduced to a safe file-name component before appending `.evm`.
+#[tauri::command]
+fn evm_default_artifact_dir(contract_name: String) -> Result<String, String> {
+    let safe: String = contract_name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .collect();
+    let filename = format!("{}.evm", if safe.is_empty() { "contract" } else { &safe });
+    let base = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+        .map(|home| home.join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(filename).display().to_string())
 }
 
 #[tauri::command]
@@ -682,6 +747,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             compile_contract,
             evm_compile_graph,
+            evm_package_graph,
+            evm_verify_artifact,
+            evm_default_artifact_dir,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1143,6 +1211,77 @@ mod tests {
         assert!(
             error.contains("EVM Solidity back end"),
             "refusal should identify the EVM back end: {error}"
+        );
+    }
+
+    #[test]
+    fn evm_package_and_verify_commands_roundtrip_and_reject_tampering() {
+        let root =
+            std::env::temp_dir().join(format!("canvas-evm-tauri-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("bundle");
+        let out_string = out.to_string_lossy().into_owned();
+        let response = evm_package_graph(graph_fixture("simple_arithmetic"), out_string.clone())
+            .expect("desktop package command must write a source artifact");
+        assert_eq!(response.manifest.contract_name, "CanvasSimple_Arithmetic");
+        assert_eq!(response.manifest.input_kind, "graph");
+        assert_eq!(
+            response.files,
+            vec![
+                "contract.sol".to_string(),
+                "core.json".to_string(),
+                "core.cbor".to_string(),
+                "canvas.evm-artifact.json".to_string(),
+            ]
+        );
+        for file in &response.files {
+            assert!(out.join(file).is_file(), "missing artifact file {file}");
+        }
+        assert_eq!(
+            response.manifest_path,
+            out.join("canvas.evm-artifact.json")
+                .to_string_lossy()
+                .into_owned()
+        );
+        let report = evm_verify_artifact(response.manifest_path.clone())
+            .expect("packaged artifact must verify");
+        assert!(report.verified);
+        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.contract_name, "CanvasSimple_Arithmetic");
+        assert_eq!(report.core_ir_hash, response.manifest.core_ir_hash);
+        assert_eq!(report.source_sha256, response.manifest.source_sha256);
+
+        let sentinel = out.join("keep-me.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let error = evm_package_graph(graph_fixture("simple_arithmetic"), out_string.clone())
+            .expect_err("non-empty output must be refused");
+        assert!(error.contains("not empty"), "unexpected error: {error}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
+        std::fs::remove_file(&sentinel).unwrap();
+
+        let source_path = out.join("contract.sol");
+        let mut source = std::fs::read(&source_path).unwrap();
+        source.extend_from_slice(b"\n// tampered\n");
+        std::fs::write(&source_path, source).unwrap();
+        let error = evm_verify_artifact(response.manifest_path).expect_err("tampering must fail");
+        assert!(
+            error.contains("contract.sol"),
+            "tamper error should identify contract.sol: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evm_default_artifact_dir_sanitizes_contract_name() {
+        let directory = evm_default_artifact_dir("Canvas/../Evil?".to_string()).unwrap();
+        assert!(
+            directory.ends_with("CanvasEvil.evm"),
+            "unsafe characters must be removed from the folder name: {directory}"
+        );
+        let empty = evm_default_artifact_dir(String::new()).unwrap();
+        assert!(
+            empty.ends_with("contract.evm"),
+            "empty names must fall back to contract.evm: {empty}"
         );
     }
 }

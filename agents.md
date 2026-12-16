@@ -679,15 +679,31 @@ signatures never satisfy `--trusted-signers`.
   pragma and notes (no files written); registered in `generate_handler!`.
   `TauriService.evmCompileGraph` invokes it for `EvmPanel.tsx`, opened by the
   toolbar **Solidity** button: displays source/metadata, Copy source, Download
-  `.sol`, clears on graph change, shows refusals in `role="alert"`. Tauri unit
-  tests cover success + `dormancy_oracle` refusal (`cargo test --manifest-path
-  frontend/src-tauri/Cargo.toml`, 2 tests); a live WebView2 CDP smoke test
-  opened the panel, generated source for the default graph and verified
-  rendered pragma/`function main()`/metadata with no alerts.
-  No desktop packaging/build/verify/deployment UI, production EVM
-  deployment/broadcast path or deployment receipt yet; value-bearing
-  non-native routes, typed cross-contract arguments/return values, composite
-  types and `VerifySignature` are refused with reasons.
+  `.sol`, clears on graph change, shows refusals in `role="alert"`.
+  Desktop source-artifact packaging/verification: Tauri `evm_package_graph`
+  (shared helper + `package_evm_artifact`, returns `{artifact_dir,
+  manifest_path, files, manifest}`, refuses non-empty output without modifying
+  it), `evm_verify_artifact` (`verify_evm_artifact` seven-check report), and
+  `evm_default_artifact_dir(contract_name)` (Downloads/`<sanitized-name>.evm`,
+  ASCII alphanumeric/`_`/`-`, empty -> `contract.evm`) are registered.
+  `TauriService.{evmPackageGraph, evmVerifyArtifact, evmDefaultArtifactDir}`
+  back panel **Artifact folder** (prefilled, editable; no native dialog),
+  **Package & verify** (auto-verifies and shows contract/manifest/files/core
+  hash card; failures role=alert) and **Manifest path** + **Verify manifest**
+  controls; graph change resets artifact state. Tauri unit tests (4) cover
+  compile success + `dormancy_oracle` refusal, package→verify round-trip,
+  non-empty output preservation, tampered-source rejection and default-folder
+  sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
+  Live WebView2 CDP smoke test: generated `CanvasMyContract` (509 bytes),
+  prefilled `Downloads/CanvasMyContract.evm`, packaged 4 files, auto-verified
+  "7 checks passed | graph input" with CoreIR hash; after appending 36 bytes to
+  `contract.sol`, Verify manifest showed `contract.sol size mismatch: manifest
+  509 != actual 545` and removed the verified card; test folder cleaned.
+  Desktop ABI/bytecode build (`evm build`/`verify-build`) and deployment UI
+  remain unimplemented, and there is no production EVM deployment/broadcast
+  path or receipt yet; value-bearing non-native routes, typed cross-contract
+  arguments/return values, composite types and `VerifySignature` are refused
+  with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
@@ -714,58 +730,17 @@ signatures never satisfy `--trusted-signers`.
   `graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source`
   checks the shared CLI/desktop helper's graph/CoreIR hashes, source/notes,
   backend refusal and graph-validation errors.
-  `tests/evm_execution_tests.rs` runs compiled bytecode on the local
-  ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs` and compares
-  events, storage slots, revert reasons/atomicity and typestate with the
-  CoreIR interpreter (fixtures, token transfer + insufficient balance, gate
-  guards/transitions/SetState, bounded amount map capacity/updates/free-after-
-  take/zero entries, bounded scalar zero-value entries and updates while full,
-  SHA-256 of UTF-8/empty/non-ASCII text and empty/arbitrary bytes against
-  CoreIR events and known digest vectors, checked u128/i128 add/sub/mul/div/rem
-  values + unsigned/signed overflow/underflow/divide-by-zero abort outcomes,
-  all six comparison flags, eager boolean And/Or/Not, runtime If branches
-  with branch-local events, ContractId/CallerAddress/BlockHeight/Now against
-  explicit EVM block header 12345/1700000000 and deployed address, and role
-  guards: unauthenticated calls fail, deployer admin grantRole/revokeRole and
-  hasRole, granting roles matches CoreIR callers, revoking Minter blocks that
-  handler while Guardian remains, non-admin grant fails without assigning,
-  anyone stays open, role ids match OpenZeppelin RoleGranted hashes, and a full
-  CCL Token executes through role-gated AssetMint: admin grants Minter, mint 100
-  to Alice, transfer 40 Alice→Bob, balance events/storage 60/40/0 (role-guarded
-  balances mapping is slot 1 after inherited AccessControl state), overdraw
-  atomicity, revoke Minter blocks further mint while balances stay 60/40/0,
-  and a CCL Burnable Token executes role-gated AssetBurn: burn 40 leaves 60
-  and emits Burned carrying the unit result, over-burn 100 fails atomically,
-  burning remaining 60 leaves slot-1 balance 0, and revoked Minter blocks
-  further burn, and a CCL Vault executes Payment as msg.value with explicit
-  value-bearing calls, zero-value deposits, value sent to the non-reading
-  payable balance handler, CoreIR with_payment parity, and final text-keyed
-  escrow amount 126 via keccak256(raw_key . slot), and actor guards map to
-  dedicated AccessControl roles: buyer_only fails before grant, deployer grants
-  keccak256("canvas.actor:buyer") to Alice, Alice succeeds matching CoreIR
-  actor binding, Bob fails while CoreIR binding points to Alice, non-admin
-  grant fails without assigning, revoke blocks Alice while anyone stays open,
-  and admin rebinding lets Bob succeed matching CoreIR, and a full CCL Escrow
-  with actor buyer, role Arbiter, payment deposit, typestate Open->Released and
-  native release executes: unauthorized deposit fails, admin grants both roles,
-  Alice deposits 50 wei via payment, over-release 60 fails atomically, arbiter
-  releases 50 to Dave emitting Released("escrow"), `_canvasState` slot 1 becomes
-  1, held["escrow"] slot 2 becomes 0, Dave balance 50, contract balance 0,
-  held_amount query 0, later deposit/release wrong state; source locks write
-  handlers with _canvasNonReentrant, leaves query unlocked and emits
-  `_canvasSendNative(p0, v0);`, and an adversarial callback test: auxiliary
-  ReentrantReceiver receive() attempts reentrant deposit() (must fail, else
-  reverts "reentrancy not blocked"), calls held_amount() (must succeed, else
-  "read-only query blocked") and emits CallbackResult(true,true); payout 10
-  produces Paid(10), nested HeldAmount(40), CallbackResult(true,true); a later
-  deposit 5 succeeds proving lock cleared; held slot0=45, contract balance 45,
-  receiver balance 10, CoreIR outcome sends native 10 Native to receiver, and
-  value-less CCL CallContract route calls: NotifyCaller `send notify to target`
-  calls auxiliary NotifyTarget `notify()` by selector; pings emit nested
-  Notified(1/2/3), repeat_ping emits Pinged(Alice) before Notified(2), EOA
-  recipient succeeds with no logs; CoreIR outcomes queue route notify with
-  address recipient and no asset/amount; source locks handlers, emits
-  `_canvasCallRoute(p0, bytes4(keccak256("notify()")))` and no native helper).
+  `tests/evm_execution_tests.rs` (16 tests) compiles with pinned solc and runs
+  bytecode on the local ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs`,
+  comparing events, storage, revert atomicity/typestate and environment with the
+  CoreIR interpreter: fixtures; token transfer; typestate; bounded amount/scalar
+  maps; SHA-256; checked arithmetic/comparisons/logic/If; environment/header;
+  AccessControl role/actor guards; CCL Token mint/burn, Vault Payment, Escrow
+  payment+actor+role+native release; adversarial reentrancy callback (write
+  blocked, read allowed, lock clears); and value-less `CallContract` route
+  dispatch to an auxiliary `notify()` target (selector, nested events, EOA
+  recipient, CoreIR send parity). See `docs/reference/evm-backend.md` for the
+  detailed scenario inventory.
   The harness decodes ABI bool words properly, sign-extends negative int128
   arguments to 256-bit ABI words, accepts an optional `block` request header
   built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
