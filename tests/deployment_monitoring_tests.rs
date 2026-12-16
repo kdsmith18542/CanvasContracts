@@ -51,7 +51,14 @@ fn deployment_plan_json_matches_real_compile_and_writes_no_receipt() {
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let graph = load_fixture();
     let config = Config::default();
-    let compilation = Compiler::new(&config).unwrap().compile(&graph).unwrap();
+    let compilation = Compiler::new(&config)
+        .unwrap()
+        .compile_with_coreir(&graph)
+        .unwrap();
+    assert_eq!(
+        compilation.metadata.get("backend").map(String::as_str),
+        Some("coreir")
+    );
 
     assert_eq!(plan["schema_version"], "canvas.deployment-plan.v1");
     assert_eq!(plan["name"], "ci-plan");
@@ -145,7 +152,14 @@ fn monitor_profile_reports_real_compile_profile() {
     let profile: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let graph = load_fixture();
     let config = Config::default();
-    let compilation = Compiler::new(&config).unwrap().compile(&graph).unwrap();
+    let compilation = Compiler::new(&config)
+        .unwrap()
+        .compile_with_coreir(&graph)
+        .unwrap();
+    assert_eq!(
+        compilation.metadata.get("backend").map(String::as_str),
+        Some("coreir")
+    );
 
     assert_eq!(profile["operation"], "compile_contract");
     assert!(profile["duration_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
@@ -162,6 +176,11 @@ fn monitor_profile_reports_real_compile_profile() {
     assert_eq!(
         profile["metadata"]["gas_estimate"],
         compilation.gas_estimate.to_string()
+    );
+    assert_eq!(profile["metadata"]["backend"], "coreir");
+    assert_eq!(
+        profile["metadata"]["core_ir_hash"],
+        compilation.metadata.get("core_ir_hash").unwrap().as_str()
     );
 }
 

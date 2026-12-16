@@ -1953,6 +1953,37 @@ are item 6 (live deploy receipt), the rest of the language core and items 8–10
       13 ignored**), `cargo fmt --all -- --check`, strict root clippy,
       `cargo check --manifest-path fuzz/Cargo.toml`, and Lean `lake build`.
 
+89. **Unified CoreIR-first compiler across deployment and desktop compile
+    surfaces** - done:
+    - Switched `build_deployment_plan`/`DeploymentManager::compile_graph`/
+      blue-green and canary deployment manager compilation, CLI `monitor
+      profile`, Tauri `compile_contract` and `monitor_compile_profile`, and
+      `sdk` graph compilation from the legacy-only `Compiler::compile` to
+      `Compiler::compile_with_coreir`. These now all use the same CoreIR-first
+      backend selection as CLI `compile`, artifact build and staged rollouts:
+      lowerable graphs use the CoreIR WASM back end and fail closed on a
+      back-end refusal; legacy is only the fallback for non-lowerable graphs.
+    - Added `backend` + `core_ir_hash` to measured profile metadata when
+      present, so `monitor profile` reports which compiler pipeline produced
+      the measured WASM. Tauri compile response comment corrected to
+      hex-encoded (matching the existing `hex::encode` output).
+    - Updated `tests/deployment_monitoring_tests.rs` to compare plan/profile
+      output against `compile_with_coreir` and assert the fixture reports
+      `backend = "coreir"` plus its CoreIR hash; deployment manager unit tests
+      compare against unified output as well.
+    - Updated `docs/reference/cli.md` and `agents.md`. Remaining plan gaps:
+      full external SMT/nonlinear/bit-vector solving, ChronoNode/network
+      Resurgence and dynamic `DecodeProof` lowering (BaaLS host functions still
+      absent), generic cloud/IaC rollout backends, and live-node rollout
+      receipt verification.
+    - Verified: `cargo test --lib deployment::` (12 passed),
+      `cargo test --test deployment_monitoring_tests --test
+      compiler_coreir_tests` (6 passed), Tauri `cargo fmt --check`, `cargo
+      check` and strict clippy, full `CANVAS_REQUIRE_LEAN=1 cargo test --jobs 2`
+      (**521 passed, 0 failed, 13 ignored**), `cargo fmt --all -- --check`,
+      strict root clippy, `cargo check --manifest-path fuzz/Cargo.toml`, and
+      Lean `lake build`.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

@@ -144,7 +144,7 @@ struct CompileRequest {
 struct CompileResponse {
     success: bool,
     wasm_size: usize,
-    wasm_bytes: String, // base64-encoded
+    wasm_bytes: String, // hex-encoded
     gas_estimate: u64,
     error: Option<String>,
 }
@@ -157,7 +157,7 @@ async fn compile_contract(
     let compiler = lock_compiler(&state)?;
     let compiler = compiler.as_ref().ok_or("Compiler not initialized")?;
 
-    match compiler.compile(&request.graph) {
+    match compiler.compile_with_coreir(&request.graph) {
         Ok(result) => {
             let wasm_bytes_hex = hex::encode(&result.wasm_bytes);
             Ok(CompileResponse {
@@ -574,17 +574,29 @@ async fn monitor_compile_profile(
     let config = Config::default();
     let profiler = PerformanceProfiler::new(&config);
     let handle = profiler.start_profile("compile_contract");
-    let (gas_estimate, wasm_bytes) = {
+    let (gas_estimate, wasm_bytes, compiler_metadata) = {
         let compiler = lock_compiler(&state)?;
         let compiler = compiler.as_ref().ok_or("Compiler not initialized")?;
-        let compilation = compiler.compile(&graph).map_err(|e| e.to_string())?;
-        (compilation.gas_estimate, compilation.wasm_bytes)
+        let compilation = compiler
+            .compile_with_coreir(&graph)
+            .map_err(|e| e.to_string())?;
+        (
+            compilation.gas_estimate,
+            compilation.wasm_bytes,
+            compilation.metadata,
+        )
     };
     let mut metadata = std::collections::HashMap::new();
     metadata.insert("graph_name".to_string(), graph.name.clone());
     metadata.insert("wasm_size_bytes".to_string(), wasm_bytes.len().to_string());
     metadata.insert("wasm_hash".to_string(), hash_bytes_prefixed(&wasm_bytes));
     metadata.insert("gas_estimate".to_string(), gas_estimate.to_string());
+    if let Some(backend) = compiler_metadata.get("backend") {
+        metadata.insert("backend".to_string(), backend.clone());
+    }
+    if let Some(core_ir_hash) = compiler_metadata.get("core_ir_hash") {
+        metadata.insert("core_ir_hash".to_string(), core_ir_hash.clone());
+    }
     handle
         .finish(gas_estimate, metadata)
         .map_err(|e| e.to_string())?;

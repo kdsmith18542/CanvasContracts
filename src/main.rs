@@ -1424,7 +1424,7 @@ fn monitor_profile(input: &str, json: bool, config_manager: &ConfigManager) -> C
     let compiler = Compiler::new(config)?;
     let profiler = PerformanceProfiler::new(config);
     let handle = profiler.start_profile("compile_contract");
-    let compilation = compiler.compile(&graph)?;
+    let compilation = compiler.compile_with_coreir(&graph)?;
     let wasm_hash = hash_bytes_prefixed(&compilation.wasm_bytes);
     let mut metadata = std::collections::HashMap::new();
     metadata.insert("graph_name".to_string(), graph.name.clone());
@@ -1437,6 +1437,12 @@ fn monitor_profile(input: &str, json: bool, config_manager: &ConfigManager) -> C
         "gas_estimate".to_string(),
         compilation.gas_estimate.to_string(),
     );
+    if let Some(backend) = compilation.metadata.get("backend") {
+        metadata.insert("backend".to_string(), backend.clone());
+    }
+    if let Some(core_ir_hash) = compilation.metadata.get("core_ir_hash") {
+        metadata.insert("core_ir_hash".to_string(), core_ir_hash.clone());
+    }
     handle.finish(compilation.gas_estimate, metadata)?;
     let profiles = profiler.get_profiles();
     let profile = profiles

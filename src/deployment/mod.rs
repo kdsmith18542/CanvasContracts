@@ -280,7 +280,7 @@ pub fn build_deployment_plan(
     let mut optimizer = PerformanceOptimizer::new(config);
     let optimization_results = optimizer.optimize(graph)?;
     let compiler = Compiler::new(config)?;
-    let compilation = compiler.compile(graph)?;
+    let compilation = compiler.compile_with_coreir(graph)?;
     Ok(DeploymentPlan {
         schema_version: "canvas.deployment-plan.v1".to_string(),
         name: name.to_string(),
@@ -702,7 +702,7 @@ impl DeploymentManager {
     /// Compile graph to WASM
     fn compile_graph(&self, graph: &VisualGraph) -> CanvasResult<Vec<u8>> {
         let compiler = Compiler::new(&self.config)?;
-        let compilation = compiler.compile(graph)?;
+        let compilation = compiler.compile_with_coreir(graph)?;
         Ok(compilation.wasm_bytes)
     }
 
@@ -898,7 +898,7 @@ impl BlueGreenDeploymentManager {
         config: DeploymentConfig,
     ) -> CanvasResult<DeploymentInfo> {
         let compiler = Compiler::new(&self.config)?;
-        let result = compiler.compile(graph)?;
+        let result = compiler.compile_with_coreir(graph)?;
         Ok(DeploymentInfo {
             id: format!("{}-{}", id, environment),
             name: format!("{} {}", id, environment.to_uppercase()),
@@ -943,7 +943,9 @@ impl CanaryDeploymentManager {
         let mut canary_wasm = stable_deployment.wasm_bytes.clone();
         if canary_wasm.is_empty() {
             let compiler = Compiler::new(&self.config)?;
-            canary_wasm = compiler.compile(&stable_deployment.graph)?.wasm_bytes;
+            canary_wasm = compiler
+                .compile_with_coreir(&stable_deployment.graph)?
+                .wasm_bytes;
         }
 
         let deployment = CanaryDeployment {
@@ -1384,7 +1386,10 @@ mod tests {
         let graph = VisualGraph::new("plan-test");
         let deployment_config = DeploymentConfig::for_replicas(2, 1, 4);
         let plan = build_deployment_plan(&config, "plan-test", &graph, &deployment_config).unwrap();
-        let expected = Compiler::new(&config).unwrap().compile(&graph).unwrap();
+        let expected = Compiler::new(&config)
+            .unwrap()
+            .compile_with_coreir(&graph)
+            .unwrap();
         assert_eq!(plan.schema_version, "canvas.deployment-plan.v1");
         assert_eq!(plan.name, "plan-test");
         assert_eq!(plan.graph_name, "plan-test");

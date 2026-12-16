@@ -428,7 +428,7 @@ impl CanvasSdk {
 
     /// Compile a graph to WASM
     pub fn compile_graph(&self, graph: &VisualGraph) -> CanvasResult<Vec<u8>> {
-        let result = self.compiler.compile(graph)?;
+        let result = self.compiler.compile_with_coreir(graph)?;
         Ok(result.wasm_bytes)
     }
 

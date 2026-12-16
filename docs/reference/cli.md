@@ -703,11 +703,14 @@ See [Signed release manifests and fuzzing](releases.md).
 
 ### `deployment plan`
 
-Validate deployment scaling bounds, compile the graph with the real compiler,
-and emit a local `canvas.deployment-plan.v1` plan (name, replica bounds, graph
+Validate deployment scaling bounds, compile the graph through the unified
+CoreIR-first compiler (`compile_with_coreir`: CoreIR back end for lowerable
+graphs, legacy fallback only for non-lowerable graphs), and emit a local
+`canvas.deployment-plan.v1` plan (name, replica bounds, graph
 counts, WASM size/SHA-256, gas estimate, applicable optimization passes). This
-command does not write a manifest or deployment receipt and does not claim a
-chain deployment.
+plan therefore reports the same compiled WASM hash/size and gas estimate used
+by rollout deployment. The command does not write a manifest or deployment
+receipt and does not claim a chain deployment.
 
 ```bash
 canvas-contracts deployment plan --input <FILE> [--name <NAME>] \
@@ -784,7 +787,9 @@ loadable.
 
 Compile a graph under the monitoring module's `PerformanceProfiler` and report
 measured duration, memory delta, CPU delta, gas estimate and compile metadata
-(`wasm_hash`, `wasm_size_bytes`, `graph_name`).
+(`wasm_hash`, `wasm_size_bytes`, `graph_name`, `backend`, plus `core_ir_hash`
+when the CoreIR back end was used). Profiling uses the same unified
+`compile_with_coreir` pipeline as CLI `compile` and rollout deployment.
 
 ```bash
 canvas-contracts monitor profile --input <FILE> [--json]

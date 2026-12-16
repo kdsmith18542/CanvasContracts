@@ -559,7 +559,10 @@ signatures never satisfy `--trusted-signers`.
   reports hashes/imports/exports/size/`lean_checked`; back-end refusals fail
   without writing WASM.
 - **Compiler CLI backend**: `Compiler::compile_with_coreir` (used by CLI
-  `compile`) lowers the graph with `graph_lowering::lower_graph` and compiles
+  `compile`, `monitor profile`, `deployment plan`, staged rollout deployment,
+  the Tauri `compile_contract`/`monitor_compile_profile` commands, deployment
+  managers and `sdk` graph compilation) lowers the graph with
+  `graph_lowering::lower_graph` and compiles
   with `core::wasm_backend::compile_core_contract` when lowerable, recording
   `metadata.backend = "coreir"` + `core_ir_hash`; non-lowerable graphs fall back
   to legacy `Compiler::compile` (`backend = "legacy"`). Lowerable graphs the
