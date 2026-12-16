@@ -5,6 +5,8 @@
 ```bash
 canvas-contracts evm compile --input storage_rw.json --out StorageRW.sol --json
 canvas-contracts evm compile --input contract.ccl --ccl --out Contract.sol
+canvas-contracts evm package --input storage_rw.json --out dist/StorageRW.evm --json
+canvas-contracts evm verify --manifest dist/StorageRW.evm/canvas.evm-artifact.json --json
 ```
 
 Graph input is lowered with `graph_lowering::lower_graph` first; `--ccl` parses
@@ -30,10 +32,11 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 `@openzeppelin/contracts/access/AccessControl.sol` import to be available.
 
 This is a prototype, not yet a production deployment target. It is available
-through the library API and the `evm compile` CLI command, but there is no
-artifact bundle emission, Tauri command, network deployment path,
-OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
-local EVM execution harness is a test oracle only.
+through the library API and the `evm compile`/`evm package`/`evm verify` CLI
+commands. `evm package` emits a verifiable source artifact (see below), but
+there is no Tauri command, network deployment path, solc bytecode/ABI
+generation pipeline, OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or
+production EVM node. The local EVM execution harness is a test oracle only.
 
 ## Supported CoreIR subset
 
@@ -174,6 +177,53 @@ mapping) occupies slot 0 before generated fields; for example, the CCL Token
 execution test's `balances` map is at slot 1. Treat raw slot numbers as a
 prototype detail; this is not yet an upgrade-safe storage layout.
 
+## Artifact packaging and verification
+
+`evm package --input <graph.json|file.ccl> --out <DIR> [--ccl] [--json]` uses
+the same graph validation/CCL lowering and Solidity generation as `evm compile`
+and writes a source artifact into a directory that must not exist or must be
+empty:
+
+- `contract.sol` - generated Solidity source;
+- `core.json` - lossless `CoreContract` JSON used for deterministic
+  regeneration during verification;
+- `core.cbor` - canonical CoreIR CBOR bound by `core_ir_hash`;
+- `canvas.evm-artifact.json` - `canvas.evm-artifact.v1` manifest with
+  `backend_schema`, `input_kind`, contract/contract_name/handlers,
+  `solidity_pragma`, fixed file names, byte sizes and `sha256:` hashes for
+  source/core.json/core.cbor, `core_ir_hash`, recorded `graph_hash` /
+  `ccl_text_hash`, lowering notes and deterministic artifact notes. The notes
+  state that this prototype artifact does not contain solc bytecode, ABI
+  metadata or deployment receipts, and that AccessControl output requires
+  pinned solc 0.8.30 plus `@openzeppelin/contracts@5.6.1`.
+
+`--json` emits `canvas.evm-package-report.v1` with the artifact schema, file
+list, manifest path, contract/handler metadata, hashes and notes. A refused
+package does not create the output directory; an existing non-empty directory
+is refused rather than overwritten.
+
+`evm verify --manifest <DIR>/canvas.evm-artifact.json [--json]` recomputes:
+
+- manifest schema/backend/pragma and fixed artifact file names;
+- input_kind/provenance-hash shape consistency;
+- sizes and SHA-256 of `contract.sol`, `core.json` and `core.cbor`;
+- parsing `core.json` as a `CoreContract` and matching manifest contract/
+  handler metadata;
+- canonical `core.cbor` bytes and `core_ir_hash` from `core.json`;
+- deterministic Solidity regeneration from `core.json`, which must equal
+  `contract.sol` byte-for-byte (and match backend schema/contract name).
+
+Success emits `canvas.evm-artifact-verify.v1` with `verified: true` and seven
+`checks` (plain mode prints the verified contract and hashes). Tampering with
+source, `core.json`, `core.cbor`, manifest file names or contract metadata
+fails non-zero. The artifact is unsigned and proves internal source/CoreIR
+consistency, not publisher authenticity. Original graph/CCL input is not
+bundled: `graph_hash` and `ccl_text_hash` are recorded provenance metadata
+whose shape is checked, not recomputed; re-run `evm package` on the original
+input to compare. Rust API: `evm::{package_evm_artifact, prepare_evm_artifact,
+write_evm_artifact, verify_evm_artifact, read_evm_artifact_manifest}` with
+`EVM_ARTIFACT_*` constants and manifest/report types.
+
 ## Verification
 
 `tests/evm_backend_tests.rs` (10 tests) generates Solidity for the lowered
@@ -205,10 +255,13 @@ unmodified contracts without sends, and refusal of non-native routes,
 value-less native messages, non-`Native` assets, text recipients and missing
 `Native` declaration.
 
-`tests/evm_cli_tests.rs` runs the `evm compile` command for the graph fixture
+`tests/evm_cli_tests.rs` (5 tests) runs the `evm compile` command for the graph fixture
 (JSON report, hashes, output file), a CCL asset transfer with `--ccl` (generated
 amount-map take/publish Solidity), and a refusal case proving no output is
-written for an unsupported contract.
+written for an unsupported contract. It also packages graph and CCL artifacts,
+asserts manifest/report fields and CCL AccessControl import, verifies both
+bundles, refuses a non-empty output directory, and rejects tampered source,
+`core.json`, `core.cbor`, manifest file names and `contract_name`.
 
 `tests/evm_execution_tests.rs` (15 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
@@ -337,9 +390,9 @@ to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
 Remaining EVM work is substantial: artifact/Tauri integration and a production
-deployment path, `CallContract` and non-native/typed message dispatch,
-signature parity, broader edge-case execution vectors (including richer unit
-usage),
+deployment path, Tauri integration, solc bytecode/ABI packaging beyond source
+artifacts, `CallContract` and non-native/typed message dispatch, signature
+parity, broader edge-case execution vectors (including richer unit usage),
 OpenZeppelin and upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).

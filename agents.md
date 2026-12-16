@@ -633,9 +633,22 @@ signatures never satisfy `--trusted-signers`.
   `canvas-contracts evm compile --input <graph.json|file.ccl> --out <file.sol>
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
-  output). No artifact/Tauri integration or production EVM deployment node
-  yet; `CallContract`/non-native sends, composite types, `VerifySignature`
-  are refused with reasons.
+  output). `src/evm/artifact.rs` adds `canvas.evm-artifact.v1` packaging:
+  `evm package --input ... --out <DIR> [--ccl] [--json]` writes `contract.sol`,
+  lossless `core.json`, canonical `core.cbor` and `canvas.evm-artifact.json`
+  into a non-existent/empty directory (report
+  `canvas.evm-package-report.v1`), and `evm verify --manifest <FILE> [--json]`
+  recomputes fixed file names, sizes/hashes, parses `core.json` as
+  `CoreContract`, checks canonical CoreIR bytes/`core_ir_hash`, contract/
+  handlers, and byte-for-byte Solidity regeneration from `core.json` (report
+  `canvas.evm-artifact-verify.v1`, seven checks). Recorded graph/CCL provenance
+  hashes are shape-checked only because original input is not bundled; the
+  artifact is unsigned and contains no solc bytecode/ABI or deployment
+  receipts. Library API: `evm::{package_evm_artifact, prepare_evm_artifact,
+  write_evm_artifact, verify_evm_artifact, read_evm_artifact_manifest}`.
+  No Tauri, production EVM deployment node or solc bytecode/ABI packaging
+  pipeline yet; `CallContract`/non-native sends, composite types,
+  `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
@@ -712,7 +725,11 @@ signatures never satisfy `--trusted-signers`.
   `balanceReads`/`balances` plus `contractBalance`, deploys one optional
   `auxSource` contract from a separate funded account with `$aux` placeholders
   in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
-  events, and is a test oracle only. See
+  events, and is a test oracle only.
+  `tests/evm_cli_tests.rs` (5 tests) covers `evm compile` graph/CCL reports and
+  refusal, `evm package` graph+CCL artifact manifests/reports and verification,
+  non-empty output refusal, and tamper rejection for source, `core.json`,
+  `core.cbor`, manifest file names and `contract_name`. See
   `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)

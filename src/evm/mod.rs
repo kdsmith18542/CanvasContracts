@@ -14,6 +14,15 @@ use crate::core::{
 use crate::error::{CanvasError, CanvasResult};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod artifact;
+pub use artifact::{
+    package_evm_artifact, prepare_evm_artifact, read_evm_artifact_manifest, verify_evm_artifact,
+    write_evm_artifact, EvmArtifactInput, EvmArtifactManifest, EvmArtifactVerifyReport,
+    PreparedEvmArtifact, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
+    EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_NOTES, EVM_ARTIFACT_SCHEMA, EVM_ARTIFACT_SOURCE_FILE,
+    EVM_ARTIFACT_VERIFY_SCHEMA,
+};
+
 /// Schema identifier recorded by callers that emit EVM backend results.
 pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
 /// Pinned Solidity language/compiler compatibility for generated source.

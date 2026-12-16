@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use log::{error, info, warn};
+use std::path::Path;
 
 use canvas_contracts::{
     abi::{
@@ -37,7 +38,11 @@ use canvas_contracts::{
         RolloutReceipt, RolloutSlot, RolloutState, StagedRollout,
     },
     error::{CanvasError, CanvasResult},
-    evm::{compile_core_to_solidity, EVM_BACKEND_SCHEMA, SOLIDITY_PRAGMA},
+    evm::{
+        compile_core_to_solidity, package_evm_artifact, verify_evm_artifact, EvmArtifactInput,
+        EvmCompilation, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA,
+        SOLIDITY_PRAGMA,
+    },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
     node_packs::{resolve_lock_for_graph, NodePackManifest, NodePackRegistry},
@@ -252,6 +257,30 @@ enum EvmCommands {
         #[arg(long, default_value_t = false)]
         ccl: bool,
         /// Emit a JSON report (hashes, contract name, source size) on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Package Solidity source and canonical CoreIR into a verifiable artifact directory
+    Package {
+        /// Input file: canvas graph JSON by default, or CCL text with --ccl
+        #[arg(short, long)]
+        input: String,
+        /// Output artifact directory (must not exist or be empty)
+        #[arg(short, long)]
+        out: String,
+        /// Interpret the input as CCL text instead of a graph JSON file
+        #[arg(long, default_value_t = false)]
+        ccl: bool,
+        /// Emit a JSON packaging report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify an EVM artifact manifest by recomputing files, CoreIR bytes and Solidity source
+    Verify {
+        /// Path to canvas.evm-artifact.json inside the artifact directory
+        #[arg(short, long)]
+        manifest: String,
+        /// Emit a `canvas.evm-artifact-verify.v1` JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -985,6 +1014,13 @@ fn main() -> CanvasResult<()> {
                 ccl,
                 json,
             } => evm_compile(input, out, *ccl, *json, &config_manager)?,
+            EvmCommands::Package {
+                input,
+                out,
+                ccl,
+                json,
+            } => evm_package(input, out, *ccl, *json, &config_manager)?,
+            EvmCommands::Verify { manifest, json } => evm_verify(manifest, *json)?,
         },
 
         Some(Commands::Release { action }) => match action {
@@ -1239,13 +1275,20 @@ fn ccl_compile(
     Ok(())
 }
 
-fn evm_compile(
+struct ResolvedEvmInput {
+    core: CoreContract,
+    compiled: EvmCompilation,
+    input_kind: &'static str,
+    graph_hash: Option<String>,
+    ccl_text_hash: Option<String>,
+    notes: Vec<String>,
+}
+
+fn resolve_evm_input(
     input: &str,
-    out: &str,
     ccl: bool,
-    json: bool,
     config_manager: &ConfigManager,
-) -> CanvasResult<()> {
+) -> CanvasResult<ResolvedEvmInput> {
     let content = std::fs::read_to_string(input).map_err(CanvasError::Io)?;
     let mut graph_hash: Option<String> = None;
     let mut notes: Vec<String> = Vec::new();
@@ -1275,10 +1318,30 @@ fn evm_compile(
         notes = lowered.notes;
         lowered.contract
     };
+    let compiled = compile_core_to_solidity(&core)?;
+    Ok(ResolvedEvmInput {
+        core,
+        compiled,
+        input_kind: if ccl { "ccl" } else { "graph" },
+        graph_hash,
+        ccl_text_hash,
+        notes,
+    })
+}
+
+fn evm_compile(
+    input: &str,
+    out: &str,
+    ccl: bool,
+    json: bool,
+    config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let resolved = resolve_evm_input(input, ccl, config_manager)?;
+    let core = resolved.core;
+    let compiled = resolved.compiled;
     let core_ir_hash = core
         .core_ir_hash()
         .map_err(|error| CanvasError::Validation(format!("CoreIR hashing failed: {error}")))?;
-    let compiled = compile_core_to_solidity(&core)?;
     let solidity_hash = hash_bytes_prefixed(compiled.source.as_bytes());
     std::fs::write(out, &compiled.source).map_err(CanvasError::Io)?;
     if json {
@@ -1299,9 +1362,9 @@ fn evm_compile(
             "solidity_size_bytes": compiled.source.len(),
             "solidity_sha256": solidity_hash,
             "core_ir_hash": core_ir_hash,
-            "graph_hash": graph_hash,
-            "ccl_text_hash": ccl_text_hash,
-            "lowering_notes": notes,
+            "graph_hash": resolved.graph_hash,
+            "ccl_text_hash": resolved.ccl_text_hash,
+            "lowering_notes": resolved.notes,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1312,6 +1375,95 @@ fn evm_compile(
         info!("CoreIR hash: {}", core_ir_hash);
         info!("Solidity hash: {}", solidity_hash);
         info!("Solidity size: {} bytes", compiled.source.len());
+    }
+    Ok(())
+}
+
+fn evm_package(
+    input: &str,
+    out: &str,
+    ccl: bool,
+    json: bool,
+    config_manager: &ConfigManager,
+) -> CanvasResult<()> {
+    let resolved = resolve_evm_input(input, ccl, config_manager)?;
+    let artifact_input = EvmArtifactInput {
+        input_kind: resolved.input_kind.to_string(),
+        core: resolved.core,
+        compiled: resolved.compiled,
+        graph_hash: resolved.graph_hash,
+        ccl_text_hash: resolved.ccl_text_hash,
+        lowering_notes: resolved.notes,
+    };
+    let (manifest, manifest_path) = package_evm_artifact(Path::new(out), &artifact_input)?;
+    if json {
+        let report = serde_json::json!({
+            "schema": "canvas.evm-package-report.v1",
+            "artifact_schema": EVM_ARTIFACT_SCHEMA,
+            "input_kind": manifest.input_kind,
+            "contract": manifest.contract,
+            "contract_name": manifest.contract_name,
+            "handlers": manifest.handlers,
+            "solidity_pragma": manifest.solidity_pragma,
+            "artifact_dir": out,
+            "manifest_path": manifest_path.display().to_string(),
+            "files": [
+                manifest.source_file,
+                manifest.core_json_file,
+                manifest.core_ir_file,
+                EVM_ARTIFACT_MANIFEST_FILE,
+            ],
+            "source_size_bytes": manifest.source_size_bytes,
+            "source_sha256": manifest.source_sha256,
+            "core_json_size_bytes": manifest.core_json_size_bytes,
+            "core_json_sha256": manifest.core_json_sha256,
+            "core_ir_size_bytes": manifest.core_ir_size_bytes,
+            "core_ir_sha256": manifest.core_ir_sha256,
+            "core_ir_hash": manifest.core_ir_hash,
+            "graph_hash": manifest.graph_hash,
+            "ccl_text_hash": manifest.ccl_text_hash,
+            "lowering_notes": manifest.lowering_notes,
+            "notes": manifest.notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!(
+            "Packaged EVM artifact '{}' into {} ({})",
+            manifest.contract_name,
+            out,
+            manifest_path.display()
+        );
+        info!("CoreIR hash: {}", manifest.core_ir_hash);
+        info!("Solidity hash: {}", manifest.source_sha256);
+        info!(
+            "Files: {} ({} bytes), {} ({} bytes), {} ({} bytes), {}",
+            manifest.source_file,
+            manifest.source_size_bytes,
+            manifest.core_json_file,
+            manifest.core_json_size_bytes,
+            manifest.core_ir_file,
+            manifest.core_ir_size_bytes,
+            EVM_ARTIFACT_MANIFEST_FILE
+        );
+    }
+    Ok(())
+}
+
+fn evm_verify(manifest: &str, json: bool) -> CanvasResult<()> {
+    let report = verify_evm_artifact(Path::new(manifest))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!(
+            "Verified EVM artifact '{}' ({})",
+            report.contract_name, report.contract
+        );
+        info!("CoreIR hash: {}", report.core_ir_hash);
+        info!("Solidity hash: {}", report.source_sha256);
+        info!(
+            "Source file: {} ({} bytes)",
+            report.source_file, report.source_size_bytes
+        );
     }
     Ok(())
 }

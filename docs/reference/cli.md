@@ -658,6 +658,52 @@ canvas-contracts evm compile --input contract.ccl --ccl --out Contract.sol
 | `--ccl` | Interpret the input as CCL text instead of graph JSON |
 | `--json` | Emit a `canvas.evm-compile-report.v1` JSON report on stdout |
 
+### `evm package`
+
+Lower and compile like `evm compile`, then write a verifiable source artifact
+into a non-existent or empty directory: `contract.sol`, `core.json`, canonical
+`core.cbor`, and `canvas.evm-artifact.json` (`canvas.evm-artifact.v1`).
+`--json` emits `canvas.evm-package-report.v1` with file names, hashes,
+contract/handler metadata, manifest path and notes. A refused package does not
+create the directory; a non-empty output directory is refused. The artifact
+contains prototype source and CoreIR, not solc bytecode, ABI metadata or
+deployment receipts; AccessControl output needs solc 0.8.30 and
+`@openzeppelin/contracts@5.6.1`.
+
+```bash
+canvas-contracts evm package --input tests/fixtures/storage_rw.json --out dist/StorageRW.evm --json
+canvas-contracts evm package --input contract.ccl --ccl --out dist/Contract.evm
+```
+
+| Option | Description |
+|--------|-------------|
+| `-i, --input <FILE>` | Input graph JSON, or CCL text when `--ccl` is given |
+| `-o, --out <DIR>` | Output artifact directory (must not exist or be empty) |
+| `--ccl` | Interpret the input as CCL text instead of graph JSON |
+| `--json` | Emit a `canvas.evm-package-report.v1` JSON report on stdout |
+
+### `evm verify`
+
+Verify an EVM source artifact manifest. The command checks fixed file names,
+sizes and SHA-256 hashes of `contract.sol`/`core.json`/`core.cbor`, parses
+`core.json` as `CoreContract`, compares contract/handler metadata, recomputes
+canonical CoreIR bytes and `core_ir_hash`, and regenerates Solidity from
+`core.json` to require byte-for-byte equality with `contract.sol`. `--json`
+emits `canvas.evm-artifact-verify.v1` with `verified: true` and seven checks.
+Recorded `graph_hash`/`ccl_text_hash` are shape-checked provenance metadata;
+the original graph/CCL input is not bundled, so re-run `evm package` to compare
+it. The artifact is unsigned (internal consistency, not publisher trust).
+Verification failures exit non-zero.
+
+```bash
+canvas-contracts evm verify --manifest dist/StorageRW.evm/canvas.evm-artifact.json --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Artifact manifest (`canvas.evm-artifact.json`) path |
+| `--json` | Emit a `canvas.evm-artifact-verify.v1` JSON report on stdout |
+
 ### `release manifest`
 
 Create a `canvas.release.v1` manifest listing release files under the
