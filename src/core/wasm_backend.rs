@@ -83,6 +83,19 @@ const HOST_OUT: u32 = 0x100;
 /// bincode `Vec<Vec<u8>>` with no elements: the argument list of a send.
 const SEND_NO_ARGS: [u8; 8] = [0; 8];
 const SEND_BAD_RECIPIENT: &str = "send recipient is not a 32-byte BaaLS contract id";
+const SEND_BAD_PAYEE: &str = "payment recipient is not a 32-byte BaaLS wallet key";
+const SEND_AMOUNT_TOO_LARGE: &str = "send amount exceeds the BaaLS value range";
+/// The asset a BaaLS chain moves natively; contract-declared assets live in
+/// contract storage and have no host transfer.
+const NATIVE_ASSET: &str = "Native";
+/// Route of a plain payment (the graph's TransferValue node): the recipient is
+/// a wallet, paid with `baals_transfer_value` instead of a contract call.
+const NATIVE_ROUTE: &str = "native";
+
+/// Whether a send is a plain native payment to a wallet.
+fn is_native_payment(send: &SendMessage) -> bool {
+    send.route == NATIVE_ROUTE && send.value.is_some()
+}
 
 fn send_failed_reason(route: &str) -> String {
     format!("send `{route}` failed")
@@ -282,6 +295,7 @@ enum HostFn {
     HashSha256,
     VerifySignature,
     CallContract,
+    TransferValue,
 }
 
 impl HostFn {
@@ -299,6 +313,7 @@ impl HostFn {
             HostFn::HashSha256 => "baals_hash_sha256",
             HostFn::VerifySignature => "baals_verify_signature",
             HostFn::CallContract => "baals_call_contract",
+            HostFn::TransferValue => "baals_transfer_value",
         }
     }
 
@@ -316,6 +331,7 @@ impl HostFn {
             HostFn::HashSha256 => "$hash_sha256",
             HostFn::VerifySignature => "$verify_signature",
             HostFn::CallContract => "$call_contract",
+            HostFn::TransferValue => "$transfer_value",
         }
     }
 
@@ -335,6 +351,8 @@ impl HostFn {
             HostFn::VerifySignature => "(param i32 i32 i32 i32 i32 i32) (result i32)",
             // callee_ptr, callee_len, method_ptr, method_len, args_ptr, args_len, value
             HostFn::CallContract => "(param i32 i32 i32 i32 i32 i32 i64) (result i32)",
+            // recipient_ptr, recipient_len, amount
+            HostFn::TransferValue => "(param i32 i32 i64) (result i32)",
         }
     }
 }
@@ -380,11 +398,13 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
             );
         }
         for send in &handler.sends {
-            if send.value.is_some() {
-                return Err(format!(
-                    "CoreIR WASM back end does not support sends that carry value (handler `{}`, route `{}`): BaaLS `baals_call_contract` ignores its value argument and baals-wasm-v1 has no value-transfer host function",
-                    handler.name, send.route
-                ));
+            if let Some(value) = &send.value {
+                if value.asset != NATIVE_ASSET {
+                    return Err(format!(
+                        "CoreIR WASM back end can only send the chain's `{NATIVE_ASSET}` asset (handler `{}`, route `{}` sends `{}`): assets a contract declares live in its storage and BaaLS has no host transfer for them",
+                        handler.name, send.route, value.asset
+                    ));
+                }
             }
             if send.route.is_empty() || send.route.len() > 256 {
                 return Err(format!(
@@ -711,14 +731,23 @@ impl<'a> Backend<'a> {
                 self.scan_operand(&send.recipient)?;
                 if !self.sends_used {
                     self.sends_used = true;
-                    self.hosts.insert(HostFn::CallContract);
                     self.hosts.insert(HostFn::Revert);
                     self.callee_buf = self.alloc_static(32, 8)?;
+                }
+                if let Some(value) = &send.value {
+                    self.scan_operand(&value.amount)?;
+                    self.intern_blob(SEND_AMOUNT_TOO_LARGE.as_bytes())?;
+                }
+                if is_native_payment(send) {
+                    self.hosts.insert(HostFn::TransferValue);
+                    self.intern_blob(SEND_BAD_PAYEE.as_bytes())?;
+                } else {
+                    self.hosts.insert(HostFn::CallContract);
                     // bincode `Vec<Vec<u8>>` with no arguments.
                     self.intern_blob(&SEND_NO_ARGS)?;
                     self.intern_blob(SEND_BAD_RECIPIENT.as_bytes())?;
+                    self.intern_blob(send.route.as_bytes())?;
                 }
-                self.intern_blob(send.route.as_bytes())?;
                 self.intern_blob(send_failed_reason(&send.route).as_bytes())?;
             }
         }
@@ -1187,26 +1216,63 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
-    /// Emits one value-less send as `env.baals_call_contract`: the recipient
-    /// must be a text/address value holding a 64-hex-digit (optionally
-    /// `0x`-prefixed) BaaLS contract id, and the route is the callee method.
+    /// Emits one send. The recipient must be a text/address value holding 64
+    /// hex digits (optionally `0x`-prefixed). A `native` payment pays that
+    /// wallet key with `env.baals_transfer_value` (a zero amount sends
+    /// nothing); any other send calls the route on that contract with
+    /// `env.baals_call_contract`, carrying the amount as native value. The
+    /// amount must be a uint within BaaLS's non-negative i64 range.
     fn emit_send(&self, out: &mut String, send: &SendMessage) -> Result<(), String> {
         let addr = self.operand_addr(&send.recipient)?;
         let callee = self.callee_buf;
-        let bad_ptr = self.blob_ptr(SEND_BAD_RECIPIENT.as_bytes());
-        let bad_len = SEND_BAD_RECIPIENT.len();
-        let route_ptr = self.blob_ptr(send.route.as_bytes());
-        let route_len = send.route.len();
-        let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
-        let args_len = SEND_NO_ARGS.len();
+        let payment = is_native_payment(send);
+        let bad = if payment {
+            SEND_BAD_PAYEE
+        } else {
+            SEND_BAD_RECIPIENT
+        };
+        let bad_ptr = self.blob_ptr(bad.as_bytes());
+        let bad_len = bad.len();
         let failed = send_failed_reason(&send.route);
         let failed_ptr = self.blob_ptr(failed.as_bytes());
         let failed_len = failed.len();
+        // Recipient: text tag, then 32 decoded bytes in the callee buffer.
         out.push_str(&format!(
             "    i32.const {addr}\n    i32.load offset=16\n    i32.const {TAG_TEXT}\n    i32.ne\n    if\n      unreachable\n    end\n\
-             \x20   i32.const {addr}\n    i32.load\n    i32.const {addr}\n    i32.load offset=4\n    i32.const {callee}\n    call $hex_decode32\n    i32.eqz\n    if\n      i32.const {bad_ptr}\n      i32.const {bad_len}\n      call $revert\n      i64.const 0\n      return\n    end\n\
-             \x20   i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n    i32.const {args_ptr}\n    i32.const {args_len}\n    i64.const 0\n    call $call_contract\n    i32.const 0\n    i32.lt_s\n    if\n      i32.const {failed_ptr}\n      i32.const {failed_len}\n      call $revert\n      i64.const 0\n      return\n    end\n"
+             \x20   i32.const {addr}\n    i32.load\n    i32.const {addr}\n    i32.load offset=4\n    i32.const {callee}\n    call $hex_decode32\n    i32.eqz\n    if\n      i32.const {bad_ptr}\n      i32.const {bad_len}\n      call $revert\n      i64.const 0\n      return\n    end\n"
         ));
+        // Amount as an i64 left on the stack by `amount_wat`.
+        let amount_wat = match &send.value {
+            None => "    i64.const 0\n".to_string(),
+            Some(value) => {
+                let amount = self.operand_addr(&value.amount)?;
+                let big_ptr = self.blob_ptr(SEND_AMOUNT_TOO_LARGE.as_bytes());
+                let big_len = SEND_AMOUNT_TOO_LARGE.len();
+                out.push_str(&format!(
+                    "    i32.const {amount}\n    i32.load offset=16\n    i32.const {TAG_UINT}\n    i32.ne\n    if\n      unreachable\n    end\n\
+                     \x20   i32.const {amount}\n    i64.load offset=8\n    i64.const 0\n    i64.ne\n    i32.const {amount}\n    i64.load\n    i64.const 0\n    i64.lt_s\n    i32.or\n    if\n      i32.const {big_ptr}\n      i32.const {big_len}\n      call $revert\n      i64.const 0\n      return\n    end\n"
+                ));
+                format!("    i32.const {amount}\n    i64.load\n")
+            }
+        };
+        let revert_failed = format!(
+            "    if\n      i32.const {failed_ptr}\n      i32.const {failed_len}\n      call $revert\n      i64.const 0\n      return\n    end\n"
+        );
+        if payment {
+            let amount =
+                self.operand_addr(&send.value.as_ref().expect("payment carries value").amount)?;
+            out.push_str(&format!(
+                "    i32.const {amount}\n    i64.load\n    i64.eqz\n    i32.eqz\n    if\n      i32.const {callee}\n      i32.const 32\n{amount_wat}      call $transfer_value\n      i32.const 0\n      i32.ne\n  {revert_failed}    end\n"
+            ));
+        } else {
+            let route_ptr = self.blob_ptr(send.route.as_bytes());
+            let route_len = send.route.len();
+            let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
+            let args_len = SEND_NO_ARGS.len();
+            out.push_str(&format!(
+                "    i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n    i32.const {args_ptr}\n    i32.const {args_len}\n{amount_wat}    call $call_contract\n    i32.const 0\n    i32.lt_s\n{revert_failed}"
+            ));
+        }
         Ok(())
     }
 
@@ -3686,16 +3752,15 @@ mod tests {
     #[derive(Default)]
     struct SendHost {
         calls: Vec<(Vec<u8>, String, Vec<u8>, i64)>,
+        payments: Vec<(Vec<u8>, i64)>,
         revert: Option<String>,
         call_result: i32,
     }
 
-    /// Runs `main` with a recording `env.baals_call_contract` stub.
+    /// Runs `main` with recording `env.baals_call_contract` and
+    /// `env.baals_transfer_value` stubs that both return `call_result`.
     fn run_send(contract: &CoreContract, call_result: i32) -> SendHost {
         let module = compile_core_contract(contract).unwrap();
-        assert!(module
-            .imports
-            .contains(&"env.baals_call_contract".to_string()));
         let validation = crate::validation::validate_wasm_against_profile(
             &module.wasm_bytes,
             &crate::validation::baals_wasm_v1_profile(),
@@ -3742,6 +3807,22 @@ mod tests {
         linker
             .func_wrap(
                 "env",
+                "baals_transfer_value",
+                |mut caller: wasmtime::Caller<'_, SendHost>,
+                 recipient_ptr: i32,
+                 recipient_len: i32,
+                 amount: i64|
+                 -> i32 {
+                    let recipient = read(&mut caller, recipient_ptr, recipient_len);
+                    let host = caller.data_mut();
+                    host.payments.push((recipient, amount));
+                    host.call_result
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
                 "baals_revert",
                 |mut caller: wasmtime::Caller<'_, SendHost>, ptr: i32, len: i32| {
                     let reason = String::from_utf8(read(&mut caller, ptr, len)).unwrap();
@@ -3779,6 +3860,91 @@ mod tests {
         let prefixed = format!("0x{}", CALLEE_HEX.to_uppercase());
         let host = run_send(&sending_contract(&prefixed), 0);
         assert_eq!(host.calls[0].0, hex::decode(CALLEE_HEX).unwrap());
+    }
+
+    fn value_send(route: &str, asset: &str, amount: u128) -> CoreContract {
+        let mut contract = contract_with(vec![], vec![]);
+        contract.handlers[0].sends.push(SendMessage {
+            route: route.to_string(),
+            recipient: Operand::Lit(Literal::Text(CALLEE_HEX.to_string())),
+            value: Some(AssetTransfer {
+                asset: asset.to_string(),
+                amount: Operand::Lit(Literal::UInt(amount)),
+            }),
+        });
+        contract
+    }
+
+    #[test]
+    fn value_send_calls_the_route_carrying_the_amount() {
+        let contract = value_send("deposit", NATIVE_ASSET, 1_500);
+        let module = compile_core_contract(&contract).unwrap();
+        assert!(module
+            .imports
+            .contains(&"env.baals_call_contract".to_string()));
+        assert!(!module
+            .imports
+            .contains(&"env.baals_transfer_value".to_string()));
+        let host = run_send(&contract, 0);
+        assert_eq!(host.revert, None);
+        assert!(host.payments.is_empty());
+        assert_eq!(host.calls.len(), 1);
+        let (callee, method, _, value) = &host.calls[0];
+        assert_eq!(callee, &hex::decode(CALLEE_HEX).unwrap());
+        assert_eq!(method, "deposit");
+        assert_eq!(*value, 1_500);
+    }
+
+    #[test]
+    fn native_payment_pays_the_wallet_with_transfer_value() {
+        let contract = value_send(NATIVE_ROUTE, NATIVE_ASSET, 300);
+        let module = compile_core_contract(&contract).unwrap();
+        assert!(module
+            .imports
+            .contains(&"env.baals_transfer_value".to_string()));
+        assert!(!module
+            .imports
+            .contains(&"env.baals_call_contract".to_string()));
+        let host = run_send(&contract, 0);
+        assert_eq!(host.revert, None);
+        assert!(host.calls.is_empty());
+        assert_eq!(host.payments, vec![(hex::decode(CALLEE_HEX).unwrap(), 300)]);
+
+        let host = run_send(&value_send(NATIVE_ROUTE, NATIVE_ASSET, 0), 0);
+        assert_eq!(host.revert, None);
+        assert!(host.payments.is_empty(), "a zero payment sends nothing");
+
+        let host = run_send(&contract, -1);
+        assert_eq!(host.revert.as_deref(), Some("send `native` failed"));
+    }
+
+    #[test]
+    fn value_beyond_the_baals_range_reverts_before_sending() {
+        for amount in [1u128 << 63, 1u128 << 64, u128::MAX] {
+            for route in ["deposit", NATIVE_ROUTE] {
+                let host = run_send(&value_send(route, NATIVE_ASSET, amount), 0);
+                assert!(
+                    host.calls.is_empty() && host.payments.is_empty(),
+                    "{route} {amount}"
+                );
+                assert_eq!(
+                    host.revert.as_deref(),
+                    Some(SEND_AMOUNT_TOO_LARGE),
+                    "{route} {amount}"
+                );
+            }
+        }
+        let host = run_send(&value_send("deposit", NATIVE_ASSET, (1u128 << 63) - 1), 0);
+        assert_eq!(host.calls[0].3, i64::MAX);
+    }
+
+    #[test]
+    fn malformed_payee_reverts_without_paying() {
+        let mut contract = value_send(NATIVE_ROUTE, NATIVE_ASSET, 5);
+        contract.handlers[0].sends[0].recipient = Operand::Lit(Literal::Text("0xabc".to_string()));
+        let host = run_send(&contract, 0);
+        assert!(host.payments.is_empty());
+        assert_eq!(host.revert.as_deref(), Some(SEND_BAD_PAYEE));
     }
 
     #[test]
@@ -6090,13 +6256,13 @@ mod tests {
             route: "ping".to_string(),
             recipient: Operand::Lit(Literal::Text("0xabc".to_string())),
             value: Some(AssetTransfer {
-                asset: "Native".to_string(),
+                asset: "Coin".to_string(),
                 amount: Operand::Lit(Literal::UInt(1)),
             }),
         });
         assert!(compile_core_contract(&sending)
             .unwrap_err()
-            .contains("sends that carry value"));
+            .contains("can only send the chain's `Native` asset"));
 
         let mint = contract_with(
             vec![],

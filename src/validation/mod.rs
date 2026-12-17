@@ -73,6 +73,8 @@ const BAALS_HOST_FUNCTIONS: &[(&str, &[HostVal], &[HostVal])] = {
             &[I32],
         ),
         ("baals_read_call_result", &[I32, I32, I32], &[I32]),
+        ("baals_get_call_value", &[], &[I64]),
+        ("baals_transfer_value", &[I32, I32, I64], &[I32]),
     ]
 };
 

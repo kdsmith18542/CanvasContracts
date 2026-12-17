@@ -274,6 +274,19 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
         )
         .map_err(link_err)?;
 
+    // No ledger locally: nothing is received and payments fail closed, so a
+    // handler that checks the result reverts instead of pretending to pay.
+    linker
+        .func_wrap("env", "baals_get_call_value", || -> i64 { 0 })
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            "env",
+            "baals_transfer_value",
+            |_recipient_ptr: i32, _recipient_len: i32, _amount: i64| -> i32 { -1 },
+        )
+        .map_err(link_err)?;
+
     linker
         .func_wrap(
             "env",

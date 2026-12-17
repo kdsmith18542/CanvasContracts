@@ -337,7 +337,7 @@ pub trait LedgerAdapter {
 | Deploy graph contract | `tx deploy-contract` / deploy API |
 | Call deployed contract | contract call tx / call API |
 | Query read-only contract | read-only contract call endpoint |
-| Monitor contract | WebSocket channels: blocks, transactions, mempool |
+| Monitor contract | WebSocket channels: blocks, transactions, mempool, contracts |
 | Query account/state | `query account`, `query contract-state` |
 | Generate proof | BaaLS proof endpoints or `baalsd proof` |
 

@@ -297,6 +297,177 @@ fn local_node_persists_transactions_view_calls_sends_and_events() {
     }
 }
 
+/// `deposit` accepts value and emits a result event; `pay` (when `payee` is
+/// set) pays that wallet 300; `forward` (when `forward_to` is set) sends 50
+/// to that contract's `deposit`.
+fn vault_contract(
+    payee: Option<&str>,
+    forward_to: Option<&str>,
+) -> canvas_contracts::core::CoreContract {
+    use canvas_contracts::core::graph_lowering::RESULT_EVENT;
+    use canvas_contracts::core::{
+        AssetDecl, AssetKind, AssetTransfer, CallerSpec, CoreContract, Effect, Handler, Literal,
+        Operand, SendMessage, Stmt,
+    };
+    let handler = |name: &str, uses: Vec<Effect>, body: Vec<Stmt>| Handler {
+        name: name.to_string(),
+        by: CallerSpec::Anyone,
+        uses,
+        in_state: None,
+        next_state: None,
+        params: vec![],
+        body,
+        sends: vec![],
+    };
+    let value_send = |route: &str, to: &str, amount: u128| SendMessage {
+        route: route.to_string(),
+        recipient: Operand::Lit(Literal::Text(to.to_string())),
+        value: Some(AssetTransfer {
+            asset: "Native".to_string(),
+            amount: Operand::Lit(Literal::UInt(amount)),
+        }),
+    };
+    let mut contract = CoreContract::new("Vault")
+        .with_assets(vec![AssetDecl {
+            name: "Native".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_handler(handler(
+            "deposit",
+            vec![],
+            vec![Stmt::Emit {
+                event: RESULT_EVENT.to_string(),
+                data: vec![Operand::Lit(Literal::UInt(1))],
+            }],
+        ));
+    if let Some(payee) = payee {
+        let mut pay = handler("pay", vec![Effect::Send("native".to_string())], vec![]);
+        pay.sends.push(value_send("native", payee, 300));
+        contract = contract.with_handler(pay);
+    }
+    if let Some(target) = forward_to {
+        let mut forward = handler("forward", vec![Effect::Send("deposit".to_string())], vec![]);
+        forward.sends.push(value_send("deposit", target, 50));
+        contract = contract.with_handler(forward);
+    }
+    contract
+}
+
+#[test]
+#[ignore = "requires CANVAS_BAALSD_PATH pointing at a built baalsd"]
+fn local_node_moves_value_through_contract_sends_and_broadcasts_contract_events() {
+    use canvas_contracts::adapter::{BaaLSAdapter, LedgerAdapter};
+    use canvas_contracts::baals::tx::{contract_account_key, parse_contract_id};
+    use canvas_contracts::core::wasm_backend::compile_core_contract;
+
+    assert!(
+        std::env::var("CANVAS_BAALSD_PATH").is_ok(),
+        "set CANVAS_BAALSD_PATH to an absolute baalsd path"
+    );
+    const PORT: u16 = 18093;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.app.data_dir = data.path().to_path_buf();
+    config.baals.enable_local_node = true;
+    config.baals.local_node_port = PORT;
+    config.baals.node_url = format!("http://127.0.0.1:{PORT}");
+
+    let mut manager = BaalsNodeManager::new(&config).unwrap();
+    manager.initialize().expect("baalsd should start");
+    let client = HttpBaalsClient::new(&config).unwrap();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if client.get_block_info(0).is_ok() {
+            break;
+        }
+    }
+    let key_bytes = std::fs::read(data.path().join("baals-node").join("consensus.key")).unwrap();
+    let key = hex::encode(&key_bytes);
+    let deployer = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&key_bytes.as_slice().try_into().unwrap())
+            .verifying_key()
+            .to_bytes(),
+    );
+    client
+        .create_account(&deployer, 1_000_000_000, &key)
+        .expect("local node should fund the test key");
+    let adapter = BaaLSAdapter::new(&config).unwrap();
+    let payee = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    let result = (|| {
+        let deploy = |contract: canvas_contracts::core::CoreContract| -> String {
+            let module = compile_core_contract(&contract).unwrap();
+            client
+                .deploy_contract(&module.wasm_bytes, serde_json::Value::Null, &key)
+                .unwrap()
+                .contract_address
+        };
+        let contract_balance = |address: &str| -> u64 {
+            let account = contract_account_key(&parse_contract_id(address).unwrap());
+            client.account_balance(&hex::encode(account)).unwrap()
+        };
+
+        let other = deploy(vault_contract(None, None));
+        let vault = deploy(vault_contract(Some(&payee), Some(&other)));
+
+        let mut events = adapter
+            .subscribe_events(vec!["contracts".to_string()])
+            .expect("event stream should open");
+        events
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+
+        // The call's value reaches the contract, and its event is broadcast.
+        let deposit = client
+            .call_contract_with_value(&vault, "deposit", vec![], 1_000, &key)
+            .unwrap();
+        assert!(deposit.success, "{:?}", deposit.output);
+        assert_eq!(contract_balance(&vault), 1_000);
+        let event = events.next_event().unwrap().expect("a contract event");
+        assert_eq!(event.channel, "contracts");
+        let body = &event.event["ContractEvent"];
+        assert_eq!(body["contract_id"], vault.as_str(), "{:?}", event.event);
+        assert_eq!(body["tx_hash"], deposit.transaction_hash.as_str());
+        events.close().unwrap();
+
+        // A `native` send pays the wallet from the contract's balance.
+        let pay = adapter.call_contract(&vault, "pay", vec![], &key).unwrap();
+        assert!(pay.success, "{:?}", pay.output);
+        assert_eq!(contract_balance(&vault), 700);
+        assert_eq!(client.account_balance(&payee).unwrap(), 300);
+
+        // A value-carrying send calls the other contract and moves value.
+        let forward = adapter
+            .call_contract(&vault, "forward", vec![], &key)
+            .unwrap();
+        assert!(forward.success, "{:?}", forward.output);
+        assert_eq!(contract_balance(&vault), 650);
+        assert_eq!(contract_balance(&other), 50);
+
+        // Paying more than the contract holds fails without moving value.
+        let mut drained = 650;
+        while drained >= 300 {
+            let pay = adapter.call_contract(&vault, "pay", vec![], &key).unwrap();
+            assert!(pay.success, "{:?}", pay.output);
+            drained -= 300;
+        }
+        let refused = adapter.call_contract(&vault, "pay", vec![], &key).unwrap();
+        assert!(!refused.success, "only {drained} left to pay 300 from");
+        assert_eq!(contract_balance(&vault), drained);
+        assert_eq!(client.account_balance(&payee).unwrap(), 900);
+    })
+    .pipe_unwind();
+
+    let _ = manager.shutdown();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Runs a closure, catching a panic so the node can be shut down first.
 trait PipeUnwind {
     fn pipe_unwind(self) -> std::thread::Result<()>;

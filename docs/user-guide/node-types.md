@@ -71,7 +71,7 @@ decoding needs a BaaLS host function and is refused at build time.
 | `Revert` | BaaLS Runtime | 10 | ✅ | read-only | Abort execution with reason |
 | `CallContract` | BaaLS Runtime | 500 | ❌ (simulate only) | state-changing, auth guard recommended | Cross-contract call |
 | `ReadCallResult` | BaaLS Runtime | 10 | ❌ (simulate only) | read-only | Extract a field from a call result |
-| `TransferValue` | BaaLS Runtime | 150 | ❌ (simulate only; fails closed locally) | state-changing, auth guard recommended | Transfer value to recipient |
+| `TransferValue` | BaaLS Runtime | 150 | ✅ (`env.baals_transfer_value` to a 64-hex wallet key; fails closed in local simulation) | state-changing, auth guard recommended | Transfer value to recipient |
 
 ## `@canvas/proof-json` (1)
 

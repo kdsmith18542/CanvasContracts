@@ -14,7 +14,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 /// Channels the BaaLS WebSocket server accepts.
-pub const CHANNELS: [&str; 3] = ["blocks", "transactions", "mempool"];
+pub const CHANNELS: [&str; 4] = ["blocks", "transactions", "mempool", "contracts"];
 
 /// One event from the node, e.g. `{"NewBlock": {...}}` on `blocks`.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,12 +39,13 @@ impl EventSubscription {
     pub fn connect(url: &str, channels: &[String]) -> CanvasResult<Self> {
         if channels.is_empty() {
             return Err(CanvasError::Baals(
-                "subscribe to at least one channel (blocks, transactions, mempool)".to_string(),
+                "subscribe to at least one channel (blocks, transactions, mempool, contracts)"
+                    .to_string(),
             ));
         }
         if let Some(unknown) = channels.iter().find(|c| !CHANNELS.contains(&c.as_str())) {
             return Err(CanvasError::Baals(format!(
-                "unknown BaaLS event channel `{}` (expected blocks, transactions or mempool)",
+                "unknown BaaLS event channel `{}` (expected blocks, transactions, mempool or contracts)",
                 unknown
             )));
         }
@@ -162,7 +163,7 @@ mod tests {
     #[test]
     fn rejects_unknown_or_empty_channels_before_connecting() {
         assert!(EventSubscription::connect("ws://127.0.0.1:9", &[]).is_err());
-        let err = EventSubscription::connect("ws://127.0.0.1:9", &["contracts".to_string()])
+        let err = EventSubscription::connect("ws://127.0.0.1:9", &["logs".to_string()])
             .err()
             .unwrap()
             .to_string();

@@ -514,9 +514,117 @@ impl HttpBaalsClient {
         read_json_response(resp, "Account create").map(|_| ())
     }
 
+    /// Calls a contract method in a signed `ContractCall` transaction that
+    /// carries `value` native units from the signer to the contract (0 sends
+    /// none), waits for its receipt and reports the outcome.
+    pub fn call_contract_with_value(
+        &self,
+        contract_address: &str,
+        function_name: &str,
+        arguments: Vec<serde_json::Value>,
+        value: u64,
+        private_key: &str,
+    ) -> CanvasResult<TransactionResult> {
+        let contract_id = tx::parse_contract_id(contract_address)?;
+
+        let args = arguments
+            .iter()
+            .map(args::encode_call_arg)
+            .collect::<CanvasResult<Vec<_>>>()?;
+        let signing_key = decode_signing_key(private_key)?;
+        let sender_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let headers = self.headers_with_auth(private_key)?;
+
+        let mut call = tx::ContractCallTx {
+            nonce: self.account_nonce(&sender_hex)? + 1,
+            timestamp: unix_now(),
+            contract_id,
+            method: function_name.to_string(),
+            args,
+            value: (value > 0).then_some(value),
+            gas_limit: self.config.baals.call_gas_limit,
+            gas_price: self.config.baals.gas_price,
+            priority: 0,
+            chain_id: self.config.baals.chain_id,
+        };
+        let mut signed = call.sign(&signing_key)?;
+        if let Err(error) = self.submit_transaction(&signed, &headers) {
+            // The mempool may already hold transactions from this sender;
+            // retry once with the nonce the node asks for.
+            match tx::expected_nonce_from_error(&error.to_string()) {
+                Some(expected) if expected > call.nonce => {
+                    call.nonce = expected;
+                    call.timestamp = unix_now();
+                    signed = call.sign(&signing_key)?;
+                    self.submit_transaction(&signed, &headers)?;
+                }
+                _ => return Err(error),
+            }
+        }
+
+        let tx_hash = hex::encode(signed.hash);
+        let receipt = self.wait_for_receipt(&tx_hash)?;
+        let success = receipt
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| CanvasError::Baals("Receipt had no success flag".to_string()))?;
+        let gas_used = receipt
+            .get("gas_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let block_number = receipt
+            .get("block_height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let error_message = receipt
+            .get("error_message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if success {
+            log::info!(
+                "[BaaLS] Call {} on {} included in block {} (tx {})",
+                function_name,
+                contract_address,
+                block_number,
+                tx_hash
+            );
+        } else {
+            log::warn!(
+                "[BaaLS] Call {} on {} failed in block {}: {}",
+                function_name,
+                contract_address,
+                block_number,
+                error_message.as_deref().unwrap_or("unknown error")
+            );
+        }
+
+        Ok(TransactionResult {
+            transaction_hash: tx_hash,
+            gas_used,
+            block_number,
+            success,
+            output: match error_message {
+                Some(error) => serde_json::json!({ "error": error }),
+                None => serde_json::Value::Null,
+            },
+            events: vec![],
+        })
+    }
+
     /// Current account nonce from `/api/v1/accounts/{pubkey}`; an account the
     /// node has never seen has nonce 0.
     fn account_nonce(&self, pubkey_hex: &str) -> CanvasResult<u64> {
+        self.account_field(pubkey_hex, "nonce")
+    }
+
+    /// Native balance of a wallet public key, or of a contract's account key
+    /// (both 64 hex digits); an account the node has never seen holds 0.
+    pub fn account_balance(&self, pubkey_hex: &str) -> CanvasResult<u64> {
+        self.account_field(pubkey_hex, "balance")
+    }
+
+    fn account_field(&self, pubkey_hex: &str, field: &str) -> CanvasResult<u64> {
         let resp = self
             .client
             .get(self.url(&format!("/api/v1/accounts/{}", pubkey_hex)))
@@ -532,9 +640,9 @@ impl HttpBaalsClient {
             .and_then(|a| a.values().next())
             .ok_or_else(|| CanvasError::Baals("Account response had no account".to_string()))?;
         account
-            .get("nonce")
+            .get(field)
             .and_then(|n| n.as_u64())
-            .ok_or_else(|| CanvasError::Baals("Account response had no nonce".to_string()))
+            .ok_or_else(|| CanvasError::Baals(format!("Account response had no {field}")))
     }
 
     fn submit_transaction(
@@ -652,90 +760,7 @@ impl BaalsClient for HttpBaalsClient {
         arguments: Vec<serde_json::Value>,
         private_key: &str,
     ) -> CanvasResult<TransactionResult> {
-        let contract_id = tx::parse_contract_id(contract_address)?;
-        let args = arguments
-            .iter()
-            .map(args::encode_call_arg)
-            .collect::<CanvasResult<Vec<_>>>()?;
-        let signing_key = decode_signing_key(private_key)?;
-        let sender_hex = hex::encode(signing_key.verifying_key().to_bytes());
-        let headers = self.headers_with_auth(private_key)?;
-
-        let mut call = tx::ContractCallTx {
-            nonce: self.account_nonce(&sender_hex)? + 1,
-            timestamp: unix_now(),
-            contract_id,
-            method: function_name.to_string(),
-            args,
-            value: None,
-            gas_limit: self.config.baals.call_gas_limit,
-            gas_price: self.config.baals.gas_price,
-            priority: 0,
-            chain_id: self.config.baals.chain_id,
-        };
-        let mut signed = call.sign(&signing_key)?;
-        if let Err(error) = self.submit_transaction(&signed, &headers) {
-            // The mempool may already hold transactions from this sender;
-            // retry once with the nonce the node asks for.
-            match tx::expected_nonce_from_error(&error.to_string()) {
-                Some(expected) if expected > call.nonce => {
-                    call.nonce = expected;
-                    call.timestamp = unix_now();
-                    signed = call.sign(&signing_key)?;
-                    self.submit_transaction(&signed, &headers)?;
-                }
-                _ => return Err(error),
-            }
-        }
-
-        let tx_hash = hex::encode(signed.hash);
-        let receipt = self.wait_for_receipt(&tx_hash)?;
-        let success = receipt
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| CanvasError::Baals("Receipt had no success flag".to_string()))?;
-        let gas_used = receipt
-            .get("gas_used")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let block_number = receipt
-            .get("block_height")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let error_message = receipt
-            .get("error_message")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-
-        if success {
-            log::info!(
-                "[BaaLS] Call {} on {} included in block {} (tx {})",
-                function_name,
-                contract_address,
-                block_number,
-                tx_hash
-            );
-        } else {
-            log::warn!(
-                "[BaaLS] Call {} on {} failed in block {}: {}",
-                function_name,
-                contract_address,
-                block_number,
-                error_message.as_deref().unwrap_or("unknown error")
-            );
-        }
-
-        Ok(TransactionResult {
-            transaction_hash: tx_hash,
-            gas_used,
-            block_number,
-            success,
-            output: match error_message {
-                Some(error) => serde_json::json!({ "error": error }),
-                None => serde_json::Value::Null,
-            },
-            events: vec![],
-        })
+        self.call_contract_with_value(contract_address, function_name, arguments, 0, private_key)
     }
 
     fn query_contract(

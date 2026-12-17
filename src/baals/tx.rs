@@ -127,6 +127,28 @@ impl ContractCallTx {
 }
 
 /// Parses a 64-hex-character BaaLS contract id.
+/// The account key BaaLS keeps a contract's native balance under
+/// (`contract_account_public_key` in the node): the contract id itself when it
+/// is a valid Ed25519 key, else the first valid
+/// `sha256("baals:contract-account:v1" || id || counter_be32)`.
+pub fn contract_account_key(contract_id: &[u8; 32]) -> [u8; 32] {
+    if ed25519_dalek::VerifyingKey::from_bytes(contract_id).is_ok() {
+        return *contract_id;
+    }
+    let mut counter = 0u32;
+    loop {
+        let mut hasher = Sha256::new();
+        hasher.update(b"baals:contract-account:v1");
+        hasher.update(contract_id);
+        hasher.update(counter.to_be_bytes());
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if ed25519_dalek::VerifyingKey::from_bytes(&candidate).is_ok() {
+            return candidate;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
 pub fn parse_contract_id(hex_id: &str) -> CanvasResult<[u8; 32]> {
     let bytes = hex::decode(hex_id.trim())
         .map_err(|_| CanvasError::Baals(format!("Contract id `{}` is not hex", hex_id)))?;
@@ -151,6 +173,22 @@ pub fn expected_nonce_from_error(message: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contract_account_key_keeps_valid_keys_and_hashes_others() {
+        let valid = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(contract_account_key(&valid), valid);
+        // y = 2 is not on the curve, so the key is derived by hashing.
+        let mut invalid = [0u8; 32];
+        invalid[0] = 2;
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&invalid).is_err());
+        let derived = contract_account_key(&invalid);
+        assert_ne!(derived, invalid);
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&derived).is_ok());
+        assert_eq!(derived, contract_account_key(&invalid), "deterministic");
+    }
 
     fn sample() -> ContractCallTx {
         ContractCallTx {

@@ -3500,6 +3500,33 @@ still open), the rest of the language core and items 8–10.
       `CANVAS_BAALSD_PATH=…/baalsd cargo test --test baals_local_node --
       --ignored` **3 passed** against a real node.
 
+123. **BaaLS value sends and contract events** - done (2026-12-16):
+    - Upstream BaaLS (`88aeabe` and follow-up) now moves native value in
+      contract calls (`ContractCall.value`, `baals_call_contract`'s value,
+      new `baals_transfer_value` / `baals_get_call_value`), applied only when
+      the call succeeds and re-checked by the ledger against balances changed
+      earlier in the block, and broadcasts contract events on a new WebSocket
+      channel, `contracts`.
+    - CoreIR WASM back end compiles sends of the chain's `Native` asset: a
+      `native` route (the graph's `TransferValue` node) pays a 64-hex wallet
+      key with `env.baals_transfer_value` (a zero amount sends nothing); any
+      other route calls the recipient contract with
+      `env.baals_call_contract` carrying the amount. Amounts must be a uint
+      below 2^63 or the handler reverts before sending; a failed transfer
+      reverts. Sends of contract-declared assets stay refused (they live in
+      contract storage, with no host transfer). Handlers cannot yet read the
+      value they receive (`baals_get_call_value` is whitelisted but not
+      lowered), and the local simulator fails payments closed.
+    - `baals_get_call_value`/`baals_transfer_value` are in the baals-wasm-v1
+      import whitelist; `EventSubscription` accepts `contracts`;
+      `HttpBaalsClient::call_contract_with_value` and `account_balance`, and
+      `baals::tx::contract_account_key` (mirrors BaaLS's contract account
+      key derivation) let callers fund and inspect contract balances.
+    - Verified: recording-host unit tests (call with value, wallet payment,
+      zero payment, range and bad-payee reverts) and the live
+      `local_node_moves_value_through_contract_sends_and_broadcasts_contract_events`
+      test against a rebuilt baalsd.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.
