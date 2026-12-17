@@ -383,6 +383,9 @@ struct EvmDeployRequest {
     max_fee_per_gas: Option<String>,
     max_priority_fee_per_gas: Option<String>,
     receipt_timeout_seconds: Option<u64>,
+    confirmations: Option<u64>,
+    finalized: Option<bool>,
+    finality_timeout_seconds: Option<u64>,
     receipt_out: Option<String>,
     trusted_signers: Option<String>,
     solc_script: Option<String>,
@@ -412,6 +415,9 @@ fn evm_deploy_command_impl(request: EvmDeployRequest) -> Result<EvmDeploymentRep
         max_fee_per_gas,
         max_priority_fee_per_gas,
         receipt_timeout_secs: request.receipt_timeout_seconds,
+        confirmations: request.confirmations,
+        finalized: request.finalized.unwrap_or(false),
+        finality_timeout_secs: request.finality_timeout_seconds,
         receipt_out: clean_optional(request.receipt_out).map(std::path::PathBuf::from),
         solc_script: clean_optional(request.solc_script),
         tx_script: clean_optional(request.tx_script),
@@ -1727,6 +1733,11 @@ mod tests {
             "gasEstimate": 250000,
             "gasUsed": 210000,
             "pendingReceiptCalls": 1,
+            "headBlockNumber": 17,
+            "headBlockIncrement": 2,
+            "finalizedBlockNumber": 16,
+            "finalizedBlockIncrement": 2,
+            "finalizedBlockHash": format!("0x{}", "cd".repeat(32)),
             "runtimeCode": runtime,
             "captureFile": capture_path.to_string_lossy(),
         });
@@ -1747,6 +1758,9 @@ mod tests {
             max_fee_per_gas: None,
             max_priority_fee_per_gas: None,
             receipt_timeout_seconds: Some(10),
+            confirmations: Some(3),
+            finalized: Some(true),
+            finality_timeout_seconds: Some(10),
             receipt_out: None,
             trusted_signers: None,
             solc_script: None,
@@ -1793,6 +1807,14 @@ mod tests {
         );
         assert_eq!(receipt.block_number, 17);
         assert_eq!(receipt.block_hash, format!("0x{}", "ab".repeat(32)));
+        assert_eq!(receipt.confirmations, 3);
+        assert_eq!(receipt.required_confirmations, 3);
+        assert!(receipt.finalized);
+        assert_eq!(receipt.finalized_block_number, Some(18));
+        assert_eq!(
+            receipt.finalized_block_hash.as_deref(),
+            Some(format!("0x{}", "cd".repeat(32)).as_str())
+        );
         assert!(receipt.confirmed);
         assert!(receipt.on_chain_code_verified);
         assert!(receipt.runtime_matches_build);
@@ -1818,7 +1840,7 @@ mod tests {
         assert!(!receipt_text.contains(&"11".repeat(32)));
         assert!(!receipt_text.contains(&mock_url));
         assert!(!receipt_text.contains("rawTransaction"));
-        assert_eq!(receipt.notes.len(), 4);
+        assert_eq!(receipt.notes.len(), 5);
 
         let capture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&capture_path).unwrap()).unwrap();
@@ -1838,8 +1860,12 @@ mod tests {
         );
         assert!(calls.contains(&"eth_getTransactionCount"));
         assert!(calls.contains(&"eth_estimateGas"));
+        assert!(calls.contains(&"eth_blockNumber"));
         assert!(calls.contains(&"eth_getCode"));
         assert_eq!(capture["receiptPolls"], 2);
+        assert_eq!(capture["headPolls"], 2);
+        assert_eq!(capture["finalizedPolls"], 2);
+        assert_eq!(capture["receiptBlockLookups"], 1);
         assert_eq!(capture["codeFor"], receipt.contract_address.as_str());
         assert_eq!(capture["tx"]["sender"], receipt.deployer.as_str());
         assert_eq!(capture["tx"]["chainId"], "31337");

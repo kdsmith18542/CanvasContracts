@@ -4,8 +4,10 @@
 //! locally with a secp256k1 key from an environment variable or file, broadcasts
 //! it via `eth_sendRawTransaction`, waits for a receipt and only writes a
 //! `canvas.evm-deployment-receipt.v1` receipt after the receipt succeeds and
-//! the on-chain runtime code matches `contract.runtime.hex`. The RPC URL,
-//! signed raw transaction and private key are never persisted in the receipt.
+//! the on-chain runtime code matches `contract.runtime.hex`, optionally also
+//! waiting for node-reported confirmations and/or a finalized block. The RPC
+//! URL, signed raw transaction and private key are never persisted in the
+//! receipt.
 
 use super::build::{
     read_evm_build_manifest, verify_evm_build_with_trust, EvmSolcCompiler, EVM_NODE_ENV,
@@ -39,15 +41,18 @@ pub const EVM_DEPLOY_TX_SCRIPT_ENV: &str = "CANVAS_EVM_TX_SCRIPT";
 pub const EVM_DEPLOY_DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Receipt polling interval in milliseconds.
 pub const EVM_DEPLOY_RECEIPT_POLL_MS: u64 = 500;
+/// Default confirmations required before a receipt is written (1 = receipt only).
+pub const EVM_DEPLOY_DEFAULT_CONFIRMATIONS: u64 = 1;
 /// Largest chain ID representable by the Node helper's safe-integer chain config.
 pub const EVM_DEPLOY_MAX_CHAIN_ID: u64 = 9_007_199_254_740_991;
 
 /// Deterministic limitation notes stored in every deployment receipt.
 pub const EVM_DEPLOY_NOTES: &[&str] = &[
-    "This receipt is written only after a JSON-RPC node returned a successful EIP-1559 transaction receipt whose contract address matches the locally computed sender+nonce address and whose on-chain code matches contract.runtime.hex; failed, reverted, mismatched or timed-out deployments write no receipt.",
-    "The receipt records a broadcast contract-creation transaction reported by the node; it does not prove finality beyond the returned receipt or publisher/build authenticity beyond the verification performed before broadcast.",
+    "This receipt is written only after a JSON-RPC node returned a successful EIP-1559 transaction receipt whose contract address matches the locally computed sender+nonce address and whose on-chain code matches contract.runtime.hex; failed, reverted, mismatched, unfinalized or timed-out deployments write no receipt.",
+    "The receipt records a broadcast contract-creation transaction reported by the node; it does not prove publisher/build authenticity beyond the verification performed before broadcast.",
     "The RPC endpoint URL, signed raw transaction and private key are intentionally not persisted in the receipt.",
     "Contract address, transaction hash, block metadata, gas values and on-chain code come from the JSON-RPC node; runtime code is compared byte-for-byte with contract.runtime.hex before the receipt is written.",
+    "Confirmation and finalized-block checks (when requested) rely on node-reported head/finalized blocks and a canonical-block hash check at the receipt height; they do not eliminate reorg risk, and no automatic retry or replacement transaction is broadcast.",
 ];
 
 fn deploy_error(message: impl Into<String>) -> CanvasError {
@@ -66,9 +71,21 @@ pub struct EvmDeployOptions {
     pub max_fee_per_gas: Option<u128>,
     pub max_priority_fee_per_gas: Option<u128>,
     pub receipt_timeout_secs: Option<u64>,
+    /// Required confirmations including the receipt block (`None` = 1, which
+    /// writes the receipt without extra confirmation RPC calls).
+    pub confirmations: Option<u64>,
+    /// When true, wait for the receipt block to be reported finalized and
+    /// still canonical before checking code/writing the receipt.
+    pub finalized: bool,
+    /// Timeout in seconds for confirmation/finality checks (`None` = 120).
+    pub finality_timeout_secs: Option<u64>,
     pub receipt_out: Option<PathBuf>,
     pub solc_script: Option<String>,
     pub tx_script: Option<String>,
+}
+
+fn default_receipt_confirmations() -> u64 {
+    EVM_DEPLOY_DEFAULT_CONFIRMATIONS
 }
 
 /// A verified, broadcast EIP-1559 contract-deployment receipt
@@ -90,6 +107,21 @@ pub struct EvmDeploymentReceipt {
     pub transaction_hash: String,
     pub block_number: u64,
     pub block_hash: String,
+    /// Confirmations observed when the receipt was written (at least
+    /// `required_confirmations`; 1 when no extra confirmation wait was requested).
+    #[serde(default = "default_receipt_confirmations")]
+    pub confirmations: u64,
+    /// Requested confirmations including the receipt block (default 1).
+    #[serde(default = "default_receipt_confirmations")]
+    pub required_confirmations: u64,
+    /// True only when a finalized-block check was requested and passed.
+    #[serde(default)]
+    pub finalized: bool,
+    /// Finalized block observed when `finalized` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_block_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_block_hash: Option<String>,
     pub gas_used: u64,
     pub gas_limit: u64,
     pub effective_gas_price_wei: Option<String>,
@@ -438,18 +470,144 @@ fn receipt_field<'a>(receipt: &'a Map<String, Value>, field: &str) -> CanvasResu
         .ok_or_else(|| deploy_error(format!("transaction receipt is missing `{field}`")))
 }
 
+fn parse_rpc_block(value: &Value, label: &str) -> CanvasResult<(u64, String)> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| deploy_error(format!("{label} block response is not an object")))?;
+    let number_value = object
+        .get("number")
+        .ok_or_else(|| deploy_error(format!("{label} block is missing `number`")))?;
+    let number = parse_quantity_u64(number_value, &format!("{label} block number"))?;
+    let hash_value = object
+        .get("hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| deploy_error(format!("{label} block is missing hex `hash`")))?;
+    let hash = require_hex(hash_value, 32, &format!("{label} block hash"))?;
+    Ok((number, hash))
+}
+
+#[derive(Debug)]
+struct DeploymentFinality {
+    confirmations: u64,
+    finalized: bool,
+    finalized_block_number: Option<u64>,
+    finalized_block_hash: Option<String>,
+}
+
+/// Wait for opt-in confirmation and/or finalized-block requirements. The
+/// default (`required_confirmations == 1`, `wait_finalized == false`) performs
+/// no extra RPC calls and records one confirmation. When a wait is requested,
+/// this polls the node head/finalized block, then requires the canonical block
+/// at the receipt height to still equal the receipt's `blockHash`.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_finality(
+    rpc: &mut JsonRpcClient,
+    receipt_block_number: u64,
+    receipt_block_hash: &str,
+    required_confirmations: u64,
+    wait_finalized: bool,
+    timeout_secs: u64,
+    transaction_hash: &str,
+) -> CanvasResult<DeploymentFinality> {
+    if required_confirmations <= 1 && !wait_finalized {
+        return Ok(DeploymentFinality {
+            confirmations: 1,
+            finalized: false,
+            finalized_block_number: None,
+            finalized_block_hash: None,
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let head = parse_quantity_u64(&rpc.call("eth_blockNumber", json!([]))?, "eth_blockNumber")?;
+        let observed_confirmations = if head >= receipt_block_number {
+            (head - receipt_block_number).saturating_add(1)
+        } else {
+            0
+        };
+        let confirmations_ready = observed_confirmations >= required_confirmations;
+
+        let mut finalized_observed: Option<(u64, String)> = None;
+        let mut finalized_ready = !wait_finalized;
+        if wait_finalized {
+            let finalized_value = rpc.call("eth_getBlockByNumber", json!(["finalized", false]))?;
+            if finalized_value.is_null() {
+                return Err(deploy_error(format!(
+                    "RPC returned no finalized block for eth_getBlockByNumber(\"finalized\"); the endpoint may not support finality; transaction {transaction_hash} was broadcast but no receipt was written"
+                )));
+            }
+            let (number, hash) = parse_rpc_block(&finalized_value, "finalized")?;
+            finalized_ready = number >= receipt_block_number;
+            finalized_observed = Some((number, hash));
+        }
+
+        if confirmations_ready && finalized_ready {
+            let block_tag = format!("0x{receipt_block_number:x}");
+            let canonical_value = rpc.call("eth_getBlockByNumber", json!([block_tag, false]))?;
+            if canonical_value.is_null() {
+                return Err(deploy_error(format!(
+                    "canonical block {receipt_block_number} is unavailable; cannot verify receipt block {receipt_block_hash}; transaction {transaction_hash} was broadcast but no receipt was written"
+                )));
+            }
+            let (canonical_number, canonical_hash) =
+                parse_rpc_block(&canonical_value, "canonical")?;
+            if canonical_number != receipt_block_number || canonical_hash != receipt_block_hash {
+                return Err(deploy_error(format!(
+                    "receipt block {receipt_block_number} ({receipt_block_hash}) is no longer canonical: block {canonical_number} hash is {canonical_hash}; transaction {transaction_hash} was broadcast but no receipt was written"
+                )));
+            }
+            return Ok(DeploymentFinality {
+                confirmations: observed_confirmations,
+                finalized: wait_finalized,
+                finalized_block_number: finalized_observed.as_ref().map(|(number, _)| *number),
+                finalized_block_hash: finalized_observed.map(|(_, hash)| hash),
+            });
+        }
+
+        if Instant::now() >= deadline {
+            let reason = if !confirmations_ready {
+                format!(
+                    "needed {required_confirmations} confirmations at head {head}, observed {observed_confirmations}"
+                )
+            } else {
+                match finalized_observed {
+                    Some((number, _)) => format!(
+                        "latest finalized block {number} is behind receipt block {receipt_block_number}"
+                    ),
+                    None => "finalized block did not reach the receipt block height".to_string(),
+                }
+            };
+            return Err(deploy_error(format!(
+                "timed out after {timeout_secs}s waiting for deployment finality ({reason}); transaction {transaction_hash} was broadcast but no receipt was written"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(EVM_DEPLOY_RECEIPT_POLL_MS)));
+    }
+}
+
 /// Deploy a verified EVM build over JSON-RPC as an EIP-1559 contract-creation
 /// transaction and return the verified receipt.
 ///
 /// A receipt is written only after the node returns a successful receipt whose
 /// `contractAddress` matches the locally computed sender+nonce address and
-/// whose `eth_getCode` result matches `contract.runtime.hex` byte-for-byte.
-/// Failed, reverted, mismatched or timed-out deployments write no receipt.
+/// whose `eth_getCode` result matches `contract.runtime.hex` byte-for-byte,
+/// plus any requested confirmation/finalized-block checks. Failed, reverted,
+/// mismatched, unfinalized or timed-out deployments write no receipt.
 pub fn deploy_evm_artifact(
     manifest_path: &Path,
     options: &EvmDeployOptions,
     trust: Option<&TrustedSigners>,
 ) -> CanvasResult<EvmDeploymentReport> {
+    let required_confirmations = options
+        .confirmations
+        .unwrap_or(EVM_DEPLOY_DEFAULT_CONFIRMATIONS);
+    if required_confirmations == 0 {
+        return Err(deploy_error("confirmations must be at least 1"));
+    }
+    let finality_timeout_secs = options
+        .finality_timeout_secs
+        .unwrap_or(EVM_DEPLOY_DEFAULT_TIMEOUT_SECS);
     let rpc_url = resolve_rpc_url(options)?;
     let key = resolve_private_key(options)?;
     let tx_script = resolve_tx_script(options.tx_script.as_deref())?;
@@ -752,6 +910,16 @@ pub fn deploy_evm_artifact(
         _ => None,
     };
 
+    let finality = wait_for_finality(
+        &mut rpc,
+        block_number,
+        &block_hash,
+        required_confirmations,
+        options.finalized,
+        finality_timeout_secs,
+        &transaction_hash,
+    )?;
+
     let code_value = rpc.call("eth_getCode", json!([contract_address, "latest"]))?;
     let code_raw = code_value
         .as_str()
@@ -786,6 +954,11 @@ pub fn deploy_evm_artifact(
         transaction_hash: transaction_hash.clone(),
         block_number,
         block_hash,
+        confirmations: finality.confirmations,
+        required_confirmations,
+        finalized: finality.finalized,
+        finalized_block_number: finality.finalized_block_number,
+        finalized_block_hash: finality.finalized_block_hash,
         gas_used,
         gas_limit,
         effective_gas_price_wei,

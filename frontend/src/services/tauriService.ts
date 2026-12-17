@@ -201,6 +201,9 @@ export interface EvmDeployRequest {
     maxFeePerGas: string | null
     maxPriorityFeePerGas: string | null
     receiptTimeoutSeconds: number | null
+    confirmations: number | null
+    finalized: boolean
+    finalityTimeoutSeconds: number | null
     receiptOut: string | null
     trustedSigners: string | null
 }
@@ -221,6 +224,11 @@ export interface EvmDeploymentReceiptResult {
     transaction_hash: string
     block_number: number
     block_hash: string
+    confirmations: number
+    required_confirmations: number
+    finalized: boolean
+    finalized_block_number?: number | null
+    finalized_block_hash?: string | null
     gas_used: number
     gas_limit: number
     effective_gas_price_wei: string | null

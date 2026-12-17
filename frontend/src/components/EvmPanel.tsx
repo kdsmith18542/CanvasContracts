@@ -62,6 +62,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [deployMaxFee, setDeployMaxFee] = useState('')
     const [deployPriorityFee, setDeployPriorityFee] = useState('')
     const [deployTimeoutSeconds, setDeployTimeoutSeconds] = useState('')
+    const [deployConfirmations, setDeployConfirmations] = useState('')
+    const [deployFinalized, setDeployFinalized] = useState(false)
+    const [deployFinalityTimeoutSeconds, setDeployFinalityTimeoutSeconds] = useState('')
     const [deployReceiptOut, setDeployReceiptOut] = useState('')
     const [deployTrustedSigners, setDeployTrustedSigners] = useState('')
     const [deploying, setDeploying] = useState(false)
@@ -94,6 +97,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setDeployMaxFee('')
         setDeployPriorityFee('')
         setDeployTimeoutSeconds('')
+        setDeployConfirmations('')
+        setDeployFinalized(false)
+        setDeployFinalityTimeoutSeconds('')
         setDeployReceiptOut('')
         setDeployTrustedSigners('')
         setDeployResult(null)
@@ -267,11 +273,15 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         let nonce: number | null
         let gasLimit: number | null
         let timeoutSeconds: number | null
+        let confirmations: number | null
+        let finalityTimeoutSeconds: number | null
         try {
             chainId = parseOptionalUnsigned(deployChainId, 'Chain ID')
             nonce = parseOptionalUnsigned(deployNonce, 'Nonce')
             gasLimit = parseOptionalUnsigned(deployGasLimit, 'Gas limit')
             timeoutSeconds = parseOptionalUnsigned(deployTimeoutSeconds, 'Receipt timeout seconds')
+            confirmations = parseOptionalUnsigned(deployConfirmations, 'Confirmations')
+            finalityTimeoutSeconds = parseOptionalUnsigned(deployFinalityTimeoutSeconds, 'Finality timeout seconds')
         } catch (err) {
             setDeployError(err instanceof Error ? err.message : 'Invalid deployment option')
             return
@@ -291,6 +301,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                 maxFeePerGas: deployMaxFee.trim() || null,
                 maxPriorityFeePerGas: deployPriorityFee.trim() || null,
                 receiptTimeoutSeconds: timeoutSeconds,
+                confirmations,
+                finalized: deployFinalized,
+                finalityTimeoutSeconds,
                 receiptOut: deployReceiptOut.trim() || null,
                 trustedSigners: deployTrustedSigners.trim() || null,
             })
@@ -794,6 +807,47 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                                 className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
                                             />
                                         </label>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <label className="block text-[10px] text-slate-400">
+                                                Confirmations required
+                                                <input
+                                                    data-testid="evm-deploy-confirmations"
+                                                    value={deployConfirmations}
+                                                    onChange={(event) => setDeployConfirmations(event.target.value)}
+                                                    placeholder="1 (receipt only)"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                            <label className="block text-[10px] text-slate-400">
+                                                Finality timeout (seconds)
+                                                <input
+                                                    data-testid="evm-deploy-finality-timeout"
+                                                    value={deployFinalityTimeoutSeconds}
+                                                    onChange={(event) => setDeployFinalityTimeoutSeconds(event.target.value)}
+                                                    placeholder="120"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                        </div>
+                                        <label className="flex items-start gap-2 text-[10px] text-slate-400">
+                                            <input
+                                                type="checkbox"
+                                                data-testid="evm-deploy-finalized"
+                                                checked={deployFinalized}
+                                                onChange={(event) => setDeployFinalized(event.target.checked)}
+                                                className="mt-0.5 accent-amber-500"
+                                            />
+                                            <span>
+                                                Wait for finalized block (<code>eth_getBlockByNumber("finalized")</code>)
+                                            </span>
+                                        </label>
+                                        <p className="text-[10px] text-slate-500 leading-relaxed">
+                                            Confirmations above 1 or finalized waits poll the RPC and re-check that the
+                                            receipt block is still canonical at its height. Failure or timeout writes no
+                                            receipt; there is no automatic retry or replacement transaction.
+                                        </p>
                                     </div>
                                 </details>
                                 <button
@@ -827,6 +881,14 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                         <div className="text-emerald-300/80">
                                             chain {deployResult.receipt.chain_id} | block {deployResult.receipt.block_number} | gas {deployResult.receipt.gas_used}/{deployResult.receipt.gas_limit}
                                         </div>
+                                        <div className="text-emerald-300/80">
+                                            confirmations: {deployResult.receipt.confirmations} (required {deployResult.receipt.required_confirmations}) | finalized: {String(deployResult.receipt.finalized)}
+                                        </div>
+                                        {deployResult.receipt.finalized_block_number !== undefined && deployResult.receipt.finalized_block_number !== null && (
+                                            <div className="text-emerald-300/80 break-all">
+                                                finalized block: {deployResult.receipt.finalized_block_number} ({deployResult.receipt.finalized_block_hash})
+                                            </div>
+                                        )}
                                         <div className="text-emerald-300/80">
                                             runtime matches build: {String(deployResult.receipt.runtime_matches_build)} ({deployResult.receipt.deployed_runtime_bytes} B) | confirmed: {String(deployResult.receipt.confirmed)}
                                         </div>

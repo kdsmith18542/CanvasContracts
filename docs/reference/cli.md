@@ -804,15 +804,23 @@ trusted hybrid signature with `--trusted-signers`), signs locally with a
 secp256k1 key from an environment variable or file, broadcasts via
 `eth_sendRawTransaction`, waits for a `eth_getTransactionReceipt` success, and
 requires the receipt's `contractAddress` and `eth_getCode` runtime bytes to
-match the build. Only then is `canvas.evm-deployment-receipt.v1` written;
+match the build. Optionally it also waits for node-reported confirmations
+(`--confirmations`) and/or a finalized block (`--finalized`) and re-checks that
+the receipt's block hash is still canonical at its height. Only then is
+`canvas.evm-deployment-receipt.v1` written;
 `--json` prints `canvas.evm-deploy-report.v1` (`receipt_path` + `receipt`).
-Failed, reverted, mismatched or timed-out deployments write no receipt. The
-receipt omits the private key, raw signed transaction and RPC URL.
+Failed, reverted, mismatched, unfinalized or timed-out deployments write no
+receipt. The receipt records observed/required confirmations, the finalized
+flag and optional finalized block number/hash (defaults: 1 confirmation,
+`finalized: false`, no extra RPC calls), and omits the private key, raw signed
+transaction and RPC URL.
 
 The desktop **Solidity** panel's **Network deployment (JSON-RPC)** section
 mirrors this command using the **Build manifest path**; keys are supplied only
-as an environment-variable name or key-file path (never raw key material), and
-the panel shows the verified receipt card or a `role="alert"` error.
+as an environment-variable name or key-file path (never raw key material). Its
+advanced options include confirmations, finality timeout and **Wait for
+finalized block**, and the panel shows the verified receipt card or a
+`role="alert"` error.
 
 The endpoint comes from `--rpc-url` or `CANVAS_EVM_RPC_URL`; the key from
 `--private-key-env`/`--private-key-file` (or `CANVAS_EVM_DEPLOY_PRIVATE_KEY` if
@@ -821,7 +829,17 @@ command reads `eth_maxPriorityFeePerGas` and the latest block `baseFeePerGas`
 (max fee = `2 * baseFee + priority`); without `--gas-limit` it uses
 `eth_estimateGas`; without `--nonce` it uses the pending transaction count.
 Only EIP-1559 (London+) chains are supported, value is fixed to zero, and each
-invocation broadcasts one transaction with no automatic retry/replacement.
+invocation broadcasts one transaction with no automatic retry or replacement.
+When `--confirmations` exceeds 1 or `--finalized` is set, the command polls
+`eth_blockNumber` and, for `--finalized`, `eth_getBlockByNumber("finalized",
+false)` until both required confirmations (`head - blockNumber + 1`) and a
+finalized block at/above the receipt height are reached; it then fetches
+`eth_getBlockByNumber(<receipt block>, false)` and requires the receipt's exact
+block number and hash. `--finality-timeout-seconds` defaults to 120 (`0`
+checks once); timeout, a null finalized block or a different canonical block
+hash fails without writing a receipt. These checks rely on node-reported
+head/finalized blocks and do not provide ongoing reorg monitoring after the
+receipt is written.
 Requires local Node, pinned solc, `@ethereumjs/tx@10.1.3` and
 resolvable OpenZeppelin imports for verification.
 
@@ -833,7 +851,8 @@ CANVAS_EVM_DEPLOY_PRIVATE_KEY=0x... \
 canvas-contracts evm deploy --manifest dist/StorageRW.build/canvas.evm-build.json \
   --rpc-url http://127.0.0.1:8545 --private-key-file keys/deployer.key \
   --nonce 7 --gas-limit 300000 --max-fee-per-gas 4000000000 \
-  --max-priority-fee-per-gas 2000000000 --receipt-timeout-seconds 60
+  --max-priority-fee-per-gas 2000000000 --receipt-timeout-seconds 60 \
+  --confirmations 3 --finalized --finality-timeout-seconds 120 --json
 ```
 
 | Option | Description |
@@ -848,6 +867,9 @@ canvas-contracts evm deploy --manifest dist/StorageRW.build/canvas.evm-build.jso
 | `--max-fee-per-gas <WEI>` | EIP-1559 max fee per gas in decimal wei or 0x hex (give with priority fee) |
 | `--max-priority-fee-per-gas <WEI>` | EIP-1559 max priority fee per gas |
 | `--receipt-timeout-seconds <N>` | Receipt wait timeout (default: 120) |
+| `--confirmations <N>` | Required confirmations including the receipt block (default: 1; 1 skips extra confirmation/finality RPC calls; must be at least 1) |
+| `--finalized` | Wait until the receipt block is covered by a node-reported finalized block and is still canonical before checking code/writing the receipt |
+| `--finality-timeout-seconds <N>` | Timeout for confirmation/finalized waits (default: 120; 0 performs one check) |
 | `--receipt-out <FILE>` | Receipt path (default: `canvas.evm-deployment-receipt.json` in the build directory; existing files are never overwritten) |
 | `--trusted-signers <FILE>` | Trusted signers policy JSON (or `CANVAS_TRUSTED_SIGNERS`); require a trusted hybrid build signature before deploying |
 | `--solc-script <FILE>` | Node solc helper script for build verification |

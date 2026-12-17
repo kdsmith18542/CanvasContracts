@@ -292,8 +292,9 @@ which calls the same `deploy_evm_artifact` library function as the CLI:
 
 - `EvmDeployRequest` (camelCase JSON) carries the build manifest path, RPC URL,
   optional chain id, nonce, gas limit, EIP-1559 max/priority fee strings,
-  receipt timeout/output path, trusted-signers path, solc/tx helper overrides,
-  and **either a private-key environment-variable name or a key-file path**.
+  receipt timeout/output path, confirmations/finalized/finality timeout,
+  trusted-signers path, solc/tx helper overrides, and **either a private-key
+  environment-variable name or a key-file path**.
   Raw key material never crosses the Tauri IPC boundary and is never held in
   frontend state. Empty optional strings become `None`; fee strings are parsed
   with `parse_wei_amount`, and a trusted-signers path is loaded before calling
@@ -308,15 +309,19 @@ which calls the same `deploy_evm_artifact` library function as the CLI:
   chain id (optional), receipt timeout seconds, private-key environment
   variable, private-key file path and trusted-signers file; a collapsed
   **Advanced deployment options** group has nonce, gas limit, max fee per gas,
-  priority fee per gas and receipt output path. If both key fields are blank,
-  the backend falls back to `CANVAS_EVM_DEPLOY_PRIVATE_KEY`. The button is
-  clearly labelled **Deploy over JSON-RPC (broadcasts transaction)**.
+  priority fee per gas, receipt output path, confirmations required, finality
+  timeout seconds and a **Wait for finalized block** checkbox. If both key
+  fields are blank, the backend falls back to
+  `CANVAS_EVM_DEPLOY_PRIVATE_KEY`. The button is clearly labelled **Deploy
+  over JSON-RPC (broadcasts transaction)**.
 - Success shows a receipt card (**Receipt written**, contract address,
   transaction hash, deployer/nonce, chain/block, gas used/limit, runtime match,
-  `confirmed: true`, receipt path). Failures such as wrong chain id, revert,
-  timeout, code mismatch or existing receipt appear in `role="alert"` and clear
-  the previous receipt card. Inputs and result reset when the graph changes or a
-  new build starts; the RPC URL and key-source paths are not persisted.
+  observed/required confirmations, finalized flag and finalized block
+  number/hash when checked, `confirmed: true`, receipt path). Failures such as
+  wrong chain id, revert, timeout, code mismatch, failed finality or existing
+  receipt appear in `role="alert"` and clear the previous receipt card. Inputs
+  and result reset when the graph changes or a new build starts; the RPC URL
+  and key-source paths are not persisted.
 - `TauriService.evmDeploy(request)` and `EvmDeployRequest` /
   `EvmDeployReportResult` / `EvmDeploymentReceiptResult` types wrap the
   request/report, and the generated receipt is identical to the CLI's.
@@ -328,8 +333,9 @@ rejection, default-folder name sanitization, and local pinned-solc build/verify
 with ABI tamper rejection, plus `evm_plan_command` local dry-run
 (schema/`broadcast: false`/gas/address/runtime parity, custom and invalid
 deployer) and `evm_deploy_command` through its async wrapper (wrong-chain
-refusal, then a mock-RPC broadcast with delayed receipt, receipt/capture/privacy
-assertions and `spawn_blocking` runtime safety)
+refusal, then a mock-RPC broadcast with delayed receipt and confirmations=3 plus
+finalized-block wait, receipt/capture/privacy assertions and `spawn_blocking`
+runtime safety)
 (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 7 tests; the
 build/plan/deploy tests skip if Node/solc/ethereumjs are unavailable). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
@@ -379,6 +385,19 @@ temporary files were cleaned afterward. This run also caught a live-only hang:
 the blocking HTTP client had initially been invoked directly inside the async
 Tauri command; moving the deploy body to `spawn_blocking` (and exercising that
 async wrapper in the Tauri test) resolved it.
+
+A fifth live CDP run exercised the finality controls after the same build/verify
+flow: entering the mock RPC URL, key file, chain id `31337`, confirmations `3`,
+finality timeout `10` and checking **Wait for finalized block** produced **Receipt
+written | CanvasMyContract** with `confirmations: 3 (required 3) | finalized:
+true | finalized block: 18
+(0xcdcd...cdcd)` alongside the same verified contract address, transaction hash,
+block 17 and 106-byte runtime match. No alerts remained. The mock capture showed
+two receipt polls, two head polls, two finalized-block polls, one canonical
+block lookup at receipt height, and the expected `eth_getCode`; the receipt
+recorded `confirmations: 3`, `required_confirmations: 3`, `finalized: true`,
+finalized block 18/hash and five notes, with key, mock URL and raw transaction
+absent. The build folder and temporary files were cleaned afterward.
 
 ## Artifact packaging and verification
 
@@ -577,7 +596,8 @@ constants.
 [--chain-id <N>] (--private-key-env <VAR> | --private-key-file <FILE>)
 [--trusted-signers <FILE>] [--nonce <N>] [--gas-limit <N>]
 [--max-fee-per-gas <WEI> --max-priority-fee-per-gas <WEI>]
-[--receipt-timeout-seconds <N>] [--receipt-out <FILE>] [--solc-script <FILE>]
+[--receipt-timeout-seconds <N>] [--confirmations <N>] [--finalized]
+[--finality-timeout-seconds <N>] [--receipt-out <FILE>] [--solc-script <FILE>]
 [--tx-script <FILE>] [--json]` performs a real EIP-1559 contract-creation
 deployment:
 
@@ -611,43 +631,73 @@ deployment:
 7. The receipt must have matching `transactionHash`, `status == 0x1`,
    `contractAddress` equal to the locally expected sender+nonce address,
    matching `from`, null/absent `to`, and present `blockNumber`, `blockHash` and
-   `gasUsed`. Then `eth_getCode(contractAddress, "latest")` must equal
+   `gasUsed`.
+8. With the default confirmations=1 and no `--finalized`, no extra RPC calls are
+   made and one confirmation is recorded. With `--confirmations <N>` above 1 or
+   `--finalized`, the command polls the node head (`eth_blockNumber`) and, when
+   requested, `eth_getBlockByNumber("finalized", false)`. Observed confirmations
+   are `head - receipt.blockNumber + 1`; both the required confirmations and a
+   finalized block number at or above the receipt block must be reached. Then
+   the canonical block at the receipt height (`eth_getBlockByNumber("0x...",
+   false)`) must exist with the receipt's exact block number and block hash.
+   Polling stops on timeout (`--finality-timeout-seconds`, default 120; `0`
+   performs one check) and writes no receipt. A null finalized block fails
+   immediately as unsupported finality; a different canonical hash fails
+   immediately as no-longer-canonical/reorged. The observed confirmation count,
+   required confirmations, finalized flag and finalized block number/hash are
+   recorded.
+9. Then `eth_getCode(contractAddress, "latest")` must equal
    `contract.runtime.hex` byte-for-byte.
-8. Only then is `canvas.evm-deployment-receipt.v1` written (pretty JSON,
+10. Only then is `canvas.evm-deployment-receipt.v1` written (pretty JSON,
    default path or `--receipt-out`), and `--json` prints
    `canvas.evm-deploy-report.v1` as `{schema, receipt_path, receipt}`. Failed,
-   reverted, mismatched or timed-out deployments write no receipt; if a
-   broadcast later fails to write its receipt, the error names the transaction
-   hash.
+   reverted, mismatched, unfinalized or timed-out deployments write no receipt;
+   if a broadcast later fails to write its receipt, the error names the
+   transaction hash.
 
 `canvas.evm-deployment-receipt.v1` records backend/build/contract metadata,
 chain id, EIP-1559 transaction type, deployer, nonce, contract address,
-transaction hash, block number/hash, gas used/limit, effective/max/priority
-fees and value, `confirmed: true`, `on_chain_code_verified: true`, source/
-bytecode/runtime hashes and lengths, deployed runtime code length/hash,
-`runtime_matches_build: true`, canonical `build_manifest_sha256`, and four
-limitation notes. It intentionally contains no private key, signed raw
-transaction, or RPC URL (so endpoint credentials are not persisted).
+transaction hash, block number/hash, `confirmations` (observed at write time),
+`required_confirmations`, `finalized`, optional `finalized_block_number`/
+`finalized_block_hash` (present only when finalized verification was requested
+and passed), gas used/limit, effective/max/priority fees and value,
+`confirmed: true`, `on_chain_code_verified: true`, source/bytecode/runtime
+hashes and lengths, deployed runtime code length/hash,
+`runtime_matches_build: true`, canonical `build_manifest_sha256`, and five
+limitation notes. Receipts written before finality fields existed remain
+deserializable with defaults (confirmations/required=1, finalized=false, no
+finalized block fields). The receipt intentionally contains no private key,
+signed raw transaction, or RPC URL (so endpoint credentials are not persisted).
 
-`evm deploy` broadcasts exactly one transaction per invocation and has no
-automatic retry, replacement transaction, EIP-4844/blob, legacy-transaction or
-finality/reorg handling beyond the returned receipt. Value is fixed to zero and
-the generated constructors take no arguments. It never overwrites a receipt.
+`evm deploy` broadcasts exactly one transaction per invocation. It has no
+automatic retry, replacement transaction, EIP-4844/blob or legacy-transaction
+support. Opt-in confirmation/finalized checks rely on node-reported head and
+finalized blocks plus one canonical-block hash check at receipt height; there
+is no further reorg monitoring after the receipt is written or automatic
+replacement. Value is fixed to zero and the generated constructors take no
+arguments. It never overwrites a receipt.
 Both the CLI and the desktop editor expose this RPC broadcast path and receipt
 (the desktop form accepts keys only as env/file references). `frontend/scripts/evm_mock_rpc.cjs` is a test-only
 mock JSON-RPC server that decodes submitted EIP-1559 transactions with
-`@ethereumjs/tx` and can simulate delayed/reverted receipts or mismatched
-code; it is never used by the deploy command itself.
+`@ethereumjs/tx` and can simulate delayed/reverted receipts, mismatched code,
+advancing heads, finalized blocks and canonical-hash mismatches; it is never
+used by the deploy command itself.
 
 Rust API: `evm::{deploy_evm_artifact, EvmDeployOptions,
 EvmDeploymentReceipt, EvmDeploymentReport, default_evm_tx_script,
 parse_wei_amount}` with `EVM_DEPLOY_*` constants. `tests/evm_deploy_tests.rs`
-(2 tests) covers the signed-build trusted deployment happy path (helper
+(4 tests) covers the signed-build trusted deployment happy path (helper
 transaction fields, fee/gas/nonce RPC calls, two receipt polls, receipt file,
-code/hash/address parity, no secret/URL/raw-tx persistence) and fail-closed
-guards for wrong chain id, reverted receipt, on-chain code mismatch, existing
-receipt refusal before RPC, unsigned build under a trust policy, and invalid
-fee flag text; tests skip if Node/solc/`@ethereumjs` dependencies are missing.
+code/hash/address parity, default confirmations/finality fields, legacy-receipt
+deserialization, no secret/URL/raw-tx persistence), fail-closed guards for
+wrong chain id, reverted receipt, on-chain code mismatch, existing-receipt
+refusal before RPC, unsigned build under a trust policy, invalid fee flag text
+and zero confirmations; a confirmations=3 + finalized happy path with advancing
+head/finalized blocks (two polls each, canonical lookup, receipt fields/file
+parity); and finality failures for insufficient confirmations timeout,
+unsupported/null finalized block, non-canonical/reorg block hash and finalized
+block below receipt height (all write no receipt and never call `eth_getCode`).
+Tests skip if Node/solc/`@ethereumjs` dependencies are missing.
 The manual pre-test smoke run with explicit `--nonce`/`--gas-limit`/fee flags
 and `--receipt-out` also produced a verified receipt.
 
@@ -847,11 +897,11 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: richer deployment lifecycle handling
-(retries, replacement transactions and
-finality beyond the returned receipt), typed cross-contract arguments/return
-values and interface imports, signature parity (`VerifySignature` is still
-refused; no trusted Solidity Ed25519 verifier is integrated), broader
+Remaining EVM work is substantial: automatic retry/replacement transactions
+and deeper reorg/finality monitoring beyond node-reported confirmation checks,
+typed cross-contract arguments/return values and interface imports, signature
+parity (`VerifySignature` is still refused; no trusted Solidity Ed25519
+verifier is integrated), broader
 edge-case execution vectors (including richer unit usage),
 OpenZeppelin/upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the

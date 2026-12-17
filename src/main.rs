@@ -246,6 +246,9 @@ enum Commands {
     },
 }
 
+// Clap subcommands keep typed flag fields; boxing them would complicate the
+// generated parser. The deploy variant intentionally holds the most options.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum EvmCommands {
     /// Lower a graph or CCL contract and write prototype Solidity source
@@ -373,6 +376,15 @@ enum EvmCommands {
         /// Seconds to wait for a transaction receipt (default: 120)
         #[arg(long = "receipt-timeout-seconds")]
         receipt_timeout_secs: Option<u64>,
+        /// Required confirmations including the receipt block (default: 1; 1 skips extra confirmation RPC calls)
+        #[arg(long)]
+        confirmations: Option<u64>,
+        /// Wait until the receipt block is finalized and still canonical before writing the receipt
+        #[arg(long, default_value_t = false)]
+        finalized: bool,
+        /// Seconds to wait for confirmations/finalized-block checks (default: 120)
+        #[arg(long = "finality-timeout-seconds")]
+        finality_timeout_secs: Option<u64>,
         /// Receipt file path (default: canvas.evm-deployment-receipt.json in the build directory)
         #[arg(long)]
         receipt_out: Option<String>,
@@ -1199,6 +1211,9 @@ fn main() -> CanvasResult<()> {
                 max_fee_per_gas,
                 max_priority_fee_per_gas,
                 receipt_timeout_secs,
+                confirmations,
+                finalized,
+                finality_timeout_secs,
                 receipt_out,
                 trusted_signers,
                 solc_script,
@@ -1225,6 +1240,9 @@ fn main() -> CanvasResult<()> {
                         max_fee_per_gas,
                         max_priority_fee_per_gas,
                         receipt_timeout_secs: *receipt_timeout_secs,
+                        confirmations: *confirmations,
+                        finalized: *finalized,
+                        finality_timeout_secs: *finality_timeout_secs,
                         receipt_out: receipt_out.as_deref().map(std::path::PathBuf::from),
                         solc_script: solc_script.clone(),
                         tx_script: tx_script.clone(),
@@ -1865,6 +1883,16 @@ fn evm_deploy(
         );
         if let Some(price) = &receipt.effective_gas_price_wei {
             info!("Effective gas price: {price} wei");
+        }
+        info!(
+            "Confirmations: {} (required {}) | finalized: {}",
+            receipt.confirmations, receipt.required_confirmations, receipt.finalized
+        );
+        if let (Some(number), Some(hash)) = (
+            receipt.finalized_block_number,
+            receipt.finalized_block_hash.as_deref(),
+        ) {
+            info!("Finalized block: {number} ({hash})");
         }
         info!(
             "On-chain runtime code: {} bytes, matches contract.runtime.hex ({})",

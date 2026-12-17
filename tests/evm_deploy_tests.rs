@@ -351,6 +351,11 @@ fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
     assert!(tx_hash.starts_with("0x"));
     assert_eq!(receipt["block_number"], 17);
     assert_eq!(receipt["block_hash"], format!("0x{}", "ab".repeat(32)));
+    assert_eq!(receipt["confirmations"], 1);
+    assert_eq!(receipt["required_confirmations"], 1);
+    assert_eq!(receipt["finalized"], false);
+    assert!(receipt.get("finalized_block_number").is_none());
+    assert!(receipt.get("finalized_block_hash").is_none());
     assert_eq!(receipt["gas_used"], 210000);
     assert_eq!(receipt["gas_limit"], 250000);
     assert_eq!(receipt["effective_gas_price_wei"], "2000000000");
@@ -382,8 +387,31 @@ fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
         receipt["build_manifest_sha256"],
         evm_build_manifest_sha256(&manifest).unwrap()
     );
-    assert_eq!(receipt["notes"].as_array().map(Vec::len), Some(4));
+    assert_eq!(receipt["notes"].as_array().map(Vec::len), Some(5));
     assert!(receipt_text.contains("written only after"));
+    assert!(receipt["notes"][4]
+        .as_str()
+        .unwrap()
+        .contains("Confirmation and finalized-block checks"));
+    // Older receipts without finality fields remain deserializable with defaults.
+    let mut legacy_receipt = receipt.clone();
+    let legacy_obj = legacy_receipt.as_object_mut().unwrap();
+    for key in [
+        "confirmations",
+        "required_confirmations",
+        "finalized",
+        "finalized_block_number",
+        "finalized_block_hash",
+    ] {
+        legacy_obj.remove(key);
+    }
+    let legacy: canvas_contracts::evm::EvmDeploymentReceipt =
+        serde_json::from_value(legacy_receipt).unwrap();
+    assert_eq!(legacy.confirmations, 1);
+    assert_eq!(legacy.required_confirmations, 1);
+    assert!(!legacy.finalized);
+    assert_eq!(legacy.finalized_block_number, None);
+    assert_eq!(legacy.finalized_block_hash, None);
     // Secrets/endpoints/raw transactions are not persisted.
     assert!(!receipt_text.contains(TEST_PRIVATE_KEY));
     assert!(!receipt_text.contains(&format!("0x{}", "11".repeat(32))));
@@ -406,6 +434,9 @@ fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
         ]
     );
     assert_eq!(capture["receiptPolls"], 2);
+    assert_eq!(capture["headPolls"], 0);
+    assert_eq!(capture["finalizedPolls"], 0);
+    assert_eq!(capture["receiptBlockLookups"], 0);
     assert_eq!(capture["codeFor"], CONTRACT_ADDRESS);
     let tx = &capture["tx"];
     assert_eq!(tx["sender"], DEPLOYER);
@@ -552,5 +583,258 @@ fn evm_cli_deploy_refuses_wrong_chain_reverted_code_mismatch_and_existing_receip
         .output()
         .expect("run invalid-fee deploy");
     assert_failure_contains(&bad_fee, "invalid wei amount");
+
+    // Zero confirmations is rejected locally before any RPC interaction.
+    let bad_confirmations = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--private-key-file",
+            &path_string(&key_path),
+            "--confirmations",
+            "0",
+        ])
+        .output()
+        .expect("run zero-confirmations deploy");
+    assert_failure_contains(&bad_confirmations, "confirmations must be at least 1");
+    assert!(!expected_receipt.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evm_cli_deploy_waits_for_confirmations_and_finalized_block() {
+    if !toolchain_ready() {
+        eprintln!(
+            "skipping EVM deploy finality test: Node/solc/@ethereumjs dependencies unavailable"
+        );
+        return;
+    }
+    let root = temp_dir("finality-ok");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    let finalized_hash = format!("0x{}", "cd".repeat(32));
+    let capture_path = root.join("capture-finality.json");
+    let config_path = write_mock_config(
+        &root,
+        "mock-finality.json",
+        &capture_path,
+        &runtime_code,
+        json!({
+            "receiptBlockNumber": 17,
+            "headBlockNumber": 17,
+            "headBlockIncrement": 2,
+            "finalizedBlockNumber": 16,
+            "finalizedBlockIncrement": 2,
+            "finalizedBlockHash": finalized_hash.clone(),
+        }),
+    );
+    let mock = MockRpc::start(&config_path);
+    let mock_url = mock.url.clone();
+    let output = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--rpc-url",
+            &mock_url,
+            "--chain-id",
+            "31337",
+            "--private-key-file",
+            &path_string(&key_path),
+            "--receipt-timeout-seconds",
+            "10",
+            "--confirmations",
+            "3",
+            "--finalized",
+            "--finality-timeout-seconds",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("run finality deploy");
+    let report = parse_json(&output);
+    let capture = read_capture(&capture_path);
+    drop(mock);
+
+    assert_eq!(report["schema"], "canvas.evm-deploy-report.v1");
+    assert_eq!(report["receipt_path"], path_string(&expected_receipt));
+    assert!(expected_receipt.is_file());
+    let receipt_value = report["receipt"].clone();
+    let receipt = &receipt_value;
+    assert_eq!(receipt["schema"], "canvas.evm-deployment-receipt.v1");
+    assert_eq!(receipt["contract_address"], CONTRACT_ADDRESS);
+    assert_eq!(receipt["block_number"], 17);
+    assert_eq!(receipt["block_hash"], format!("0x{}", "ab".repeat(32)));
+    assert_eq!(receipt["confirmations"], 3);
+    assert_eq!(receipt["required_confirmations"], 3);
+    assert_eq!(receipt["finalized"], true);
+    assert_eq!(receipt["finalized_block_number"], 18);
+    assert_eq!(receipt["finalized_block_hash"], finalized_hash);
+    assert_eq!(receipt["confirmed"], true);
+    assert_eq!(receipt["on_chain_code_verified"], true);
+    assert_eq!(receipt["runtime_matches_build"], true);
+    assert_eq!(receipt["notes"].as_array().map(Vec::len), Some(5));
+    assert!(receipt["notes"][4]
+        .as_str()
+        .unwrap()
+        .contains("canonical-block hash check"));
+    let receipt_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&expected_receipt).unwrap()).unwrap();
+    assert_eq!(receipt_file, receipt_value);
+    let receipt_text = std::fs::read_to_string(&expected_receipt).unwrap();
+    assert!(!receipt_text.contains(TEST_PRIVATE_KEY));
+    assert!(!receipt_text.contains(&mock_url));
+    assert!(!receipt_text.contains("rawTransaction"));
+
+    assert_eq!(
+        calls(&capture),
+        vec![
+            "eth_chainId",
+            "eth_getTransactionCount",
+            "eth_maxPriorityFeePerGas",
+            "eth_getBlockByNumber",
+            "eth_estimateGas",
+            "eth_sendRawTransaction",
+            "eth_getTransactionReceipt",
+            "eth_blockNumber",
+            "eth_getBlockByNumber",
+            "eth_blockNumber",
+            "eth_getBlockByNumber",
+            "eth_getBlockByNumber",
+            "eth_getCode",
+        ]
+    );
+    assert_eq!(capture["receiptPolls"], 1);
+    assert_eq!(capture["headPolls"], 2);
+    assert_eq!(capture["finalizedPolls"], 2);
+    assert_eq!(capture["receiptBlockLookups"], 1);
+    assert_eq!(capture["codeFor"], CONTRACT_ADDRESS);
+    assert_eq!(capture["tx"]["computedContractAddress"], CONTRACT_ADDRESS);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evm_cli_deploy_finality_failures_write_no_receipt() {
+    if !toolchain_ready() {
+        eprintln!("skipping EVM deploy finality failure test: Node/solc/@ethereumjs dependencies unavailable");
+        return;
+    }
+    let root = temp_dir("finality-fail");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+
+    // Insufficient confirmations with a zero timeout: one head poll, no receipt.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "finality-timeout",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({ "headBlockNumber": 17, "headBlockIncrement": 0 }),
+        Some("31337"),
+        &["--confirmations", "3", "--finality-timeout-seconds", "0"],
+    );
+    assert_failure_contains(
+        &output,
+        "timed out after 0s waiting for deployment finality",
+    );
+    assert_failure_contains(&output, "needed 3 confirmations at head 17, observed 1");
+    assert!(!expected_receipt.exists());
+    assert_eq!(capture["headPolls"], 1);
+    assert_eq!(capture["finalizedPolls"], 0);
+    assert!(calls(&capture).contains(&"eth_sendRawTransaction".to_string()));
+    assert!(!calls(&capture).contains(&"eth_getCode".to_string()));
+
+    // A node that returns null for the finalized tag is refused without a receipt.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "finality-unsupported",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({ "headBlockNumber": 17 }),
+        Some("31337"),
+        &["--finalized", "--finality-timeout-seconds", "5"],
+    );
+    assert_failure_contains(&output, "returned no finalized block");
+    assert_failure_contains(&output, "may not support finality");
+    assert!(!expected_receipt.exists());
+    assert_eq!(capture["headPolls"], 1);
+    assert_eq!(capture["finalizedPolls"], 1);
+    assert!(!calls(&capture).contains(&"eth_getCode".to_string()));
+
+    // A canonical block hash different from the receipt block hash means a reorg:
+    // fail closed even though both confirmation and finalized thresholds are met.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "finality-reorg",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({
+            "headBlockNumber": 20,
+            "finalizedBlockNumber": 100,
+            "finalizedBlockHash": format!("0x{}", "cd".repeat(32)),
+            "canonicalBlockHash": format!("0x{}", "ef".repeat(32)),
+        }),
+        Some("31337"),
+        &[
+            "--confirmations",
+            "2",
+            "--finalized",
+            "--finality-timeout-seconds",
+            "5",
+        ],
+    );
+    assert_failure_contains(&output, "is no longer canonical");
+    assert_failure_contains(&output, &format!("0x{}", "ef".repeat(32)));
+    assert!(!expected_receipt.exists());
+    assert_eq!(capture["headPolls"], 1);
+    assert_eq!(capture["finalizedPolls"], 1);
+    assert_eq!(capture["receiptBlockLookups"], 1);
+    assert!(!calls(&capture).contains(&"eth_getCode".to_string()));
+
+    // Finalized block below the receipt height: timeout without writing a receipt.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "finalized-timeout",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({
+            "headBlockNumber": 17,
+            "finalizedBlockNumber": 16,
+            "finalizedBlockIncrement": 0,
+        }),
+        Some("31337"),
+        &["--finalized", "--finality-timeout-seconds", "0"],
+    );
+    assert_failure_contains(
+        &output,
+        "timed out after 0s waiting for deployment finality",
+    );
+    assert_failure_contains(
+        &output,
+        "latest finalized block 16 is behind receipt block 17",
+    );
+    assert!(!expected_receipt.exists());
+    assert_eq!(capture["headPolls"], 1);
+    assert_eq!(capture["finalizedPolls"], 1);
+    assert_eq!(capture["receiptBlockLookups"], 0);
+    assert!(!calls(&capture).contains(&"eth_getCode".to_string()));
     let _ = std::fs::remove_dir_all(root);
 }

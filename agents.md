@@ -745,22 +745,27 @@ signatures never satisfy `--trusted-signers`.
   EIP-1559 creation tx locally (`frontend/scripts/evm_tx.cjs`,
   `@ethereumjs/tx`), broadcasts over JSON-RPC, derives chain/nonce/fee/estimate
   unless overridden, polls the receipt, requires status 1 + expected sender+
-  nonce contractAddress + `eth_getCode` == runtime, then writes
-  `canvas.evm-deployment-receipt.v1` (report `canvas.evm-deploy-report.v1` for
-  `--json`). No key/raw tx/RPC URL stored; failures write no receipt; existing
-  receipts refused pre-RPC. 2 tests in `tests/evm_deploy_tests.rs` use
-  `evm_mock_rpc.cjs`; `src/evm/deploy.rs`.
+  nonce contractAddress, optional `--confirmations N`/`--finalized` waits
+  (`eth_blockNumber`, finalized block, canonical receipt-block hash;
+  `--finality-timeout-seconds`), then `eth_getCode` == runtime and writes
+  `canvas.evm-deployment-receipt.v1` (`confirmations`, `required_confirmations`,
+  `finalized`, optional finalized block number/hash; no key/raw tx/RPC URL
+  stored; legacy receipts default to 1 confirmation/unfinalized; failures write
+  no receipt; existing receipts refused pre-RPC). 4 tests in
+  `tests/evm_deploy_tests.rs` use `evm_mock_rpc.cjs` (head/finalized/canonical
+  simulation); `src/evm/deploy.rs`.
   Desktop deploy: Tauri `evm_deploy_command(EvmDeployRequest)` runs the blocking
   deploy body on `spawn_blocking` (camelCase request; key only env-var name/file
   path; `parse_wei_amount`, `TrustedSigners::load`) + `TauriService.evmDeploy` +
   panel **Network deployment (JSON-RPC)** (RPC URL, optional chain id/timeout,
-  key env/file, trusted signers; advanced nonce/gas/fees/receipt-out) with
-  receipt card and role=alert errors, reset on graph/build. Live CDP verified
-  wrong-chain alert + receipt card/capture; Vite watcher ignores `src-tauri/**`.
-  Richer retry/replacement/finality handling remains unimplemented (CLI/desktop
-  `evm deploy` are the real RPC paths); value-bearing non-native routes, typed
-  cross-contract arguments/return values, composite types and `VerifySignature`
-  are refused with reasons.
+  key env/file, trusted signers; advanced nonce/gas/fees/receipt-out/
+  confirmations/finality timeout/finalized checkbox) with receipt card
+  (confirmations/finalized/block) and role=alert errors, reset on graph/build.
+  Live CDP verified wrong-chain alert + finality receipt card/capture; Vite
+  watcher ignores `src-tauri/**`. Automatic retry/replacement and deeper reorg
+  monitoring remain unimplemented (CLI/desktop `evm deploy` are real RPC paths);
+  value-bearing non-native routes, typed cross-contract arguments/return
+  values, composite types and `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,tx,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
@@ -774,14 +779,10 @@ signatures never satisfy `--trusted-signers`.
   `tests/evm_execution_tests.rs` (16 tests) compiles with pinned solc and runs
   bytecode on the local ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs`,
   comparing events, storage, revert atomicity/typestate and environment with the
-  CoreIR interpreter: fixtures; token transfer; typestate; bounded amount/scalar
-  maps; SHA-256; checked arithmetic/comparisons/logic/If; environment/header;
-  AccessControl role/actor guards; CCL Token mint/burn, Vault Payment, Escrow
-  payment+actor+role+native release; adversarial reentrancy callback (write
-  blocked, read allowed, lock clears); and value-less `CallContract` route
-  dispatch to an auxiliary `notify()` target (selector, nested events, EOA
-  recipient, CoreIR send parity). See `docs/reference/evm-backend.md` for the
-  detailed scenario inventory.
+  CoreIR interpreter across fixtures, token/payment/escrow, access guards,
+  typestate, bounded maps, hashing, environment, reentrancy and value-less
+  `CallContract` route scenarios. See `docs/reference/evm-backend.md` for the
+  detailed inventory.
   The test-only harness handles ABI bool/int128/bytes32/unit words and indexed
   topics, optional block headers, recursive OZ imports, per-call value, raw
   string/bytes map slots, `balanceReads`/`balances`/`contractBalance`, optional

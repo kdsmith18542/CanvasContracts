@@ -6,9 +6,12 @@
 // stdout, and serves enough JSON-RPC methods to exercise the deployment
 // client: chain id, nonce, fees, gas estimate, sendRawTransaction (decodes the
 // signed EIP-1559 transaction with @ethereumjs/tx and derives its sender,
-// hash and contract address), receipt polling, and eth_getCode. Configuration
-// can force failures (send error, reverted receipt, wrong code/hash/address,
-// delayed receipts). It is a test oracle only and never talks to a chain.
+// hash and contract address), receipt polling, eth_getCode, and head/finalized
+// block lookups for confirmation/finality tests. Configuration can force
+// failures (send error, reverted receipt, wrong code/hash/address, delayed
+// receipts, unsupported finality, canonical block-hash mismatch) and advance
+// the simulated head or finalized block per poll. It is a test oracle only and
+// never talks to a chain.
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -37,20 +40,117 @@ const defaults = {
   receiptBlockNumber: 17,
   receiptStatus: '0x1',
   pendingReceiptCalls: 0,
+  headBlockIncrement: 0,
+  finalizedBlockNumber: null,
+  finalizedBlockIncrement: 0,
+  finalizedBlockHash: '0x' + 'cd'.repeat(32),
 };
 for (const [key, value] of Object.entries(defaults)) {
   if (cfg[key] === undefined) cfg[key] = value;
+}
+if (cfg.headBlockNumber === undefined || cfg.headBlockNumber === null) {
+  cfg.headBlockNumber = cfg.receiptBlockNumber;
+}
+if (cfg.canonicalBlockHash === undefined || cfg.canonicalBlockHash === null) {
+  cfg.canonicalBlockHash = cfg.receiptBlockHash;
 }
 
 function quantity(value) {
   return '0x' + BigInt(value).toString(16);
 }
 
-function blockHash(value) {
+function configuredHash(value, label) {
   if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
-    throw new Error('config receiptBlockHash must be 0x-prefixed 32-byte hex');
+    throw new Error(`config ${label} must be 0x-prefixed 32-byte hex`);
   }
   return value.toLowerCase();
+}
+
+function blockHash(value) {
+  return configuredHash(value, 'receiptBlockHash');
+}
+
+function blockQuantity(value, label) {
+  try {
+    const parsed = BigInt(value);
+    if (parsed < 0n) throw new Error('negative');
+    return parsed;
+  } catch {
+    throw new Error(`config ${label} must be a non-negative integer`);
+  }
+}
+
+const blockState = {
+  head: blockQuantity(cfg.headBlockNumber, 'headBlockNumber'),
+  headIncrement: blockQuantity(cfg.headBlockIncrement, 'headBlockIncrement'),
+  finalized:
+    cfg.finalizedBlockNumber === null
+      ? null
+      : blockQuantity(cfg.finalizedBlockNumber, 'finalizedBlockNumber'),
+  finalizedIncrement: blockQuantity(
+    cfg.finalizedBlockIncrement,
+    'finalizedBlockIncrement',
+  ),
+};
+
+function rpcBlock(number, hash) {
+  const result = {
+    number: quantity(number),
+    hash,
+    parentHash: '0x' + '00'.repeat(32),
+    timestamp: '0x65000000',
+    gasLimit: '0x1c9c380',
+    gasUsed: '0x0',
+    transactions: [],
+  };
+  if (cfg.baseFeePerGas !== null && cfg.baseFeePerGas !== undefined) {
+    result.baseFeePerGas = quantity(cfg.baseFeePerGas);
+  }
+  return result;
+}
+
+function canonicalHash() {
+  return configuredHash(cfg.canonicalBlockHash, 'canonicalBlockHash');
+}
+
+function getBlockByNumber(params) {
+  const tag = String((params && params[0]) !== undefined ? params[0] : '').toLowerCase();
+  const receiptBlockNumber = BigInt(cfg.receiptBlockNumber);
+  if (tag === 'latest') {
+    const head = blockState.head;
+    const hash =
+      head === receiptBlockNumber
+        ? canonicalHash()
+        : configuredHash(
+            cfg.headBlockHash || '0x' + 'ef'.repeat(32),
+            'headBlockHash',
+          );
+    return rpcBlock(head, hash);
+  }
+  if (tag === 'finalized') {
+    state.finalizedPolls += 1;
+    if (blockState.finalized === null) {
+      return null;
+    }
+    const current = blockState.finalized;
+    blockState.finalized += blockState.finalizedIncrement;
+    return rpcBlock(
+      current,
+      configuredHash(cfg.finalizedBlockHash, 'finalizedBlockHash'),
+    );
+  }
+  if (/^0x[0-9a-f]+$/.test(tag)) {
+    const number = BigInt(tag);
+    if (number === receiptBlockNumber) {
+      state.receiptBlockLookups += 1;
+      return rpcBlock(number, canonicalHash());
+    }
+    return rpcBlock(
+      number,
+      configuredHash(cfg.headBlockHash || '0x' + 'ef'.repeat(32), 'headBlockHash'),
+    );
+  }
+  throw new Error(`unsupported mock block tag ${String(params && params[0])}`);
 }
 
 const state = {
@@ -58,6 +158,9 @@ const state = {
   tx: null,
   sent: null,
   receiptPolls: 0,
+  headPolls: 0,
+  finalizedPolls: 0,
+  receiptBlockLookups: 0,
   codeCalls: 0,
   codeFor: null,
 };
@@ -121,19 +224,16 @@ function handleRpc(request) {
       case 'eth_maxPriorityFeePerGas':
         result = quantity(cfg.maxPriorityFeePerGas);
         break;
-      case 'eth_getBlockByNumber':
-        result = {
-          number: '0x10',
-          hash: blockHash(cfg.receiptBlockHash),
-          parentHash: '0x' + '00'.repeat(32),
-          timestamp: '0x65000000',
-          gasLimit: '0x1c9c380',
-          gasUsed: '0x0',
-          transactions: [],
-        };
-        if (cfg.baseFeePerGas !== null && cfg.baseFeePerGas !== undefined) {
-          result.baseFeePerGas = quantity(cfg.baseFeePerGas);
+      case 'eth_blockNumber':
+        state.headPolls += 1;
+        {
+          const current = blockState.head;
+          blockState.head += blockState.headIncrement;
+          result = quantity(current);
         }
+        break;
+      case 'eth_getBlockByNumber':
+        result = getBlockByNumber(params);
         break;
       case 'eth_estimateGas':
         result = quantity(cfg.gasEstimate);
