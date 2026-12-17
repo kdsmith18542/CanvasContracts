@@ -8,6 +8,7 @@ import {
     EvmDeployReportResult,
     EvmDeploymentPlanResult,
     EvmPackageResult,
+    EvmVerifyReceiptReportResult,
     TauriService,
 } from '../services/tauriService'
 import { VisualGraph } from '../types'
@@ -70,6 +71,16 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [deploying, setDeploying] = useState(false)
     const [deployResult, setDeployResult] = useState<EvmDeployReportResult | null>(null)
     const [deployError, setDeployError] = useState<string | null>(null)
+    const [verifyReceiptPath, setVerifyReceiptPath] = useState('')
+    const [verifyReceiptManifest, setVerifyReceiptManifest] = useState('')
+    const [verifyReceiptRpcUrl, setVerifyReceiptRpcUrl] = useState('')
+    const [verifyReceiptChainId, setVerifyReceiptChainId] = useState('')
+    const [verifyReceiptConfirmations, setVerifyReceiptConfirmations] = useState('')
+    const [verifyReceiptFinalized, setVerifyReceiptFinalized] = useState(false)
+    const [verifyReceiptTimeoutSeconds, setVerifyReceiptTimeoutSeconds] = useState('')
+    const [verifyingReceipt, setVerifyingReceipt] = useState(false)
+    const [receiptVerifyResult, setReceiptVerifyResult] = useState<EvmVerifyReceiptReportResult | null>(null)
+    const [receiptVerifyError, setReceiptVerifyError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
@@ -104,6 +115,15 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setDeployTrustedSigners('')
         setDeployResult(null)
         setDeployError(null)
+        setVerifyReceiptPath('')
+        setVerifyReceiptManifest('')
+        setVerifyReceiptRpcUrl('')
+        setVerifyReceiptChainId('')
+        setVerifyReceiptConfirmations('')
+        setVerifyReceiptFinalized(false)
+        setVerifyReceiptTimeoutSeconds('')
+        setReceiptVerifyResult(null)
+        setReceiptVerifyError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -129,6 +149,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setPlanError(null)
             setDeployResult(null)
             setDeployError(null)
+            setReceiptVerifyResult(null)
+            setReceiptVerifyError(null)
             try {
                 setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
             } catch {
@@ -206,6 +228,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setPlanError(null)
         setDeployResult(null)
         setDeployError(null)
+        setReceiptVerifyResult(null)
+        setReceiptVerifyError(null)
         try {
             const built = await TauriService.evmBuildGraph(graph, outDir)
             setBuildResult(built)
@@ -308,10 +332,58 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                 trustedSigners: deployTrustedSigners.trim() || null,
             })
             setDeployResult(response)
+            setVerifyReceiptPath(response.receipt_path)
+            setVerifyReceiptManifest(manifest)
+            setVerifyReceiptRpcUrl(rpcUrl)
+            setVerifyReceiptChainId(String(response.receipt.chain_id))
+            setVerifyReceiptConfirmations(String(response.receipt.required_confirmations))
+            setVerifyReceiptFinalized(response.receipt.finalized)
+            setVerifyReceiptTimeoutSeconds('')
+            setReceiptVerifyResult(null)
+            setReceiptVerifyError(null)
         } catch (err) {
             setDeployError(err instanceof Error ? err.message : 'EVM JSON-RPC deployment failed')
         } finally {
             setDeploying(false)
+        }
+    }
+
+    const handleVerifyReceipt = async () => {
+        const receipt = verifyReceiptPath.trim()
+        if (!receipt) {
+            setReceiptVerifyError('Enter a deployment receipt path, or deploy first to prefill it.')
+            return
+        }
+        let chainId: number | null
+        let confirmations: number | null
+        let timeoutSeconds: number | null
+        try {
+            chainId = parseOptionalUnsigned(verifyReceiptChainId, 'Chain ID')
+            confirmations = parseOptionalUnsigned(verifyReceiptConfirmations, 'Confirmations')
+            timeoutSeconds = parseOptionalUnsigned(verifyReceiptTimeoutSeconds, 'Finality timeout seconds')
+        } catch (err) {
+            setReceiptVerifyError(err instanceof Error ? err.message : 'Invalid verification option')
+            return
+        }
+        setVerifyingReceipt(true)
+        setReceiptVerifyError(null)
+        setReceiptVerifyResult(null)
+        try {
+            setReceiptVerifyResult(
+                await TauriService.evmVerifyReceipt({
+                    receipt,
+                    manifest: verifyReceiptManifest.trim() || null,
+                    rpcUrl: verifyReceiptRpcUrl.trim() || null,
+                    chainId,
+                    confirmations,
+                    finalized: verifyReceiptFinalized,
+                    finalityTimeoutSeconds: timeoutSeconds,
+                }),
+            )
+        } catch (err) {
+            setReceiptVerifyError(err instanceof Error ? err.message : 'EVM receipt verification failed')
+        } finally {
+            setVerifyingReceipt(false)
         }
     }
 
@@ -895,6 +967,155 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                         <div className="text-emerald-300/70 break-all">
                                             receipt: {deployResult.receipt_path}
                                         </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="border-t border-slate-800 pt-2 space-y-2">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-500">Verify deployment receipt</div>
+                                <p className="text-[10px] text-slate-400 leading-relaxed">
+                                    Re-verifies the build (pinned solc + 10 checks), validates receipt invariants and
+                                    derives the contract address from deployer+nonce. With an RPC URL it also re-queries the
+                                    transaction receipt, code at the receipt block, canonical block hash and recorded or
+                                    requested confirmations/finality. Leave the RPC URL blank for offline checks only.
+                                </p>
+                                <label className="block text-[10px] text-slate-400">
+                                    Receipt file
+                                    <input
+                                        data-testid="evm-verify-receipt-path"
+                                        value={verifyReceiptPath}
+                                        onChange={(event) => setVerifyReceiptPath(event.target.value)}
+                                        placeholder="Path to canvas.evm-deployment-receipt.json"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="block text-[10px] text-slate-400">
+                                        RPC URL (optional; blank = offline)
+                                        <input
+                                            data-testid="evm-verify-receipt-rpc-url"
+                                            value={verifyReceiptRpcUrl}
+                                            onChange={(event) => setVerifyReceiptRpcUrl(event.target.value)}
+                                            placeholder="https://... (blank = offline)"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                    <label className="block text-[10px] text-slate-400">
+                                        Chain ID (optional)
+                                        <input
+                                            data-testid="evm-verify-receipt-chain-id"
+                                            value={verifyReceiptChainId}
+                                            onChange={(event) => setVerifyReceiptChainId(event.target.value)}
+                                            placeholder="from receipt"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                </div>
+                                <details className="bg-slate-950/60 border border-slate-800 rounded px-2 py-1.5">
+                                    <summary className="cursor-pointer text-[10px] text-slate-400">Advanced verification options</summary>
+                                    <div className="mt-2 space-y-2">
+                                        <label className="block text-[10px] text-slate-400">
+                                            Build manifest path (optional; default: sibling canvas.evm-build.json)
+                                            <input
+                                                data-testid="evm-verify-receipt-manifest"
+                                                value={verifyReceiptManifest}
+                                                onChange={(event) => setVerifyReceiptManifest(event.target.value)}
+                                                placeholder="Path to canvas.evm-build.json next to the receipt"
+                                                spellCheck={false}
+                                                className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                            />
+                                        </label>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <label className="block text-[10px] text-slate-400">
+                                                Required confirmations
+                                                <input
+                                                    data-testid="evm-verify-receipt-confirmations"
+                                                    value={verifyReceiptConfirmations}
+                                                    onChange={(event) => setVerifyReceiptConfirmations(event.target.value)}
+                                                    placeholder="receipt recorded counts"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                            <label className="block text-[10px] text-slate-400">
+                                                Finality timeout (seconds)
+                                                <input
+                                                    data-testid="evm-verify-receipt-timeout-seconds"
+                                                    value={verifyReceiptTimeoutSeconds}
+                                                    onChange={(event) => setVerifyReceiptTimeoutSeconds(event.target.value)}
+                                                    placeholder="120"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                        </div>
+                                        <label className="flex items-start gap-2 text-[10px] text-slate-400">
+                                            <input
+                                                type="checkbox"
+                                                data-testid="evm-verify-receipt-finalized"
+                                                checked={verifyReceiptFinalized}
+                                                onChange={(event) => setVerifyReceiptFinalized(event.target.checked)}
+                                                className="mt-0.5 accent-emerald-500"
+                                            />
+                                            <span>Require a finalized block at/above the receipt when RPC verification is enabled</span>
+                                        </label>
+                                    </div>
+                                </details>
+                                <button
+                                    type="button"
+                                    data-testid="evm-verify-receipt-button"
+                                    onClick={handleVerifyReceipt}
+                                    disabled={verifyingReceipt}
+                                    className="w-full bg-emerald-950/40 hover:bg-emerald-900/40 disabled:opacity-50 border border-emerald-800 text-emerald-100 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                                >
+                                    {verifyingReceipt ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                    {verifyingReceipt ? 'Verifying receipt...' : 'Verify deployment receipt'}
+                                </button>
+                                {receiptVerifyError && (
+                                    <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                        <span className="break-words">{receiptVerifyError}</span>
+                                    </div>
+                                )}
+                                {receiptVerifyResult && (
+                                    <div data-testid="evm-verify-receipt-result" className="bg-emerald-950/30 border border-emerald-900 rounded p-2 text-[10px] text-emerald-200 space-y-1">
+                                        <div className="font-medium">Receipt verified | {receiptVerifyResult.receipt.contract_name}</div>
+                                        <div className="text-emerald-300/80">
+                                            mode: {receiptVerifyResult.mode} | checks passed: {receiptVerifyResult.checks.length}
+                                        </div>
+                                        <div className="text-emerald-300/80 break-all">
+                                            contract: {receiptVerifyResult.receipt.contract_address}
+                                        </div>
+                                        <div className="text-emerald-300/80 break-all">
+                                            transaction: {receiptVerifyResult.receipt.transaction_hash}
+                                        </div>
+                                        <div className="text-emerald-300/70 break-all">
+                                            build manifest: {receiptVerifyResult.manifest_path}
+                                        </div>
+                                        {receiptVerifyResult.rpc && (
+                                            <>
+                                                <div className="text-emerald-300/80 break-all">
+                                                    RPC chain {receiptVerifyResult.rpc.chain_id} | status {receiptVerifyResult.rpc.transaction_status} | block {receiptVerifyResult.rpc.block_number} ({receiptVerifyResult.rpc.block_hash})
+                                                </div>
+                                                <div className="text-emerald-300/80">
+                                                    confirmations: {receiptVerifyResult.rpc.confirmations} (required {receiptVerifyResult.rpc.required_confirmations}) | finality verified: {String(receiptVerifyResult.rpc.finality_verified)}
+                                                </div>
+                                                {receiptVerifyResult.rpc.finalized_block_number !== undefined && receiptVerifyResult.rpc.finalized_block_number !== null && (
+                                                    <div className="text-emerald-300/80 break-all">
+                                                        RPC finalized block: {receiptVerifyResult.rpc.finalized_block_number} ({receiptVerifyResult.rpc.finalized_block_hash})
+                                                    </div>
+                                                )}
+                                                <div className="text-emerald-300/80 break-all">
+                                                    RPC code at {receiptVerifyResult.rpc.code_block_tag}: {receiptVerifyResult.rpc.code_bytes} B | {receiptVerifyResult.rpc.code_sha256}
+                                                </div>
+                                            </>
+                                        )}
+                                        {!receiptVerifyResult.rpc && (
+                                            <div className="text-emerald-300/70">Offline checks only (no RPC URL supplied).</div>
+                                        )}
                                     </div>
                                 )}
                             </div>

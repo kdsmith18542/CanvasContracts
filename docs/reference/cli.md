@@ -876,6 +876,56 @@ canvas-contracts evm deploy --manifest dist/StorageRW.build/canvas.evm-build.jso
 | `--tx-script <FILE>` | Node transaction helper script (default `CANVAS_EVM_TX_SCRIPT` or `frontend/scripts/evm_tx.cjs`) |
 | `--json` | Emit a `canvas.evm-deploy-report.v1` JSON report on stdout |
 
+### `evm verify-receipt`
+
+Independently verify a persisted `canvas.evm-deployment-receipt.v1` receipt. No
+private key is needed and no transaction is sent. By default verification is
+offline: it re-verifies the build (pinned-solc recompilation and canonical
+build-manifest SHA-256), validates receipt invariants, derives the deployment
+address from `deployer` + `nonce` with the offline helper and requires receipt
+metadata, hashes/lengths, runtime parity and `build_manifest_sha256` to match
+the verified build. The manifest defaults to `canvas.evm-build.json` next to the
+receipt.
+
+With `--rpc-url`, it also checks the RPC chain id, `eth_getTransactionReceipt`
+fields (hash, success status, block, sender, contract address, null `to`, gas,
+effective gas price), the canonical receipt block hash at receipt height,
+recorded/requested confirmations and finality (including recorded finalized
+block canonicality), and `eth_getCode` at the receipt block against
+`contract.runtime.hex` byte-for-byte. The receipt's recorded observed/required
+confirmations are always enforced online; `--confirmations`/`--finalized` can
+raise requirements. `--rpc-url` must be explicit (no `CANVAS_EVM_RPC_URL`
+fallback; omit it for offline-only checks).
+
+Success emits `canvas.evm-receipt-verify.v1` (`verified: true`, `mode`
+`offline` or `json-rpc`, `checks`, echoed `receipt`, optional `rpc`, three
+notes); any failed check exits non-zero with no verified report. Receipts are
+unsigned and omit the signed raw transaction, so offline checks cannot recompute
+the transaction hash or establish publisher identity; online checks trust the
+configured endpoint at that point in time and do not monitor reorgs afterward.
+
+```bash
+canvas-contracts evm verify-receipt \
+  --receipt dist/StorageRW.build/canvas.evm-deployment-receipt.json --json
+canvas-contracts evm verify-receipt \
+  --receipt dist/StorageRW.build/canvas.evm-deployment-receipt.json \
+  --rpc-url http://127.0.0.1:8545 --chain-id 31337 --confirmations 3 \
+  --finalized --finality-timeout-seconds 120 --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-r, --receipt <FILE>` | Deployment receipt (`canvas.evm-deployment-receipt.json`) |
+| `-m, --manifest <FILE>` | Build manifest to verify against (default: sibling `canvas.evm-build.json`) |
+| `--rpc-url <URL>` | Explicit JSON-RPC endpoint for online re-verification; omit for offline checks only |
+| `--chain-id <N>` | Expected chain id; must match the receipt (and RPC when online) |
+| `--confirmations <N>` | Require at least this many confirmations online (must be >= 1; recorded counts also enforced) |
+| `--finalized` | Also require a finalized block covering the receipt online (recorded finality is enforced when present) |
+| `--finality-timeout-seconds <N>` | Online confirmation/finality wait timeout (default: 120; `0` checks once) |
+| `--solc-script <FILE>` | Node solc helper for build verification |
+| `--tx-script <FILE>` | Node transaction helper for offline contract-address derivation |
+| `--json` | Emit a `canvas.evm-receipt-verify.v1` JSON report on stdout |
+
 ### `evm plan`
 
 Run a local deployment dry-run/preflight for a built EVM artifact. First

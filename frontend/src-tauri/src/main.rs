@@ -20,8 +20,9 @@ use canvas_contracts::{
     evm::{
         build_evm_artifact, compile_graph_to_solidity, deploy_evm_artifact, package_evm_artifact,
         parse_wei_amount, plan_evm_deployment, verify_evm_artifact, verify_evm_build,
-        EvmArtifactInput, EvmArtifactManifest, EvmArtifactVerifyReport, EvmBuildManifest,
-        EvmBuildVerifyReport, EvmDeployOptions, EvmDeploymentPlan, EvmDeploymentReport,
+        verify_evm_deployment_receipt, EvmArtifactInput, EvmArtifactManifest,
+        EvmArtifactVerifyReport, EvmBuildManifest, EvmBuildVerifyReport, EvmDeployOptions,
+        EvmDeploymentPlan, EvmDeploymentReport, EvmReceiptVerifyOptions, EvmReceiptVerifyReport,
         EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
         EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, SOLIDITY_PRAGMA,
     },
@@ -441,6 +442,51 @@ async fn evm_deploy_command(request: EvmDeployRequest) -> Result<EvmDeploymentRe
     tauri::async_runtime::spawn_blocking(move || evm_deploy_command_impl(request))
         .await
         .map_err(|error| format!("EVM deployment task failed: {error}"))?
+}
+
+/// Request for desktop deployment-receipt verification. No keys are needed;
+/// `rpcUrl` enables live JSON-RPC checks and blank/absent means offline only.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvmVerifyReceiptRequest {
+    receipt: String,
+    manifest: Option<String>,
+    rpc_url: Option<String>,
+    chain_id: Option<u64>,
+    confirmations: Option<u64>,
+    finalized: Option<bool>,
+    finality_timeout_seconds: Option<u64>,
+    solc_script: Option<String>,
+    tx_script: Option<String>,
+}
+
+fn evm_verify_receipt_command_impl(
+    request: EvmVerifyReceiptRequest,
+) -> Result<EvmReceiptVerifyReport, String> {
+    let options = EvmReceiptVerifyOptions {
+        manifest: clean_optional(request.manifest),
+        rpc_url: clean_optional(request.rpc_url),
+        chain_id: request.chain_id,
+        confirmations: request.confirmations,
+        finalized: request.finalized.unwrap_or(false),
+        finality_timeout_secs: request.finality_timeout_seconds,
+        solc_script: clean_optional(request.solc_script),
+        tx_script: clean_optional(request.tx_script),
+    };
+    verify_evm_deployment_receipt(std::path::Path::new(&request.receipt), &options)
+        .map_err(|error| error.to_string())
+}
+
+/// Re-verify a deployment receipt against a freshly verified build, with
+/// optional live JSON-RPC transaction/code/finality checks. Runs on the
+/// blocking pool because RPC verification uses a blocking HTTP client.
+#[tauri::command]
+async fn evm_verify_receipt_command(
+    request: EvmVerifyReceiptRequest,
+) -> Result<EvmReceiptVerifyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || evm_verify_receipt_command_impl(request))
+        .await
+        .map_err(|error| format!("EVM receipt verification task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -919,6 +965,7 @@ fn main() {
             evm_verify_build_command,
             evm_plan_command,
             evm_deploy_command,
+            evm_verify_receipt_command,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1881,6 +1928,90 @@ mod tests {
         );
         assert!(capture["tx"]["raw"].as_str().unwrap().starts_with("0x02"));
         assert!(!receipt_text.contains(capture["tx"]["raw"].as_str().unwrap()));
+
+        let verify_request = |rpc_url: Option<String>| EvmVerifyReceiptRequest {
+            receipt: receipt_path.to_string_lossy().into_owned(),
+            manifest: Some(manifest.clone()),
+            rpc_url,
+            chain_id: Some(31337),
+            confirmations: None,
+            finalized: None,
+            finality_timeout_seconds: Some(5),
+            solc_script: None,
+            tx_script: None,
+        };
+        let offline =
+            tauri::async_runtime::block_on(evm_verify_receipt_command(verify_request(None)))
+                .expect("offline receipt verification must succeed");
+        assert_eq!(offline.schema, "canvas.evm-receipt-verify.v1");
+        assert!(offline.verified);
+        assert_eq!(offline.mode, "offline");
+        assert!(offline.rpc.is_none());
+        assert_eq!(offline.checks.len(), 4);
+        assert_eq!(offline.notes.len(), 3);
+        assert_eq!(offline.receipt, report.receipt);
+
+        let online = tauri::async_runtime::block_on(evm_verify_receipt_command(verify_request(
+            Some(mock_url.clone()),
+        )))
+        .expect("online receipt verification must succeed against the mock RPC");
+        assert_eq!(online.mode, "json-rpc");
+        assert!(online.verified);
+        assert_eq!(online.checks.len(), 11);
+        assert_eq!(online.receipt, report.receipt);
+        let rpc = online
+            .rpc
+            .as_ref()
+            .expect("online report must include RPC checks");
+        assert_eq!(rpc.chain_id, 31337);
+        assert_eq!(rpc.transaction_hash, receipt.transaction_hash);
+        assert_eq!(rpc.transaction_status, 1);
+        assert_eq!(rpc.block_number, 17);
+        assert_eq!(rpc.block_hash, format!("0x{}", "ab".repeat(32)));
+        assert_eq!(rpc.from, receipt.deployer);
+        assert_eq!(rpc.contract_address, receipt.contract_address);
+        assert_eq!(rpc.gas_used, 210000);
+        assert_eq!(rpc.effective_gas_price_wei.as_deref(), Some("2000000000"));
+        assert_eq!(rpc.code_block_tag, "0x11");
+        assert_eq!(rpc.code_bytes, response.manifest.runtime_bytecode_bytes);
+        assert_eq!(rpc.code_sha256, response.manifest.runtime_bytecode_sha256);
+        assert_eq!(rpc.canonical_block_number, 17);
+        assert_eq!(rpc.canonical_block_hash, format!("0x{}", "ab".repeat(32)));
+        assert_eq!(rpc.confirmations, 5);
+        assert_eq!(rpc.required_confirmations, 3);
+        assert!(rpc.finality_verified);
+        assert_eq!(rpc.finalized_block_number, Some(20));
+        assert_eq!(
+            rpc.finalized_block_hash.as_deref(),
+            Some(format!("0x{}", "cd".repeat(32)).as_str())
+        );
+        assert_eq!(rpc.checks.len(), 7);
+        let capture_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture_path).unwrap()).unwrap();
+        let calls_after: Vec<&str> = capture_after["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            &calls_after[calls.len()..],
+            &[
+                "eth_chainId",
+                "eth_getTransactionReceipt",
+                "eth_blockNumber",
+                "eth_getBlockByNumber",
+                "eth_getBlockByNumber",
+                "eth_getBlockByNumber",
+                "eth_getCode",
+            ]
+        );
+        assert_eq!(capture_after["receiptPolls"], 3);
+        assert_eq!(capture_after["headPolls"], 3);
+        assert_eq!(capture_after["finalizedPolls"], 3);
+        assert_eq!(capture_after["receiptBlockLookups"], 2);
+        assert_eq!(capture_after["codeCalls"], 2);
+        assert_eq!(capture_after["codeFor"], receipt.contract_address.as_str());
 
         drop(mock);
         let _ = std::fs::remove_dir_all(&root);

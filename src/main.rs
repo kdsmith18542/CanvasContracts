@@ -40,8 +40,9 @@ use canvas_contracts::{
     evm::{
         build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
         deploy_evm_artifact, package_evm_artifact, parse_wei_amount, plan_evm_deployment,
-        sign_evm_build, verify_evm_artifact, verify_evm_build_with_trust, EvmArtifactInput,
-        EvmCompilation, EvmDeployOptions, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
+        sign_evm_build, verify_evm_artifact, verify_evm_build_with_trust,
+        verify_evm_deployment_receipt, EvmArtifactInput, EvmCompilation, EvmDeployOptions,
+        EvmReceiptVerifyOptions, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
         EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA,
         EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA,
         EVM_BUILD_SIG_FILE, SOLIDITY_PRAGMA,
@@ -398,6 +399,39 @@ enum EvmCommands {
         #[arg(long)]
         tx_script: Option<String>,
         /// Emit a `canvas.evm-deploy-report.v1` JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify a deployment receipt against a freshly verified build and optional live JSON-RPC state
+    VerifyReceipt {
+        /// Deployment receipt file (canvas.evm-deployment-receipt.json)
+        #[arg(short, long)]
+        receipt: String,
+        /// Build manifest (default: canvas.evm-build.json next to the receipt)
+        #[arg(short, long)]
+        manifest: Option<String>,
+        /// JSON-RPC endpoint for online re-verification (omit for offline checks only; no env fallback)
+        #[arg(long)]
+        rpc_url: Option<String>,
+        /// Expected chain id; must match the receipt (and RPC when online)
+        #[arg(long)]
+        chain_id: Option<u64>,
+        /// Require at least this many confirmations online (recorded observed/required confirmations are also enforced)
+        #[arg(long)]
+        confirmations: Option<u64>,
+        /// Require a finalized block at/above the receipt (and any recorded finalized block) online
+        #[arg(long, default_value_t = false)]
+        finalized: bool,
+        /// Seconds to wait for online confirmation/finality checks (default: 120)
+        #[arg(long = "finality-timeout-seconds")]
+        finality_timeout_secs: Option<u64>,
+        /// Node solc helper script for build verification (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
+        #[arg(long)]
+        solc_script: Option<String>,
+        /// Node transaction helper for offline contract-address derivation (defaults to CANVAS_EVM_TX_SCRIPT or frontend/scripts/evm_tx.cjs)
+        #[arg(long)]
+        tx_script: Option<String>,
+        /// Emit a `canvas.evm-receipt-verify.v1` JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -1251,6 +1285,31 @@ fn main() -> CanvasResult<()> {
                     *json,
                 )?
             }
+            EvmCommands::VerifyReceipt {
+                receipt,
+                manifest,
+                rpc_url,
+                chain_id,
+                confirmations,
+                finalized,
+                finality_timeout_secs,
+                solc_script,
+                tx_script,
+                json,
+            } => evm_verify_receipt(
+                receipt,
+                EvmReceiptVerifyOptions {
+                    manifest: manifest.clone(),
+                    rpc_url: rpc_url.clone(),
+                    chain_id: *chain_id,
+                    confirmations: *confirmations,
+                    finalized: *finalized,
+                    finality_timeout_secs: *finality_timeout_secs,
+                    solc_script: solc_script.clone(),
+                    tx_script: tx_script.clone(),
+                },
+                *json,
+            )?,
             EvmCommands::Plan {
                 manifest,
                 deployer,
@@ -1899,6 +1958,55 @@ fn evm_deploy(
             receipt.deployed_runtime_bytes, receipt.deployed_runtime_sha256
         );
         info!("Deployment receipt written: {}", report.receipt_path);
+    }
+    Ok(())
+}
+
+fn evm_verify_receipt(
+    receipt: &str,
+    options: EvmReceiptVerifyOptions,
+    json: bool,
+) -> CanvasResult<()> {
+    let report = verify_evm_deployment_receipt(Path::new(receipt), &options)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        info!("Verified deployment receipt: {}", report.receipt_path);
+        info!(
+            "Mode: {} | checks passed: {}",
+            report.mode,
+            report.checks.len()
+        );
+        info!(
+            "Contract: {} | transaction: {}",
+            report.receipt.contract_address, report.receipt.transaction_hash
+        );
+        info!(
+            "Build manifest: {} ({})",
+            report.manifest_path, report.receipt.build_manifest_sha256
+        );
+        if let Some(rpc) = &report.rpc {
+            info!(
+                "RPC chain id {} | status {} at block {} ({})",
+                rpc.chain_id, rpc.transaction_status, rpc.block_number, rpc.block_hash
+            );
+            info!(
+                "Confirmations: {} (required {}) | finality verified: {}",
+                rpc.confirmations, rpc.required_confirmations, rpc.finality_verified
+            );
+            if let (Some(number), Some(hash)) = (
+                rpc.finalized_block_number,
+                rpc.finalized_block_hash.as_deref(),
+            ) {
+                info!("RPC finalized block: {number} ({hash})");
+            }
+            info!(
+                "On-chain code at {}: {} bytes, matches contract.runtime.hex ({})",
+                rpc.code_block_tag, rpc.code_bytes, rpc.code_sha256
+            );
+        } else {
+            info!("No RPC endpoint supplied: offline build/invariant verification only.");
+        }
     }
     Ok(())
 }

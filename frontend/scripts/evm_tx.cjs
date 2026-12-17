@@ -4,6 +4,7 @@
 // This helper performs no network I/O and never prints private key material.
 //
 //   { "action": "account", "privateKey": "0x..." }
+//   { "action": "contract-address", "sender": "0x...", "nonce": "0" }
 //   { "action": "sign", "privateKey": "0x...", "chainId": "31337",
 //     "nonce": "0", "gasLimit": "250000", "maxFeePerGas": "3000000000",
 //     "maxPriorityFeePerGas": "1000000000", "value": "0",
@@ -25,6 +26,7 @@ const {
 } = require('@ethereumjs/common');
 const {
   bytesToHex,
+  createAddressFromString,
   createContractAddress,
   hexToBytes,
   isValidPrivate,
@@ -164,6 +166,27 @@ function sign(request) {
   };
 }
 
+function contractAddress(request) {
+  const raw = request.sender;
+  if (typeof raw !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(raw.trim())) {
+    fail('sender must be a 0x-prefixed 20-byte hex address');
+  }
+  const sender = raw.trim().toLowerCase();
+  const nonce = bigIntField(request, 'nonce', 0n);
+  return {
+    schema: 'canvas.evm-tx-address.v1',
+    action: 'contract-address',
+    sender,
+    nonce: nonce.toString(),
+    contractAddress: createContractAddress(
+      createAddressFromString(sender),
+      nonce,
+    )
+      .toString()
+      .toLowerCase(),
+  };
+}
+
 function main() {
   const request = JSON.parse(fs.readFileSync(0, 'utf8'));
   let result;
@@ -175,8 +198,10 @@ function main() {
     };
   } else if (request.action === 'sign') {
     result = sign(request);
+  } else if (request.action === 'contract-address') {
+    result = contractAddress(request);
   } else {
-    fail('action must be "account" or "sign"');
+    fail('action must be "account", "sign" or "contract-address"');
   }
   process.stdout.write(JSON.stringify(result));
 }

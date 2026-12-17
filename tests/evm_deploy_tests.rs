@@ -246,6 +246,23 @@ fn calls(capture: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn run_verify(receipt: &Path, extra_args: &[&str]) -> Output {
+    let mut args: Vec<String> = vec![
+        "evm".to_string(),
+        "verify-receipt".to_string(),
+        "--receipt".to_string(),
+        path_string(receipt),
+    ];
+    for extra in extra_args {
+        args.push((*extra).to_string());
+    }
+    Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args(&args)
+        .output()
+        .expect("run canvas-contracts evm verify-receipt")
+}
+
 #[test]
 fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
     if !toolchain_ready() {
@@ -836,5 +853,367 @@ fn evm_cli_deploy_finality_failures_write_no_receipt() {
     assert_eq!(capture["finalizedPolls"], 1);
     assert_eq!(capture["receiptBlockLookups"], 0);
     assert!(!calls(&capture).contains(&"eth_getCode".to_string()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evm_cli_verify_receipt_offline_binds_verified_build_and_rejects_tampering() {
+    if !toolchain_ready() {
+        eprintln!(
+            "skipping EVM verify-receipt test: Node/solc/@ethereumjs dependencies unavailable"
+        );
+        return;
+    }
+    let root = temp_dir("verify-offline");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
+    let receipt_arg = path_string(&receipt_path);
+    let (deploy_output, _) = run_deploy_against_mock(
+        &root,
+        "verify-offline-deploy",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({}),
+        Some("31337"),
+        &[],
+    );
+    let deploy_report = parse_json(&deploy_output);
+    assert!(receipt_path.is_file());
+
+    let verify_out = run_verify(&receipt_path, &["--chain-id", "31337", "--json"]);
+    let report = parse_json(&verify_out);
+    assert_eq!(report["schema"], "canvas.evm-receipt-verify.v1");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["mode"], "offline");
+    assert_eq!(report["receipt_path"], receipt_arg);
+    assert_eq!(report["manifest_path"], manifest_arg);
+    assert!(report.get("rpc").is_none());
+    assert_eq!(report["receipt"], deploy_report["receipt"]);
+    assert_eq!(report["notes"].as_array().map(Vec::len), Some(3));
+    assert!(report["notes"][0]
+        .as_str()
+        .unwrap()
+        .contains("signed raw transaction is intentionally not persisted"));
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 4);
+    assert!(checks.iter().any(|check| check
+        .as_str()
+        .unwrap()
+        .contains("contract address equals the sender+nonce")));
+    assert!(checks.iter().any(|check| check
+        .as_str()
+        .unwrap()
+        .contains("build verified with pinned-solc")));
+    assert!(checks
+        .iter()
+        .any(|check| check.as_str().unwrap().contains("match the verified build")));
+
+    // Invalid options fail before verification work.
+    let bad_confirmations = run_verify(&receipt_path, &["--confirmations", "0"]);
+    assert_failure_contains(&bad_confirmations, "confirmations must be at least 1");
+    let bad_chain = run_verify(&receipt_path, &["--chain-id", "1"]);
+    assert_failure_contains(&bad_chain, "chain id mismatch");
+
+    let original: Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    let write_copy = |name: &str, value: &Value| -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+        path
+    };
+
+    let mut changed = original.clone();
+    changed["contract_address"] = json!(format!("0x{}", "22".repeat(20)));
+    let path = write_copy("tampered-address.json", &changed);
+    let out = run_verify(&path, &["--manifest", manifest_arg.as_str(), "--json"]);
+    assert_failure_contains(&out, "does not match the sender+nonce derived address");
+
+    let mut changed = original.clone();
+    changed["source_sha256"] = json!(format!("sha256:{}", "00".repeat(32)));
+    let path = write_copy("tampered-source-hash.json", &changed);
+    let out = run_verify(&path, &["--manifest", manifest_arg.as_str(), "--json"]);
+    assert_failure_contains(&out, "source_sha256 mismatch");
+
+    let mut changed = original.clone();
+    changed["build_manifest_sha256"] = json!(format!("sha256:{}", "00".repeat(32)));
+    let path = write_copy("tampered-manifest-hash.json", &changed);
+    let out = run_verify(&path, &["--manifest", manifest_arg.as_str(), "--json"]);
+    assert_failure_contains(&out, "build_manifest_sha256 mismatch");
+
+    let mut changed = original.clone();
+    changed["finalized"] = json!(false);
+    changed["finalized_block_number"] = json!(17);
+    changed["finalized_block_hash"] = json!(format!("0x{}", "ab".repeat(32)));
+    let path = write_copy("tampered-finality-flags.json", &changed);
+    let out = run_verify(&path, &["--manifest", manifest_arg.as_str(), "--json"]);
+    assert_failure_contains(
+        &out,
+        "finalized is false but finalized block fields are present",
+    );
+
+    // Without a manifest next to the receipt, auto-discovery fails closed and
+    // points at --manifest.
+    let moved_dir = root.join("moved");
+    std::fs::create_dir_all(&moved_dir).unwrap();
+    let moved = moved_dir.join("receipt.json");
+    std::fs::write(&moved, original_text(&receipt_path)).unwrap();
+    let out = run_verify(&moved, &["--json"]);
+    assert_failure_contains(&out, "build manifest not found at");
+    assert_failure_contains(&out, "pass --manifest <FILE>");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn original_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn evm_cli_verify_receipt_rpc_rechecks_receipt_and_canonicality() {
+    if !toolchain_ready() {
+        eprintln!(
+            "skipping EVM verify-receipt RPC test: Node/solc/@ethereumjs dependencies unavailable"
+        );
+        return;
+    }
+    let root = temp_dir("verify-rpc");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let manifest_value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
+    let finalized_hash = format!("0x{}", "cd".repeat(32));
+    let capture_path = root.join("capture-rpc-verify.json");
+    let config_path = write_mock_config(
+        &root,
+        "mock-rpc-verify.json",
+        &capture_path,
+        &runtime_code,
+        json!({
+            "headBlockNumber": 17,
+            "headBlockIncrement": 2,
+            "finalizedBlockNumber": 16,
+            "finalizedBlockIncrement": 2,
+            "finalizedBlockHash": finalized_hash.clone(),
+        }),
+    );
+    let mock = MockRpc::start(&config_path);
+    let mock_url = mock.url.clone();
+    let deploy_out = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--rpc-url",
+            &mock_url,
+            "--chain-id",
+            "31337",
+            "--private-key-file",
+            &path_string(&key_path),
+            "--receipt-timeout-seconds",
+            "10",
+            "--confirmations",
+            "3",
+            "--finalized",
+            "--finality-timeout-seconds",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("deploy for RPC verification");
+    let deploy_report = parse_json(&deploy_out);
+    assert_eq!(deploy_report["receipt"]["confirmations"], 3);
+    assert_eq!(deploy_report["receipt"]["finalized"], true);
+
+    let verify_out = run_verify(
+        &receipt_path,
+        &[
+            "--manifest",
+            manifest_arg.as_str(),
+            "--rpc-url",
+            mock_url.as_str(),
+            "--chain-id",
+            "31337",
+            "--json",
+        ],
+    );
+    let report = parse_json(&verify_out);
+    assert_eq!(report["schema"], "canvas.evm-receipt-verify.v1");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["mode"], "json-rpc");
+    assert_eq!(report["receipt"], deploy_report["receipt"]);
+    assert_eq!(report["notes"].as_array().map(Vec::len), Some(3));
+    assert_eq!(report["checks"].as_array().map(Vec::len), Some(11));
+    let rpc = &report["rpc"];
+    assert_eq!(rpc["chain_id"], 31337);
+    assert_eq!(
+        rpc["transaction_hash"],
+        deploy_report["receipt"]["transaction_hash"]
+    );
+    assert_eq!(rpc["transaction_status"], 1);
+    assert_eq!(rpc["block_number"], 17);
+    assert_eq!(rpc["block_hash"], format!("0x{}", "ab".repeat(32)));
+    assert_eq!(rpc["from"], DEPLOYER);
+    assert_eq!(rpc["contract_address"], CONTRACT_ADDRESS);
+    assert_eq!(rpc["gas_used"], 210000);
+    assert_eq!(rpc["effective_gas_price_wei"], "2000000000");
+    assert_eq!(rpc["code_block_tag"], "0x11");
+    assert_eq!(rpc["code_bytes"], manifest_value["runtime_bytecode_bytes"]);
+    assert_eq!(
+        rpc["code_sha256"],
+        manifest_value["runtime_bytecode_sha256"]
+    );
+    assert_eq!(rpc["canonical_block_number"], 17);
+    assert_eq!(
+        rpc["canonical_block_hash"],
+        format!("0x{}", "ab".repeat(32))
+    );
+    assert_eq!(rpc["confirmations"], 5);
+    assert_eq!(rpc["required_confirmations"], 3);
+    assert_eq!(rpc["finality_verified"], true);
+    assert_eq!(rpc["finalized_block_number"], 20);
+    assert_eq!(rpc["finalized_block_hash"], finalized_hash);
+    assert_eq!(rpc["checks"].as_array().map(Vec::len), Some(7));
+
+    let capture = read_capture(&capture_path);
+    assert_eq!(capture["receiptPolls"], 2);
+    assert_eq!(capture["headPolls"], 3);
+    assert_eq!(capture["finalizedPolls"], 3);
+    assert_eq!(capture["receiptBlockLookups"], 2);
+    assert_eq!(capture["codeCalls"], 2);
+    assert_eq!(capture["codeFor"], CONTRACT_ADDRESS);
+    let all_calls = calls(&capture);
+    assert_eq!(all_calls.len(), 20);
+    assert_eq!(
+        &all_calls[13..],
+        &[
+            "eth_chainId",
+            "eth_getTransactionReceipt",
+            "eth_blockNumber",
+            "eth_getBlockByNumber",
+            "eth_getBlockByNumber",
+            "eth_getBlockByNumber",
+            "eth_getCode",
+        ]
+    );
+
+    // A receipt that passes offline checks but disagrees with the RPC receipt.
+    let original: Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    let mut changed = original.clone();
+    changed["block_hash"] = json!(format!("0x{}", "12".repeat(32)));
+    let tampered_hash = root.join("tampered-rpc-blockhash.json");
+    std::fs::write(
+        &tampered_hash,
+        serde_json::to_string_pretty(&changed).unwrap(),
+    )
+    .unwrap();
+    let out = run_verify(
+        &tampered_hash,
+        &[
+            "--manifest",
+            manifest_arg.as_str(),
+            "--rpc-url",
+            mock_url.as_str(),
+            "--json",
+        ],
+    );
+    assert_failure_contains(&out, "RPC receipt blockHash");
+    assert_failure_contains(&out, "does not match receipt block_hash");
+
+    let mut changed = original.clone();
+    changed["gas_used"] = json!(210001);
+    let tampered_gas = root.join("tampered-rpc-gas.json");
+    std::fs::write(
+        &tampered_gas,
+        serde_json::to_string_pretty(&changed).unwrap(),
+    )
+    .unwrap();
+    let out = run_verify(
+        &tampered_gas,
+        &[
+            "--manifest",
+            manifest_arg.as_str(),
+            "--rpc-url",
+            mock_url.as_str(),
+            "--json",
+        ],
+    );
+    assert_failure_contains(
+        &out,
+        "RPC receipt gasUsed 210000 does not match receipt gas_used 210001",
+    );
+    drop(mock);
+
+    // Deploy with a receipt block hash that is not the canonical block at that
+    // height. Offline verification accepts the internal structure, but online
+    // verification detects the canonicality mismatch.
+    let reorg_receipt = root.join("reorg-receipt.json");
+    let reorg_receipt_arg = path_string(&reorg_receipt);
+    let reorg_capture = root.join("capture-reorg-verify.json");
+    let reorg_config = write_mock_config(
+        &root,
+        "mock-reorg-verify.json",
+        &reorg_capture,
+        &runtime_code,
+        json!({
+            "receiptBlockHash": format!("0x{}", "ef".repeat(32)),
+            "canonicalBlockHash": format!("0x{}", "ab".repeat(32)),
+            "headBlockNumber": 17,
+        }),
+    );
+    let mock2 = MockRpc::start(&reorg_config);
+    let mock2_url = mock2.url.clone();
+    let deploy_reorg = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--rpc-url",
+            &mock2_url,
+            "--chain-id",
+            "31337",
+            "--private-key-file",
+            &path_string(&key_path),
+            "--receipt-timeout-seconds",
+            "5",
+            "--receipt-out",
+            &reorg_receipt_arg,
+            "--json",
+        ])
+        .output()
+        .expect("reorg deploy");
+    let reorg_deploy_report = parse_json(&deploy_reorg);
+    assert_eq!(
+        reorg_deploy_report["receipt"]["block_hash"],
+        format!("0x{}", "ef".repeat(32))
+    );
+    assert!(reorg_receipt.is_file());
+    let out = run_verify(
+        &reorg_receipt,
+        &[
+            "--manifest",
+            manifest_arg.as_str(),
+            "--rpc-url",
+            mock2_url.as_str(),
+            "--json",
+        ],
+    );
+    assert_failure_contains(&out, "is no longer canonical");
+    assert_failure_contains(&out, &format!("0x{}", "ab".repeat(32)));
+    drop(mock2);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -134,16 +134,19 @@ function getBlockByNumber(params) {
     }
     const current = blockState.finalized;
     blockState.finalized += blockState.finalizedIncrement;
-    return rpcBlock(
-      current,
-      configuredHash(cfg.finalizedBlockHash, 'finalizedBlockHash'),
-    );
+    const hash = configuredHash(cfg.finalizedBlockHash, 'finalizedBlockHash');
+    state.finalizedBlocks[current.toString()] = hash;
+    return rpcBlock(current, hash);
   }
   if (/^0x[0-9a-f]+$/.test(tag)) {
     const number = BigInt(tag);
     if (number === receiptBlockNumber) {
       state.receiptBlockLookups += 1;
       return rpcBlock(number, canonicalHash());
+    }
+    const recordedFinalized = state.finalizedBlocks[number.toString()];
+    if (recordedFinalized) {
+      return rpcBlock(number, recordedFinalized);
     }
     return rpcBlock(
       number,
@@ -161,6 +164,7 @@ const state = {
   headPolls: 0,
   finalizedPolls: 0,
   receiptBlockLookups: 0,
+  finalizedBlocks: {},
   codeCalls: 0,
   codeFor: null,
 };

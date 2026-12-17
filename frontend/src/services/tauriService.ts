@@ -255,6 +255,51 @@ export interface EvmDeployReportResult {
     receipt: EvmDeploymentReceiptResult
 }
 
+export interface EvmVerifyReceiptRequest {
+    receipt: string
+    manifest: string | null
+    rpcUrl: string | null
+    chainId: number | null
+    confirmations: number | null
+    finalized: boolean
+    finalityTimeoutSeconds: number | null
+}
+
+export interface EvmReceiptRpcCheckResult {
+    chain_id: number
+    transaction_hash: string
+    transaction_status: number
+    block_number: number
+    block_hash: string
+    from: string
+    contract_address: string
+    gas_used: number
+    effective_gas_price_wei: string | null
+    code_block_tag: string
+    code_bytes: number
+    code_sha256: string
+    canonical_block_number: number
+    canonical_block_hash: string
+    confirmations: number
+    required_confirmations: number
+    finality_verified: boolean
+    finalized_block_number?: number | null
+    finalized_block_hash?: string | null
+    checks: string[]
+}
+
+export interface EvmVerifyReceiptReportResult {
+    schema: string
+    verified: boolean
+    mode: string
+    receipt_path: string
+    manifest_path: string
+    checks: string[]
+    receipt: EvmDeploymentReceiptResult
+    rpc?: EvmReceiptRpcCheckResult | null
+    notes: string[]
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -604,6 +649,14 @@ export class TauriService {
             return await invoke<EvmDeployReportResult>('evm_deploy_command', { request })
         } catch (error) {
             throw new Error(`EVM JSON-RPC deployment failed: ${error}`)
+        }
+    }
+
+    static async evmVerifyReceipt(request: EvmVerifyReceiptRequest): Promise<EvmVerifyReceiptReportResult> {
+        try {
+            return await invoke<EvmVerifyReceiptReportResult>('evm_verify_receipt_command', { request })
+        } catch (error) {
+            throw new Error(`EVM receipt verification failed: ${error}`)
         }
     }
 

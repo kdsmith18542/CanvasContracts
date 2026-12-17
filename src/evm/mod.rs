@@ -50,10 +50,17 @@ pub use plan::{
 mod deploy;
 pub use deploy::{
     default_evm_tx_script, deploy_evm_artifact, parse_wei_amount, EvmDeployOptions,
-    EvmDeploymentReceipt, EvmDeploymentReport, EVM_DEPLOY_DEFAULT_TIMEOUT_SECS,
-    EVM_DEPLOY_MAX_CHAIN_ID, EVM_DEPLOY_NOTES, EVM_DEPLOY_PRIVATE_KEY_ENV, EVM_DEPLOY_RECEIPT_FILE,
-    EVM_DEPLOY_RECEIPT_POLL_MS, EVM_DEPLOY_RECEIPT_SCHEMA, EVM_DEPLOY_REPORT_SCHEMA,
-    EVM_DEPLOY_RPC_URL_ENV, EVM_DEPLOY_TX_SCRIPT_ENV,
+    EvmDeploymentReceipt, EvmDeploymentReport, EVM_DEPLOY_DEFAULT_CONFIRMATIONS,
+    EVM_DEPLOY_DEFAULT_TIMEOUT_SECS, EVM_DEPLOY_MAX_CHAIN_ID, EVM_DEPLOY_NOTES,
+    EVM_DEPLOY_PRIVATE_KEY_ENV, EVM_DEPLOY_RECEIPT_FILE, EVM_DEPLOY_RECEIPT_POLL_MS,
+    EVM_DEPLOY_RECEIPT_SCHEMA, EVM_DEPLOY_REPORT_SCHEMA, EVM_DEPLOY_RPC_URL_ENV,
+    EVM_DEPLOY_TX_SCRIPT_ENV,
+};
+
+mod receipt;
+pub use receipt::{
+    verify_evm_deployment_receipt, EvmReceiptRpcCheck, EvmReceiptVerifyOptions,
+    EvmReceiptVerifyReport, EVM_RECEIPT_VERIFY_NOTES, EVM_RECEIPT_VERIFY_SCHEMA,
 };
 
 /// Schema identifier recorded by callers that emit EVM backend results.

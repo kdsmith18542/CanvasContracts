@@ -720,7 +720,8 @@ signatures never satisfy `--trusted-signers`.
   controls; graph change resets artifact state. Tauri unit tests (7) cover
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
-  sanitization, dry-run and async mock-RPC deploy (deploy test uses `block_on`).
+  sanitization, dry-run and async mock-RPC deploy plus offline/online receipt
+  verification (commands use `block_on`).
   Desktop build: Tauri `evm_build_graph` (shared helper + `build_evm_artifact` +
   `EvmSolcCompiler::resolve(None)`; same 8 files as CLI),
   `evm_verify_build_command` (10-check report), `evm_default_build_dir`
@@ -751,58 +752,57 @@ signatures never satisfy `--trusted-signers`.
   `canvas.evm-deployment-receipt.v1` (`confirmations`, `required_confirmations`,
   `finalized`, optional finalized block number/hash; no key/raw tx/RPC URL
   stored; legacy receipts default to 1 confirmation/unfinalized; failures write
-  no receipt; existing receipts refused pre-RPC). 4 tests in
-  `tests/evm_deploy_tests.rs` use `evm_mock_rpc.cjs` (head/finalized/canonical
-  simulation); `src/evm/deploy.rs`.
+  no receipt; existing receipts refused pre-RPC). 6 tests in
+  `tests/evm_deploy_tests.rs` (4 deploy + 2 verify-receipt) use `evm_mock_rpc.cjs`
+  (head/finalized/canonical/finalized-history simulation); `src/evm/deploy.rs`.
   Desktop deploy: Tauri `evm_deploy_command(EvmDeployRequest)` runs the blocking
-  deploy body on `spawn_blocking` (camelCase request; key only env-var name/file
-  path; `parse_wei_amount`, `TrustedSigners::load`) + `TauriService.evmDeploy` +
-  panel **Network deployment (JSON-RPC)** (RPC URL, optional chain id/timeout,
-  key env/file, trusted signers; advanced nonce/gas/fees/receipt-out/
-  confirmations/finality timeout/finalized checkbox) with receipt card
-  (confirmations/finalized/block) and role=alert errors, reset on graph/build.
-  Live CDP verified wrong-chain alert + finality receipt card/capture; Vite
-  watcher ignores `src-tauri/**`. Automatic retry/replacement and deeper reorg
-  monitoring remain unimplemented (CLI/desktop `evm deploy` are real RPC paths);
-  value-bearing non-native routes, typed cross-contract arguments/return
-  values, composite types and `VerifySignature` are refused with reasons.
+  deploy body on `spawn_blocking` (camelCase request; key only env/file refs;
+  `parse_wei_amount`, `TrustedSigners::load`) + `TauriService.evmDeploy` + panel
+  **Network deployment (JSON-RPC)** (RPC URL/chain/timeout, key env/file,
+  trusted signers; advanced nonce/gas/fees/receipt-out/confirmations/finality
+  timeout/finalized) with receipt card (confirmations/finalized/block) and
+  role=alert errors, reset on graph/build. CDP verified wrong-chain alert,
+  finality receipt card/capture; Vite watcher ignores `src-tauri/**`. Automatic
+  retry/replacement and deeper reorg monitoring remain unimplemented
+  (CLI/desktop `evm deploy` are real RPC paths); value-bearing non-native
+  routes, typed cross-contract arguments/returns, composite types and
+  `VerifySignature` are refused with reasons.
+  Receipt verify: `evm verify-receipt --receipt FILE [--manifest FILE]
+  [--rpc-url URL] [--chain-id N] [--confirmations N] [--finalized]
+  [--finality-timeout-seconds N] [--json]` (no key/broadcast) re-verifies build
+  + manifest sha256, receipt invariants and deployer+nonce address
+  (`evm_tx.cjs` contract-address); explicit RPC (no env fallback) also checks
+  chainId, tx receipt, `eth_getCode` at receipt block, canonical receipt/
+  recorded finalized blocks and finality. Report `canvas.evm-receipt-verify.v1`
+  (`mode`, 4 offline/11 online checks, receipt, optional rpc, 3 notes);
+  receipts unsigned, offline can't recompute tx hash. Tauri
+  `evm_verify_receipt_command` (spawn_blocking, no keys) +
+  `TauriService.evmVerifyReceipt` + panel **Verify deployment receipt**
+  (deploy prefills paths/RPC/chain/confirmations/finalized; blank RPC =
+  offline; card/alert); 2 verify tests; CDP online 11 / offline 4 checks.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,tx,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
-  `tests/evm_backend_tests.rs` (11 tests) compiles fixtures, typed token,
-  two-state typestate and bounded-map contracts with solc when installed;
-  refusal/source tests cover non-map storage, unsupported types, undeclared
-  states, `VerifySignature`, mismatched capability/guard, undeclared assets,
-  Payment payable/`msg.value`, AccessControl actor guard/domain separation/
-  collision, native send/lock/value-less route shape and refusals, and the
-  shared graph helper's hashes/notes/refusals.
-  `tests/evm_execution_tests.rs` (16 tests) compiles with pinned solc and runs
-  bytecode on the local ethereumjs EVM (Cancun) via `frontend/scripts/evm_harness.cjs`,
-  comparing events, storage, revert atomicity/typestate and environment with the
-  CoreIR interpreter across fixtures, token/payment/escrow, access guards,
-  typestate, bounded maps, hashing, environment, reentrancy and value-less
-  `CallContract` route scenarios. See `docs/reference/evm-backend.md` for the
-  detailed inventory.
-  The test-only harness handles ABI bool/int128/bytes32/unit words and indexed
-  topics, optional block headers, recursive OZ imports, per-call value, raw
-  string/bytes map slots, `balanceReads`/`balances`/`contractBalance`, optional
-  `auxSource` (`$aux`, `auxDeployed`), prebuilt `bytecode`+`abi`, and additive
-  `deployGasUsed`/`deployedCode`.
-  `tests/evm_cli_tests.rs` (9 tests) covers `evm compile` graph/CCL reports and
-  refusal, `evm package` graph+CCL artifact manifests/reports and verification,
-  non-empty output refusal, tamper rejection for source, `core.json`,
-  `core.cbor`, manifest file names and `contract_name`, and `evm build`/
-  `evm verify-build`: graph and OpenZeppelin-importing CCL builds with ABI,
-  creation/runtime bytecode and `canvas.evm-build.v1`, 10 verification checks,
-  missing-helper refusal without output, non-empty output preservation, and
-  tamper rejection for source/artifact manifest/ABI/bytecode/runtime/fixed
-  names/compiler version plus self-consistent ABI/bytecode rewrites caught by
-  recompilation, `evm sign-build` hybrid sidecar + trusted/untrusted verify,
-  manifest-tamper and classical-only trust refusal, and `evm plan` local
-  dry-run schema/`broadcast:false`/gas/address/runtime parity, custom/invalid
-  deployer and tampered-build refusal
-  (skips with a message if pinned solc/Node is unavailable). See
+  `tests/evm_backend_tests.rs` (11 tests) compiles fixtures/token/typestate/
+  bounded-map contracts; refusal/source tests cover unsupported storage/types/
+  states/signature, guards/assets/Payment, actor roles, native send/lock/routes
+  and shared graph helper hashes/notes/refusals.
+  `tests/evm_execution_tests.rs` (16 tests) runs pinned-solc bytecode on local
+  ethereumjs Cancun via `frontend/scripts/evm_harness.cjs`, comparing events,
+  storage, revert atomicity/typestate and environment with CoreIR across
+  fixture/token/payment/escrow, guards, typestate, bounded maps, hashing,
+  environment, reentrancy and value-less `CallContract` scenarios. See
   `docs/reference/evm-backend.md`.
+  The test-only harness covers ABI words/indexed topics, headers, OZ imports,
+  values, raw map slots/balances, optional aux contract, prebuilt bytecode+abi
+  and deployGasUsed/deployedCode.
+  `tests/evm_cli_tests.rs` (9 tests) covers `evm compile`/`evm package` reports
+  and tamper/refusal paths, and `evm build`/`evm verify-build` with ABI,
+  creation/runtime bytecode, `canvas.evm-build.v1` + 10 checks, missing-helper/
+  non-empty refusal, tamper detection plus self-consistent rewrite recompilation
+  checks, `evm sign-build` hybrid/trust refusal and `evm plan` local dry-run
+  schema/parity/custom-invalid deployer/tampered-build refusal (skips without
+  solc/Node). See `docs/reference/evm-backend.md`.
 - **Artifact CoreIR/checker**: `artifact build` writes `core.cbor`, a
   deterministic `safety-report.core_ir` section, and (when lowering succeeds)
   `contract.wasm` via the CoreIR WASM back end with a back-end note; unsupported
