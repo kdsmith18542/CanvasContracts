@@ -23,35 +23,35 @@
       "type": "VerifyChronoProof",
       "category": "ChronoNode",
       "gas": 500,
-      "imports": [],
+      "imports": ["env.baals_chrono_verify_proof"],
       "security": { "read_only": true, "requires_auth_guard": false }
     },
     {
       "type": "ExtractChronoEvent",
       "category": "ChronoNode",
       "gas": 100,
-      "imports": [],
+      "imports": ["env.baals_json_query", "env.baals_revert"],
       "security": { "read_only": true, "requires_auth_guard": false }
     },
     {
       "type": "ExtractTxBySender",
       "category": "ChronoNode",
       "gas": 200,
-      "imports": [],
+      "imports": ["env.baals_json_query", "env.baals_revert"],
       "security": { "read_only": true, "requires_auth_guard": false }
     },
     {
       "type": "ExtractTxByRecipient",
       "category": "ChronoNode",
       "gas": 200,
-      "imports": [],
+      "imports": ["env.baals_json_query", "env.baals_revert"],
       "security": { "read_only": true, "requires_auth_guard": false }
     },
     {
       "type": "VerifyArchiveRange",
       "category": "ChronoNode",
       "gas": 500,
-      "imports": [],
+      "imports": ["env.baals_chrono_verify_range"],
       "security": { "read_only": true, "requires_auth_guard": false }
     }
   ]

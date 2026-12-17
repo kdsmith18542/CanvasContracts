@@ -147,6 +147,7 @@ pub fn builtin_node_definitions() -> Vec<NodeDefinition> {
         create_call_contract_node(),
         create_read_call_result_node(),
         create_transfer_value_node(),
+        create_call_input_node(),
         // ChronoNode proof nodes
         create_fetch_chrono_block_node(),
         create_fetch_checkpoint_node(),
@@ -714,6 +715,37 @@ fn create_hash_sha256_node() -> NodeDefinition {
     })
 }
 
+fn create_call_input_node() -> NodeDefinition {
+    NodeDefinition::new(
+        "CallInput",
+        "Call Input",
+        "An argument the caller passes to the contract (for example ChronoNode proof JSON); `value` is used for local runs",
+        "BaaLS Runtime",
+    )
+    .with_output(Port::new("value", "Value", ValueType::Any))
+    .with_config_schema(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "value_type": {"type": "string", "enum": ["bytes", "text", "uint", "bool"]},
+            "value": {}
+        },
+        "required": ["name", "value_type"]
+    }))
+    .with_compiler_hint(CompilerHint {
+        operation_type: "call_input".to_string(),
+        expression_field: None,
+        gas_cost: Some(0),
+        optimizable: false,
+    })
+    .with_visual(VisualProperties {
+        width: 120.0,
+        height: 60.0,
+        color: "#7F8C8D".to_string(),
+        icon: Some("log-in".to_string()),
+    })
+}
+
 // ChronoNode Proof Nodes
 
 fn create_fetch_chrono_block_node() -> NodeDefinition {
@@ -814,7 +846,12 @@ fn create_verify_chrono_proof_node() -> NodeDefinition {
     .with_output(Port::new("valid", "Valid", ValueType::Boolean))
     .with_config_schema(serde_json::json!({
         "type": "object",
-        "properties": {}
+        "properties": {
+            "trusted_signer": {
+                "type": "string",
+                "description": "Hex ed25519 key of the ChronoNode checkpoint signer to trust; required on-chain"
+            }
+        }
     }))
     .with_compiler_hint(CompilerHint {
         operation_type: "verify_chrono_proof".to_string(),
@@ -931,7 +968,12 @@ fn create_verify_archive_range_node() -> NodeDefinition {
     .with_output(Port::new("valid", "Valid", ValueType::Boolean))
     .with_config_schema(serde_json::json!({
         "type": "object",
-        "properties": {}
+        "properties": {
+            "trusted_signer": {
+                "type": "string",
+                "description": "Hex ed25519 key of the ChronoNode checkpoint signer to trust; required on-chain"
+            }
+        }
     }))
     .with_compiler_hint(CompilerHint {
         operation_type: "verify_archive_range".to_string(),

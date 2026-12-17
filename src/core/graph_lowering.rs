@@ -46,8 +46,9 @@
 //! reason.
 
 use super::{
-    AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType, Effect,
-    ExprKind, Handler, Literal, Operand, SendMessage, Stmt, StorageField, ValueId, CORE_IR_SCHEMA,
+    AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, ChronoOp, CompareOp, CoreContract,
+    CoreType, Effect, ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField,
+    ValueId, CORE_IR_SCHEMA,
 };
 use crate::compiler::graph_ir::{GraphIR, GraphIRConnection, GraphIRNode};
 use crate::types::{NodeId, VisualGraph};
@@ -89,6 +90,19 @@ const SUPPORTED_NODES: &[&str] = &[
     "Revert",
     "CallContract",
     "TransferValue",
+    "CallInput",
+    "FetchChronoBlock",
+    "FetchCheckpoint",
+    "VerifyChronoProof",
+    "VerifyArchiveRange",
+    "ExtractChronoEvent",
+    "ExtractTxBySender",
+    "ExtractTxByRecipient",
+    "CheckTokenAge",
+    "CheckTokenActivityWindow",
+    "CheckLiquidityDormancy",
+    "CheckGovernanceDormancy",
+    "GenerateDormancyProof",
 ];
 
 /// Error raised when a graph cannot be represented faithfully in CoreIR v1.
@@ -168,7 +182,10 @@ pub fn lower_graph(graph: &VisualGraph) -> Result<LoweredGraph, GraphLoweringErr
         sends: Vec::new(),
         branch_depth: 0,
         notes: Vec::new(),
+        params: Vec::new(),
+        param_slots: HashMap::new(),
     };
+    lowerer.assign_params(graph)?;
 
     for node_id in topo_order {
         if lowerer.handled_nodes.contains(&node_id) {
@@ -220,6 +237,11 @@ struct Lowerer<'a> {
     sends: Vec<SendMessage>,
     branch_depth: usize,
     notes: Vec<String>,
+    /// Handler parameters from `CallInput` and on-chain ChronoNode fetch
+    /// nodes, in the order the nodes appear in the graph.
+    params: Vec<Param>,
+    /// Parameter index of each parameter-producing node.
+    param_slots: HashMap<NodeId, u32>,
 }
 
 #[derive(Default)]
@@ -956,13 +978,60 @@ impl Lowerer<'_> {
                     node.id
                 ));
             }
-            "DecodeProof" => {
-                if let Some(conn) = self.incoming(node.id, "proof_json") {
-                    return Err(GraphLoweringError::new(format!(
-                        "{}: `proof_json` is connected to node `{}` output `{}`; only a constant string `proof_json` property is supported at compile time",
-                        label, conn.source, conn.source_port
-                    )));
+            "CallInput"
+            | "FetchChronoBlock"
+            | "FetchCheckpoint"
+            | "VerifyChronoProof"
+            | "VerifyArchiveRange"
+            | "ExtractChronoEvent"
+            | "ExtractTxBySender"
+            | "ExtractTxByRecipient"
+            | "CheckTokenAge"
+            | "CheckTokenActivityWindow"
+            | "CheckLiquidityDormancy"
+            | "CheckGovernanceDormancy"
+            | "GenerateDormancyProof" => self.lower_data_node(node, &label)?,
+            "DecodeProof" if self.incoming(node.id, "proof_json").is_some() => {
+                let proof = self.resolve_json_input(node, "proof_json")?;
+                for (port, op, ty) in [
+                    (
+                        "chain_id",
+                        ChronoOp::StringField {
+                            field: "chain_id".to_string(),
+                        },
+                        CoreType::Text,
+                    ),
+                    (
+                        "address",
+                        ChronoOp::StringField {
+                            field: "address".to_string(),
+                        },
+                        CoreType::Text,
+                    ),
+                    (
+                        "dormant_since_block",
+                        ChronoOp::U64Field {
+                            field: "dormant_since_block".to_string(),
+                        },
+                        CoreType::UInt { bits: 128 },
+                    ),
+                ] {
+                    let value = self.bind(
+                        false,
+                        ExprKind::ChronoQuery {
+                            op,
+                            inputs: vec![proof.clone()],
+                        },
+                    );
+                    self.set_output(node, port, value, ty);
                 }
+                self.flow.insert((node.id, "flow_out".to_string()), true);
+                self.notes.push(format!(
+                    "DecodeProof node `{}` reads the connected proof JSON at run time with ChronoQuery field reads (`baals_json_query`); a missing or mistyped field reverts with `CHRONO_QUERY_FAILED`",
+                    node.id
+                ));
+            }
+            "DecodeProof" => {
                 let proof_json = node
                     .properties
                     .get("proof_json")
@@ -1771,7 +1840,7 @@ impl Lowerer<'_> {
             uses: self.uses,
             in_state: None,
             next_state: None,
-            params: Vec::new(),
+            params: self.params,
             body: self.statements,
             sends: self.sends,
         };
@@ -1824,6 +1893,460 @@ fn is_identifier_name(name: &str) -> bool {
 
 fn is_amount_map_type(ty: &CoreType) -> bool {
     matches!(ty, CoreType::UInt { .. } | CoreType::Asset(_))
+}
+
+impl Lowerer<'_> {
+    fn set_output(&mut self, node: &GraphIRNode, port: &str, value: Operand, ty: CoreType) {
+        self.values.insert((node.id, port.to_string()), value);
+        self.value_types.insert((node.id, port.to_string()), ty);
+    }
+
+    /// A value input that is connected to a producing node of an accepted
+    /// type, or `None` when the port is not connected.
+    fn connected_input(
+        &self,
+        node: &GraphIRNode,
+        port: &str,
+        accepts: fn(&CoreType) -> bool,
+        expected: &str,
+    ) -> Result<Option<Operand>, GraphLoweringError> {
+        let Some(conn) = self.incoming(node.id, port).cloned() else {
+            return Ok(None);
+        };
+        let key = (conn.source, conn.source_port.clone());
+        let operand = self.values.get(&key).cloned().ok_or_else(|| {
+            GraphLoweringError::new(format!(
+                "{} node `{}`: input `{port}` is connected to node `{}` output `{}`, which produces no value",
+                node.node_type, node.id, conn.source, conn.source_port
+            ))
+        })?;
+        if let Some(ty) = self.value_types.get(&key) {
+            if !accepts(ty) {
+                return Err(GraphLoweringError::new(format!(
+                    "{} node `{}`: input `{port}` is connected to node `{}` output `{}` of type {}; expected {expected}",
+                    node.node_type,
+                    node.id,
+                    conn.source,
+                    conn.source_port,
+                    core_type_label(ty)
+                )));
+            }
+        }
+        Ok(Some(operand))
+    }
+
+    /// JSON input: connected bytes/text, a string property, or an object or
+    /// array property (serialized compactly).
+    fn resolve_json_input(
+        &mut self,
+        node: &GraphIRNode,
+        port: &str,
+    ) -> Result<Operand, GraphLoweringError> {
+        if let Some(operand) = self.connected_input(
+            node,
+            port,
+            |ty| matches!(ty, CoreType::Bytes | CoreType::Text),
+            "JSON bytes or text",
+        )? {
+            return Ok(operand);
+        }
+        match node.properties.get(port) {
+            Some(serde_json::Value::String(text)) => Ok(Operand::Lit(Literal::Text(text.clone()))),
+            Some(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => Ok(
+                Operand::Lit(Literal::Text(value.to_string())),
+            ),
+            other => Err(GraphLoweringError::new(format!(
+                "{} node `{}`: input `{port}` must be connected to JSON bytes/text or set as a JSON property, found {}",
+                node.node_type,
+                node.id,
+                other.map(json_kind).unwrap_or("nothing")
+            ))),
+        }
+    }
+
+    /// The pinned checkpoint signer (`trusted_signer` property) of a proof
+    /// node, checked to be a valid ed25519 key.
+    fn trusted_signer(&self, node: &GraphIRNode) -> Result<String, GraphLoweringError> {
+        let text = node
+            .properties
+            .get("trusted_signer")
+            .and_then(|value| value.as_str())
+            .map(|value| value.trim().trim_start_matches("0x").to_ascii_lowercase())
+            .unwrap_or_default();
+        let key: Option<[u8; 32]> = hex::decode(&text)
+            .ok()
+            .and_then(|bytes| bytes.as_slice().try_into().ok());
+        match key {
+            Some(key) if ed25519_dalek::VerifyingKey::from_bytes(&key).is_ok() => Ok(text),
+            _ => Err(GraphLoweringError::new(format!(
+                "{} node `{}`: on-chain proof checks need a `trusted_signer` property (the 32-byte hex ed25519 key of the ChronoNode checkpoint signer to trust); without one, any caller could submit a self-signed proof",
+                node.node_type, node.id
+            ))),
+        }
+    }
+
+    /// Refuses a graph that uses `port` of `node`, which does not lower.
+    fn refuse_used_output(
+        &self,
+        node: &GraphIRNode,
+        port: &str,
+        reason: &str,
+    ) -> Result<(), GraphLoweringError> {
+        if let Some(conn) = self
+            .ir
+            .connections
+            .iter()
+            .find(|conn| conn.source == node.id && conn.source_port == port)
+        {
+            return Err(GraphLoweringError::new(format!(
+                "{} node `{}`: output `{port}` feeds node `{}` but does not lower yet: {reason}",
+                node.node_type, node.id, conn.target
+            )));
+        }
+        Ok(())
+    }
+
+    /// Declares one handler parameter per `CallInput` and fetch node, in
+    /// graph node order, so the call's argument order is the saved order.
+    fn assign_params(&mut self, graph: &VisualGraph) -> Result<(), GraphLoweringError> {
+        for node in &graph.nodes {
+            let label = format!("{} node `{}`", node.node_type, node.id);
+            let (name, ty) = match node.node_type.as_str() {
+                "CallInput" => {
+                    let name = node
+                        .properties
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| {
+                            GraphLoweringError::new(format!(
+                                "{label}: missing string `name` property"
+                            ))
+                        })?
+                        .to_string();
+                    let ty = match node.properties.get("value_type").and_then(|v| v.as_str()) {
+                        Some("bytes") => CoreType::Bytes,
+                        Some("text") => CoreType::Text,
+                        Some("uint") => CoreType::UInt { bits: 128 },
+                        Some("bool") => CoreType::Bool,
+                        other => {
+                            return Err(GraphLoweringError::new(format!(
+                                "{label}: `value_type` must be bytes, text, uint or bool, found {}",
+                                other.unwrap_or("nothing")
+                            )))
+                        }
+                    };
+                    (name, ty)
+                }
+                "FetchChronoBlock" => (format!("{}_block_data", node.id), CoreType::Bytes),
+                "FetchCheckpoint" => (format!("{}_checkpoint", node.id), CoreType::Bytes),
+                _ => continue,
+            };
+            if self.params.iter().any(|param| param.name == name) {
+                return Err(GraphLoweringError::new(format!(
+                    "{label}: call argument name `{name}` is used twice"
+                )));
+            }
+            self.param_slots.insert(node.id, self.params.len() as u32);
+            self.params.push(Param { name, ty });
+        }
+        Ok(())
+    }
+
+    /// Binds the parameter assigned to `node`, returning it with its index.
+    fn bind_param(&mut self, node: &GraphIRNode) -> (Operand, u32, Param) {
+        let index = self.param_slots[&node.id];
+        let param = self.params[index as usize].clone();
+        (self.bind(false, ExprKind::Param { index }), index, param)
+    }
+
+    fn compare(&mut self, op: CompareOp, left: Operand, right: Operand) -> Operand {
+        self.bind(false, ExprKind::Compare { op, left, right })
+    }
+
+    /// Reverts with `reason` when `condition` holds.
+    fn revert_if(&mut self, condition: Operand, reason: &str) {
+        self.statements.push(Stmt::If {
+            condition,
+            then_body: vec![Stmt::Revert {
+                reason: reason.to_string(),
+            }],
+            else_body: Vec::new(),
+        });
+    }
+
+    /// Call arguments, ChronoNode and network Resurgence nodes.
+    fn lower_data_node(
+        &mut self,
+        node: &GraphIRNode,
+        label: &str,
+    ) -> Result<(), GraphLoweringError> {
+        match node.node_type.as_str() {
+            "CallInput" => {
+                let (value, index, param) = self.bind_param(node);
+                self.set_output(node, "value", value, param.ty);
+                self.notes.push(format!(
+                    "CallInput node `{}` is handler parameter `{}` (argument {index})",
+                    node.id, param.name
+                ));
+            }
+            "FetchChronoBlock" | "FetchCheckpoint" => {
+                let port = if node.node_type == "FetchChronoBlock" {
+                    "block_data"
+                } else {
+                    "checkpoint"
+                };
+                let (value, index, param) = self.bind_param(node);
+                self.set_output(node, port, value, CoreType::Bytes);
+                self.notes.push(format!(
+                    "{} node `{}` cannot fetch during consensus: on-chain the caller passes the ChronoNode JSON as handler parameter `{}` (argument {index}); it is trusted only as far as the graph checks it (VerifyChronoProof with a pinned trusted_signer)",
+                    node.node_type, node.id, param.name
+                ));
+            }
+            "VerifyChronoProof" => {
+                let signer = self.trusted_signer(node)?;
+                let proof = self.resolve_json_input(node, "proof")?;
+                let data = match self.connected_input(
+                    node,
+                    "data",
+                    |ty| matches!(ty, CoreType::Bytes | CoreType::Text),
+                    "bytes or text naming the block",
+                )? {
+                    Some(operand) => operand,
+                    None => match node.properties.get("data") {
+                        Some(serde_json::Value::String(text)) => {
+                            Operand::Lit(Literal::Text(text.clone()))
+                        }
+                        _ => {
+                            return Err(GraphLoweringError::new(format!(
+                                "{label}: `data` must be connected to bytes/text or set as a hex string property"
+                            )))
+                        }
+                    },
+                };
+                let valid = self.bind(
+                    false,
+                    ExprKind::ChronoQuery {
+                        op: ChronoOp::VerifyProof {
+                            signer: signer.clone(),
+                        },
+                        inputs: vec![proof, data],
+                    },
+                );
+                self.set_output(node, "valid", valid.clone(), CoreType::Bool);
+                self.last_value = Some(valid);
+                self.notes.push(format!(
+                    "VerifyChronoProof node `{}` lowered to ChronoQuery verify_proof (`baals_chrono_verify_proof`) trusting checkpoint signer {signer}",
+                    node.id
+                ));
+            }
+            "VerifyArchiveRange" => {
+                let signer = self.trusted_signer(node)?;
+                let chain_id = self.resolve_text_input(node, "chain_id")?;
+                let from = self.resolve_int_input(node, "from_height")?;
+                let to = self.resolve_int_input(node, "to_height")?;
+                let proofs = self.resolve_json_input(node, "proof")?;
+                let valid = self.bind(
+                    false,
+                    ExprKind::ChronoQuery {
+                        op: ChronoOp::VerifyRange {
+                            signer: signer.clone(),
+                        },
+                        inputs: vec![proofs, chain_id, from, to],
+                    },
+                );
+                self.set_output(node, "valid", valid.clone(), CoreType::Bool);
+                self.last_value = Some(valid);
+                self.notes.push(format!(
+                    "VerifyArchiveRange node `{}` lowered to ChronoQuery verify_range (`baals_chrono_verify_range`) trusting checkpoint signer {signer}; a reversed or over-1000-block range verifies as false on-chain where GraphExecutor reports an error",
+                    node.id
+                ));
+            }
+            "ExtractChronoEvent" | "ExtractTxBySender" | "ExtractTxByRecipient" => {
+                let (op, arg_port, out_port) = match node.node_type.as_str() {
+                    "ExtractChronoEvent" => (ChronoOp::FindEvent, "event_type", "event_data"),
+                    "ExtractTxBySender" => (ChronoOp::TxBySender, "sender", "transactions"),
+                    _ => (ChronoOp::TxByRecipient, "recipient", "transactions"),
+                };
+                let block = self.resolve_json_input(node, "block_data")?;
+                let arg = self.resolve_text_input(node, arg_port)?;
+                let value = self.bind(
+                    false,
+                    ExprKind::ChronoQuery {
+                        op,
+                        inputs: vec![block, arg],
+                    },
+                );
+                self.set_output(node, out_port, value.clone(), CoreType::Bytes);
+                self.last_value = Some(value);
+                self.notes.push(format!(
+                    "{} node `{}` lowered to a ChronoQuery JSON read (`baals_json_query`); the result is compact JSON bytes",
+                    node.node_type, node.id
+                ));
+            }
+            "CheckTokenAge" => {
+                let current = self.resolve_int_input(node, "current_block")?;
+                let last = self.resolve_int_input(node, "last_activity_block")?;
+                // Checked subtraction aborts when last > current, as
+                // GraphExecutor errors.
+                let age = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Sub,
+                        left: current,
+                        right: last,
+                    },
+                );
+                self.set_output(
+                    node,
+                    "age_blocks",
+                    age.clone(),
+                    CoreType::UInt { bits: 128 },
+                );
+                self.last_value = Some(age);
+            }
+            "CheckTokenActivityWindow" => {
+                let start = self.resolve_int_input(node, "window_start")?;
+                let end = self.resolve_int_input(node, "window_end")?;
+                let last = self.resolve_int_input(node, "last_activity_block")?;
+                let reversed = self.compare(CompareOp::Lt, end.clone(), start.clone());
+                self.revert_if(reversed, "window_end < window_start");
+                let after_start = self.compare(CompareOp::Ge, last.clone(), start);
+                let before_end = self.compare(CompareOp::Le, last, end);
+                let active = self.bind(
+                    false,
+                    ExprKind::And {
+                        left: after_start,
+                        right: before_end,
+                    },
+                );
+                self.set_output(node, "active", active.clone(), CoreType::Bool);
+                self.last_value = Some(active);
+            }
+            "CheckLiquidityDormancy" => {
+                self.refuse_used_output(
+                    node,
+                    "liquidity_score",
+                    "the score needs a saturating subtraction CoreIR has no form for",
+                )?;
+                let liquidity = self.resolve_int_input(node, "liquidity")?;
+                let threshold = self.resolve_int_input(node, "liquidity_threshold")?;
+                let zero = self.compare(
+                    CompareOp::Eq,
+                    threshold.clone(),
+                    Operand::Lit(Literal::UInt(0)),
+                );
+                self.revert_if(zero, "liquidity_threshold must be > 0");
+                let dormant = self.compare(CompareOp::Lt, liquidity, threshold);
+                self.set_output(node, "dormant", dormant.clone(), CoreType::Bool);
+                self.last_value = Some(dormant);
+            }
+            "CheckGovernanceDormancy" => {
+                self.refuse_used_output(
+                    node,
+                    "governance_score",
+                    "the score is capped at 100, which needs a minimum CoreIR has no form for",
+                )?;
+                let window = self.resolve_int_input(node, "activity_window")?;
+                let current = self.resolve_int_input(node, "current_block")?;
+                let last = self.resolve_int_input(node, "last_governance_block")?;
+                let elapsed = self.bind(
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Sub,
+                        left: current,
+                        right: last,
+                    },
+                );
+                let dormant = self.compare(CompareOp::Gt, elapsed, window);
+                self.set_output(node, "dormant", dormant.clone(), CoreType::Bool);
+                self.last_value = Some(dormant);
+            }
+            "GenerateDormancyProof" => {
+                for port in [
+                    "chain_id",
+                    "token_address",
+                    "dormancy_score",
+                    "evidence_sources",
+                ] {
+                    if let Some(conn) = self.incoming(node.id, port) {
+                        return Err(GraphLoweringError::new(format!(
+                            "{label}: `{port}` is connected to node `{}`; the manifest is built at compile time, so its inputs must be properties (building JSON at run time has no CoreIR form)",
+                            conn.source
+                        )));
+                    }
+                }
+                let text = |key: &str| {
+                    node.properties
+                        .get(key)
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                };
+                let score = match node.properties.get("dormancy_score") {
+                    None => 50,
+                    Some(value) => value.as_u64().ok_or_else(|| {
+                        GraphLoweringError::new(format!(
+                            "{label}: `dormancy_score` must be a non-negative integer"
+                        ))
+                    })?,
+                };
+                let evidence = match node.properties.get("evidence_sources") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|source| !source.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect::<Option<Vec<String>>>()
+                        .ok_or_else(|| {
+                            GraphLoweringError::new(format!(
+                                "{label}: `evidence_sources` must be non-empty strings"
+                            ))
+                        })?,
+                    Some(_) => {
+                        return Err(GraphLoweringError::new(format!(
+                            "{label}: `evidence_sources` must be an array of strings"
+                        )))
+                    }
+                };
+                let (proof_hash, manifest) = crate::nodes::dormancy_proof_manifest(
+                    text("chain_id"),
+                    text("token_address").unwrap_or_else(|| "0x0".to_string()),
+                    score,
+                    evidence,
+                )
+                .map_err(|error| GraphLoweringError::new(format!("{label}: {error}")))?;
+                let hash = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::Text(proof_hash),
+                    },
+                );
+                self.set_output(node, "proof_hash", hash.clone(), CoreType::Text);
+                let manifest = self.bind(
+                    false,
+                    ExprKind::Const {
+                        value: Literal::Text(serde_json::Value::Object(manifest).to_string()),
+                    },
+                );
+                self.set_output(node, "manifest", manifest, CoreType::Text);
+                self.last_value = Some(hash);
+                self.notes.push(format!(
+                    "GenerateDormancyProof node `{}` folded its constant inputs at compile time into `proof_hash` and `manifest` text constants",
+                    node.id
+                ));
+            }
+            other => unreachable!("lower_data_node called for {other}"),
+        }
+        self.flow.insert((node.id, "flow_out".to_string()), true);
+        Ok(())
+    }
 }
 
 fn core_type_label(ty: &CoreType) -> &'static str {

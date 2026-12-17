@@ -67,6 +67,13 @@
       "gas": 150,
       "imports": [],
       "security": { "read_only": false, "requires_auth_guard": true }
+    },
+    {
+      "type": "CallInput",
+      "category": "BaaLS Runtime",
+      "gas": 0,
+      "imports": [],
+      "security": { "read_only": true, "requires_auth_guard": false }
     }
   ]
 }

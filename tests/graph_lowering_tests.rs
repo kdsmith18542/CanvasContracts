@@ -4189,10 +4189,12 @@ fn decode_proof_refuses_connected_or_invalid_proof_json() {
     connect(&mut graph, sender, "flow_out", decode, "flow_in");
     connect(&mut graph, sender, "sender", decode, "proof_json");
     connect(&mut graph, decode, "flow_out", end, "flow_in");
+    // A connected proof is read at run time, but only from JSON bytes/text:
+    // the sender address is not a proof.
     let error = lowering_error(&graph);
     assert!(
-        error.contains("`proof_json` is connected")
-            && error.contains("constant string `proof_json` property"),
+        error.contains("input `proof_json` is connected")
+            && error.contains("expected JSON bytes or text"),
         "{error}"
     );
 
@@ -5004,7 +5006,7 @@ fn emit_dormancy_oracle_result_lowers_dynamic_text_token_and_refuses_non_text_to
 
 #[test]
 fn unsupported_node_types_are_listed() {
-    for node_type in ["FetchChronoBlock", "CheckTokenAge", "GenerateDormancyProof"] {
+    for node_type in ["ReadCallResult", "CalculateDormancyScore_unknown"] {
         let graph = single_node_graph(node_type, |node| node);
         let error = lowering_error(&graph);
         assert!(
@@ -5012,6 +5014,9 @@ fn unsupported_node_types_are_listed() {
             "{error}"
         );
     }
+    // Nodes that lower still refuse inputs they cannot take on-chain.
+    let error = lowering_error(&single_node_graph("CheckTokenAge", |node| node));
+    assert!(error.contains("missing input `current_block`"), "{error}");
 }
 
 #[test]
@@ -5070,4 +5075,397 @@ fn empty_start_to_end_graph_lowers_to_a_valid_noop_handler() {
     // GraphIR sanity: the flow connection is present.
     let ir = GraphIR::from_visual_graph(&graph);
     assert_eq!(ir.connections.len(), 1);
+}
+
+// ---- ChronoNode, Resurgence and call-argument nodes on-chain ----
+
+/// A one-leaf `chrononode-proof-v1` proof for `doge` height 7 signed by `key`.
+fn signed_chrono_proof(key: &ed25519_dalek::SigningKey, hash: [u8; 32]) -> String {
+    use ed25519_dalek::Signer;
+    let (chain, height, backend, pointer) = ("doge", 7u64, "fs", "b/7");
+    let tag = b"chrononode:v1:block";
+    let mut h = Sha256::new();
+    h.update((tag.len() as u16).to_be_bytes());
+    h.update(tag);
+    h.update((chain.len() as u16).to_be_bytes());
+    h.update(chain);
+    h.update(height.to_be_bytes());
+    h.update(hash);
+    h.update((backend.len() as u16).to_be_bytes());
+    h.update(backend);
+    h.update((pointer.len() as u16).to_be_bytes());
+    h.update(pointer);
+    let root: [u8; 32] = h.finalize().into();
+    serde_json::json!({
+        "version": "chrononode-proof-v1", "chain_id": chain, "height": height,
+        "block_hash": hex::encode(hash), "storage_backend": backend,
+        "storage_pointer": pointer, "proof": [],
+        "checkpoint": {"checkpoint_id": "c", "start_height": 0, "end_height": 9,
+            "root": hex::encode(root),
+            "signer_pubkey": hex::encode(key.verifying_key().to_bytes()),
+            "signature": hex::encode(key.sign(&root).to_bytes())},
+    })
+    .to_string()
+}
+
+fn call_input_node(id: Uuid, name: &str, value_type: &str, value: serde_json::Value) -> VisualNode {
+    let mut node = VisualNode::new(id, "CallInput", Position::new(0.0, 0.0))
+        .with_outputs(vec![Port::new("value", "Value", ValueType::Any)]);
+    node.properties
+        .insert("name".to_string(), serde_json::json!(name));
+    node.properties
+        .insert("value_type".to_string(), serde_json::json!(value_type));
+    node.properties.insert("value".to_string(), value);
+    node
+}
+
+/// Start -> VerifyChronoProof(proof = CallInput `proof`) -> End.
+fn chrono_proof_graph(proof: &str, signer: Option<&str>, block_hash: [u8; 32]) -> VisualGraph {
+    let start = Uuid::new_v4();
+    let input = Uuid::new_v4();
+    let verify = Uuid::new_v4();
+    let mut graph = single_node_graph("VerifyChronoProof", |mut node| {
+        node.id = verify;
+        node.properties.insert(
+            "data".to_string(),
+            serde_json::json!(hex::encode(block_hash)),
+        );
+        if let Some(signer) = signer {
+            node.properties
+                .insert("trusted_signer".to_string(), serde_json::json!(signer));
+        }
+        node
+    });
+    let _ = start;
+    graph.add_node(call_input_node(
+        input,
+        "proof",
+        "text",
+        serde_json::json!(proof),
+    ));
+    connect(&mut graph, input, "value", verify, "proof");
+    graph
+}
+
+fn step_output(trace: &ExecutionTrace, node_type: &str, port: &str) -> serde_json::Value {
+    trace
+        .steps
+        .iter()
+        .rev()
+        .find(|step| step.node_type == node_type)
+        .and_then(|step| step.outputs.get(port).cloned())
+        .unwrap_or_else(|| panic!("no {node_type}.{port} in trace"))
+}
+
+/// Runs the compiled `main` in the local WASM runtime and returns the
+/// GraphResult payload.
+fn run_compiled(lowered: &LoweredGraph, args: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let module = canvas_contracts::core::wasm_backend::compile_core_contract(&lowered.contract)?;
+    let runtime =
+        canvas_contracts::wasm::WasmRuntime::new(&canvas_contracts::config::Config::default())
+            .unwrap();
+    let result = runtime
+        .call_with_storage(
+            &module.wasm_bytes,
+            HANDLER_NAME,
+            args,
+            serde_json::json!({}),
+            1_000_000,
+            &BTreeMap::new(),
+        )
+        .map_err(|error| error.to_string())?;
+    let event = result
+        .events
+        .iter()
+        .find(|event| event.name == format!("0x{}", hex::encode(RESULT_EVENT)))
+        .ok_or("no GraphResult event")?;
+    let data = event.data["data"].as_str().unwrap();
+    Ok(hex::decode(data.trim_start_matches("0x")).unwrap())
+}
+
+#[test]
+fn chrono_proof_from_a_call_argument_verifies_against_a_pinned_signer() {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let signer = hex::encode(key.verifying_key().to_bytes());
+    let hash = [0x42; 32];
+    let proof = signed_chrono_proof(&key, hash);
+    let forged = signed_chrono_proof(&ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]), hash);
+
+    // Without a pinned signer the graph is refused: a caller could self-sign.
+    let error = lower_graph(&chrono_proof_graph(&proof, None, hash))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("trusted_signer"), "{error}");
+
+    for (candidate, expected) in [(&proof, true), (&forged, false)] {
+        let graph = chrono_proof_graph(candidate, Some(&signer), hash);
+        let (trace, _) = simulate_graph(&graph);
+        assert!(trace.success, "{:?}", trace.error);
+        assert_eq!(
+            step_output(&trace, "VerifyChronoProof", "valid"),
+            serde_json::json!(expected)
+        );
+
+        let lowered = lower_graph(&graph).unwrap();
+        let handler = &lowered.contract.handlers[0];
+        assert_eq!(handler.params.len(), 1);
+        assert_eq!(handler.params[0].name, "proof");
+        assert_eq!(handler.params[0].ty, CoreType::Text);
+        let outcome = Interpreter::new(lowered.contract.clone())
+            .call(
+                HANDLER_NAME,
+                &[Value::Text(candidate.to_string())],
+                &Caller::anyone(),
+            )
+            .unwrap();
+        let event = outcome
+            .events
+            .iter()
+            .find(|e| e.event == RESULT_EVENT)
+            .unwrap();
+        assert_eq!(event.data, vec![Value::Bool(expected)]);
+        assert_eq!(
+            run_compiled(&lowered, &[candidate.as_bytes().to_vec()]).unwrap(),
+            vec![1, u8::from(expected)],
+            "compiled WASM agrees"
+        );
+        assert_lean_accepts("chrono_proof_graph", &lowered);
+    }
+}
+
+#[test]
+fn chrono_block_reads_and_resurgence_checks_lower_and_match_graph_executor() {
+    let block =
+        r#"{"transactions":[{"from":"0xAB","to":"cd","n":1},{"sender":"ef","recipient":"ab"}]}"#;
+    let dormancy = r#"{"chain_id":"bitcoin","address":"1abc","dormant_since_block":420}"#;
+
+    // Start -> FetchChronoBlock -> ExtractTxBySender -> DecodeProof(CallInput)
+    //       -> CheckTokenAge -> CheckTokenActivityWindow -> End
+    let mut graph = VisualGraph::new("Chrono Reads");
+    let ids: Vec<Uuid> = (0..7).map(|_| Uuid::new_v4()).collect();
+    let (start, fetch, extract, decode, age, window, end) =
+        (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
+    graph.add_node(
+        VisualNode::new(start, "Start", Position::new(0.0, 0.0)).with_outputs(vec![Port::new(
+            "flow_out",
+            "Flow Out",
+            ValueType::Flow,
+        )]),
+    );
+    let mut fetch_node = flow_node(fetch, "FetchChronoBlock");
+    fetch_node
+        .properties
+        .insert("chain_id".to_string(), serde_json::json!("doge"));
+    fetch_node
+        .properties
+        .insert("height".to_string(), serde_json::json!(7));
+    graph.add_node(fetch_node);
+    let mut extract_node = flow_node(extract, "ExtractTxBySender");
+    extract_node
+        .properties
+        .insert("sender".to_string(), serde_json::json!("0xab"));
+    graph.add_node(extract_node);
+    graph.add_node(flow_node(decode, "DecodeProof"));
+    let input = Uuid::new_v4();
+    graph.add_node(call_input_node(
+        input,
+        "dormancy",
+        "text",
+        serde_json::json!(dormancy),
+    ));
+    let mut age_node = flow_node(age, "CheckTokenAge");
+    age_node
+        .properties
+        .insert("token_address".to_string(), serde_json::json!("1abc"));
+    age_node
+        .properties
+        .insert("current_block".to_string(), serde_json::json!(1000));
+    graph.add_node(age_node);
+    let mut window_node = flow_node(window, "CheckTokenActivityWindow");
+    for (key, value) in [
+        ("token_address", serde_json::json!("1abc")),
+        ("window_start", serde_json::json!(400)),
+        ("window_end", serde_json::json!(500)),
+    ] {
+        window_node.properties.insert(key.to_string(), value);
+    }
+    graph.add_node(window_node);
+    graph.add_node(
+        VisualNode::new(end, "End", Position::new(0.0, 0.0)).with_inputs(vec![Port::new(
+            "flow_in",
+            "Flow In",
+            ValueType::Flow,
+        )
+        .required()]),
+    );
+    for pair in ids.windows(2) {
+        connect(&mut graph, pair[0], "flow_out", pair[1], "flow_in");
+    }
+    connect(&mut graph, fetch, "block_data", extract, "block_data");
+    connect(&mut graph, input, "value", decode, "proof_json");
+    connect(
+        &mut graph,
+        decode,
+        "dormant_since_block",
+        age,
+        "last_activity_block",
+    );
+    connect(
+        &mut graph,
+        decode,
+        "dormant_since_block",
+        window,
+        "last_activity_block",
+    );
+
+    let lowered = lower_graph(&graph).unwrap();
+    let params: Vec<(String, CoreType)> = lowered.contract.handlers[0]
+        .params
+        .iter()
+        .map(|param| (param.name.clone(), param.ty.clone()))
+        .collect();
+    assert_eq!(
+        params,
+        vec![
+            (format!("{fetch}_block_data"), CoreType::Bytes),
+            ("dormancy".to_string(), CoreType::Text),
+        ]
+    );
+    assert!(lowered
+        .notes
+        .iter()
+        .any(|note| note.contains("cannot fetch during consensus")));
+    assert_lean_accepts("chrono_reads_graph", &lowered);
+
+    let args = [
+        Value::Bytes(block.as_bytes().to_vec()),
+        Value::Text(dormancy.to_string()),
+    ];
+    let mut interpreter = Interpreter::new(lowered.contract.clone());
+    let outcome = interpreter
+        .call(HANDLER_NAME, &args, &Caller::anyone())
+        .unwrap();
+    let event = outcome
+        .events
+        .iter()
+        .find(|e| e.event == RESULT_EVENT)
+        .unwrap();
+    // The last value is the activity window check: 420 is in 400..=500.
+    assert_eq!(event.data, vec![Value::Bool(true)]);
+    assert_eq!(
+        run_compiled(
+            &lowered,
+            &[block.as_bytes().to_vec(), dormancy.as_bytes().to_vec()]
+        )
+        .unwrap(),
+        vec![1, 1]
+    );
+
+    // The same intermediate values as GraphExecutor (with the block and the
+    // proof supplied locally, as the deployed contract receives them).
+    let mut local = graph.clone();
+    let fetch_index = local.nodes.iter().position(|n| n.id == fetch).unwrap();
+    let block_json: serde_json::Value = serde_json::from_str(block).unwrap();
+    local.nodes[fetch_index] = call_input_node(fetch, "block", "bytes", block_json);
+    // The stand-in has no flow ports and outputs `value`: rewire around it.
+    local
+        .connections
+        .retain(|conn| conn.source_node != fetch && conn.target_node != fetch);
+    connect(&mut local, start, "flow_out", extract, "flow_in");
+    connect(&mut local, fetch, "value", extract, "block_data");
+    let (trace, _) = simulate_graph(&local);
+    assert!(trace.success, "{:?}", trace.error);
+    let expected_txs: serde_json::Value =
+        serde_json::from_str(r#"[{"from":"0xAB","to":"cd","n":1}]"#).unwrap();
+    assert_eq!(
+        step_output(&trace, "ExtractTxBySender", "transactions"),
+        expected_txs
+    );
+    assert_eq!(
+        step_output(&trace, "CheckTokenAge", "age_blocks"),
+        serde_json::json!(580)
+    );
+    assert_eq!(
+        step_output(&trace, "CheckTokenActivityWindow", "active"),
+        serde_json::json!(true)
+    );
+
+    // A proof missing a field reverts on-chain like GraphExecutor errors.
+    let error = interpreter
+        .call(
+            HANDLER_NAME,
+            &[
+                Value::Bytes(block.as_bytes().to_vec()),
+                Value::Text(r#"{"chain_id":"bitcoin"}"#.to_string()),
+            ],
+            &Caller::anyone(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AbortReason::Reverted("CHRONO_QUERY_FAILED".to_string())
+    );
+}
+
+#[test]
+fn resurgence_scores_that_do_not_lower_are_refused_and_constant_proofs_fold() {
+    let graph = single_node_graph("CheckGovernanceDormancy", |mut node| {
+        for (key, value) in [
+            ("token_address", serde_json::json!("t")),
+            ("activity_window", serde_json::json!(10)),
+            ("current_block", serde_json::json!(100)),
+            ("last_governance_block", serde_json::json!(50)),
+        ] {
+            node.properties.insert(key.to_string(), value);
+        }
+        node
+    });
+    let lowered = lower_graph(&graph).unwrap();
+    let outcome = Interpreter::new(lowered.contract.clone())
+        .call(HANDLER_NAME, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(outcome.events[0].data, vec![Value::Bool(true)]);
+
+    // Using the capped score is refused, not approximated.
+    let mut scored = graph.clone();
+    let governance = scored
+        .nodes
+        .iter()
+        .find(|node| node.node_type == "CheckGovernanceDormancy")
+        .unwrap()
+        .id;
+    let write = Uuid::new_v4();
+    scored.add_node(write_storage_node(write, "score", serde_json::json!(0)));
+    connect(&mut scored, governance, "governance_score", write, "value");
+    let error = lower_graph(&scored).unwrap_err().to_string();
+    assert!(error.contains("governance_score"), "{error}");
+
+    let proof = single_node_graph("GenerateDormancyProof", |mut node| {
+        node.properties
+            .insert("chain_id".to_string(), serde_json::json!("doge"));
+        node.properties
+            .insert("token_address".to_string(), serde_json::json!("D1"));
+        node.properties
+            .insert("dormancy_score".to_string(), serde_json::json!(77));
+        node.properties.insert(
+            "evidence_sources".to_string(),
+            serde_json::json!(["b", "a", "b"]),
+        );
+        node
+    });
+    let (trace, _) = simulate_graph(&proof);
+    assert!(trace.success, "{:?}", trace.error);
+    let lowered = lower_graph(&proof).unwrap();
+    let outcome = Interpreter::new(lowered.contract.clone())
+        .call(HANDLER_NAME, &[], &Caller::anyone())
+        .unwrap();
+    assert_eq!(
+        outcome.events[0].data,
+        vec![Value::Text(
+            step_output(&trace, "GenerateDormancyProof", "proof_hash")
+                .as_str()
+                .unwrap()
+                .to_string()
+        )]
+    );
 }

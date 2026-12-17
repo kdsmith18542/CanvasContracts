@@ -15,6 +15,7 @@
 //! Lean toolchain is wired in.
 
 pub mod cbor;
+pub mod chrono;
 pub mod differential;
 pub mod graph_lowering;
 pub mod interp;
@@ -719,6 +720,14 @@ pub enum ExprKind {
         left: Operand,
         right: Operand,
     },
+    /// Deterministic check or read of caller-supplied ChronoNode data (see
+    /// [`ChronoOp`]); pure, no effects. Proof checks pin their trusted
+    /// checkpoint signer in the op, never in an operand, so a caller cannot
+    /// choose who vouches for the data.
+    ChronoQuery {
+        op: ChronoOp,
+        inputs: Vec<Operand>,
+    },
     /// Burns a linear amount of `asset` using the role capability `cap`,
     /// returning `unit`. The value operand is consumed like any other use of
     /// a linear binding.
@@ -805,11 +814,98 @@ impl ExprKind {
                 left.to_cbor(),
                 right.to_cbor(),
             ]),
+            ExprKind::ChronoQuery { op, inputs } => Cbor::Array(vec![
+                Cbor::Text("chrono_query".to_string()),
+                op.to_cbor(),
+                Cbor::Array(inputs.iter().map(Operand::to_cbor).collect()),
+            ]),
             ExprKind::AssetBurn { asset, cap, value } => Cbor::Array(vec![
                 Cbor::Text("asset_burn".to_string()),
                 Cbor::Text(asset.clone()),
                 Cbor::Text(cap.clone()),
                 value.to_cbor(),
+            ]),
+        }
+    }
+}
+
+/// Operation of [`ExprKind::ChronoQuery`]. JSON inputs are `Bytes` or `Text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ChronoOp {
+    /// Inputs `[proof, data]`: the `chrononode-proof-v1` block proof is valid,
+    /// its checkpoint is signed by `signer` (32-byte ed25519 key, hex) and
+    /// `data` names its block. Yields `Bool`.
+    VerifyProof { signer: String },
+    /// Inputs `[proofs, chain_id, from, to]`: one valid `signer`-signed proof
+    /// for every height of `from..=to` (at most 1000) on `chain_id`. `Bool`.
+    VerifyRange { signer: String },
+    /// Inputs `[block, event_type]`: the first matching event as JSON `Bytes`;
+    /// aborts when none matches.
+    FindEvent,
+    /// Inputs `[block, address]`: matching transactions as a JSON array.
+    TxBySender,
+    /// Inputs `[block, address]`: matching transactions as a JSON array.
+    TxByRecipient,
+    /// Inputs `[document]`: top-level string `field` as `Text`; aborts if absent.
+    StringField { field: String },
+    /// Inputs `[document]`: top-level unsigned integer `field` (fits u64) as
+    /// `UInt`; aborts if absent.
+    U64Field { field: String },
+}
+
+impl ChronoOp {
+    /// Number of operands the op takes.
+    pub fn arity(&self) -> usize {
+        match self {
+            ChronoOp::VerifyProof { .. } => 2,
+            ChronoOp::VerifyRange { .. } => 4,
+            ChronoOp::FindEvent | ChronoOp::TxBySender | ChronoOp::TxByRecipient => 2,
+            ChronoOp::StringField { .. } | ChronoOp::U64Field { .. } => 1,
+        }
+    }
+
+    /// Result type of the op.
+    pub fn result_type(&self) -> CoreType {
+        match self {
+            ChronoOp::VerifyProof { .. } | ChronoOp::VerifyRange { .. } => CoreType::Bool,
+            ChronoOp::FindEvent | ChronoOp::TxBySender | ChronoOp::TxByRecipient => CoreType::Bytes,
+            ChronoOp::StringField { .. } => CoreType::Text,
+            ChronoOp::U64Field { .. } => CoreType::UInt { bits: 128 },
+        }
+    }
+
+    /// The pinned signer of a proof check, as 32 bytes, or `None` when the
+    /// op has none or the hex is not a 32-byte key encoding.
+    pub fn signer_bytes(&self) -> Option<[u8; 32]> {
+        match self {
+            ChronoOp::VerifyProof { signer } | ChronoOp::VerifyRange { signer } => {
+                hex::decode(signer).ok()?.try_into().ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_cbor(&self) -> Cbor {
+        match self {
+            ChronoOp::VerifyProof { signer } => Cbor::Array(vec![
+                Cbor::Text("verify_proof".to_string()),
+                Cbor::Text(signer.clone()),
+            ]),
+            ChronoOp::VerifyRange { signer } => Cbor::Array(vec![
+                Cbor::Text("verify_range".to_string()),
+                Cbor::Text(signer.clone()),
+            ]),
+            ChronoOp::FindEvent => Cbor::Array(vec![Cbor::Text("find_event".to_string())]),
+            ChronoOp::TxBySender => Cbor::Array(vec![Cbor::Text("tx_by_sender".to_string())]),
+            ChronoOp::TxByRecipient => Cbor::Array(vec![Cbor::Text("tx_by_recipient".to_string())]),
+            ChronoOp::StringField { field } => Cbor::Array(vec![
+                Cbor::Text("string_field".to_string()),
+                Cbor::Text(field.clone()),
+            ]),
+            ChronoOp::U64Field { field } => Cbor::Array(vec![
+                Cbor::Text("u64_field".to_string()),
+                Cbor::Text(field.clone()),
             ]),
         }
     }

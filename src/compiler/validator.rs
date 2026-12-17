@@ -132,6 +132,7 @@ impl Validator {
             | "CallContract"
             | "ReadCallResult"
             | "TransferValue"
+            | "CallInput"
             | "FetchChronoBlock"
             | "FetchCheckpoint"
             | "VerifyChronoProof"

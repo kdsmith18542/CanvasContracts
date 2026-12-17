@@ -266,6 +266,19 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
       let cap ← fieldStr j "cap"
       let value ← decodeOperand (← field j "value")
       pure (.assetBurn asset cap value)
+  | "chrono_query" => do
+      let opJson ← field j "op"
+      let op ← match ← fieldStr opJson "op" with
+        | "verify_proof" => pure (.verifyProof (← fieldStr opJson "signer"))
+        | "verify_range" => pure (.verifyRange (← fieldStr opJson "signer"))
+        | "find_event" => pure .findEvent
+        | "tx_by_sender" => pure .txBySender
+        | "tx_by_recipient" => pure .txByRecipient
+        | "string_field" => pure (.stringField (← fieldStr opJson "field"))
+        | "u64_field" => pure (.u64Field (← fieldStr opJson "field"))
+        | other => throw s!"unknown chrono op '{other}'"
+      let inputs ← (← field j "inputs").getArr?
+      pure (.chronoQuery op (← inputs.toList.mapM decodeOperand))
   | other => throw s!"unknown expression kind '{other}'"
 
 partial def decodeStmt (j : Json) : Decode Stmt := do

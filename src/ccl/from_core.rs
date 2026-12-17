@@ -412,6 +412,9 @@ impl HandlerConverter<'_> {
                     None,
                 ))
             }
+            ExprKind::ChronoQuery { .. } => self.error(
+                "ChronoQuery (ChronoNode proofs and JSON reads) has no CCL syntax yet; keep the graph or CoreIR form",
+            ),
             ExprKind::StorageGet { map, key } => {
                 ensure_expr_identifier("storage map", map)?;
                 if !self.storage_types.contains_key(map) {

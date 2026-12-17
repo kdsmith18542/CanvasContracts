@@ -75,6 +75,21 @@ const BAALS_HOST_FUNCTIONS: &[(&str, &[HostVal], &[HostVal])] = {
         ("baals_read_call_result", &[I32, I32, I32], &[I32]),
         ("baals_get_call_value", &[], &[I64]),
         ("baals_transfer_value", &[I32, I32, I64], &[I32]),
+        (
+            "baals_chrono_verify_proof",
+            &[I32, I32, I32, I32, I32],
+            &[I32],
+        ),
+        (
+            "baals_chrono_verify_range",
+            &[I32, I32, I32, I32, I64, I64, I32],
+            &[I32],
+        ),
+        (
+            "baals_json_query",
+            &[I32, I32, I32, I32, I32, I32, I32],
+            &[I32],
+        ),
     ]
 };
 

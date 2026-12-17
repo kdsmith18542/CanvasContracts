@@ -72,7 +72,7 @@ impl From<&str> for NodeType {
             "VerifySignature" | "DecodeProof" => NodeType::Cryptographic,
             "GetSender" | "GetContractId" | "GetBlockTimestamp" | "GetBlockHeight"
             | "EmitEvent" | "Revert" | "HashSha256" | "CallContract" | "ReadCallResult"
-            | "TransferValue" => NodeType::External,
+            | "TransferValue" | "CallInput" => NodeType::External,
             "FetchChronoBlock"
             | "FetchCheckpoint"
             | "VerifyChronoProof"

@@ -776,6 +776,32 @@ theorem evalOperand_preserves_world_fields (frame : Frame) (operand : Operand)
   have p := evalOperand_preserves_world frame operand value frame' h
   exact ⟨p.1, p.2.1, p.2.2.2.1, p.2.2.2.2.2, p.2.2.2.2.1⟩
 
+theorem evalOperands_preserves_world_fields (frame : Frame) (operands : List Operand)
+    (values : List Value) (frame' : Frame)
+    (h : evalOperands frame operands = .ok (values, frame')) :
+    PreservesWorld frame frame' := by
+  induction operands generalizing frame values frame' with
+  | nil =>
+      simp [evalOperands] at h
+      rcases h with ⟨_, hf⟩
+      rw [← hf]
+      exact PreservesWorld.refl frame
+  | cons op rest ih =>
+      simp only [evalOperands, bind, Except.bind] at h
+      cases ho : evalOperand frame op with
+      | error e => simp [ho] at h
+      | ok pair =>
+          rcases pair with ⟨v, f1⟩
+          simp only [ho] at h
+          cases hr : evalOperands f1 rest with
+          | error e => simp [hr] at h
+          | ok rpair =>
+              rcases rpair with ⟨vs, f2⟩
+              simp only [hr, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨_, hf⟩
+              rw [← hf]
+              exact (evalOperand_preserves_world_fields frame op v f1 ho).trans (ih f1 vs f2 hr)
+
 /-- Evaluating any CoreIR expression cannot change the contract, capabilities,
 typestate, queued sends or emitted events (only storage can change, via
 `StorageTake`, and only linear-value bookkeeping changes during operand reads). -/
@@ -1075,6 +1101,19 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
         simp [evalExpr, hfalse, bind, Except.bind] at h
+  | chronoQuery op inputs =>
+      unfold evalExpr at h
+      cases hi : evalOperands frame inputs with
+      | error e => simp [hi, bind, Except.bind] at h
+      | ok ipair =>
+          rcases ipair with ⟨vs, f1⟩
+          simp only [hi, bind, Except.bind] at h
+          split at h
+          · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨_, rfl⟩
+            exact evalOperands_preserves_world_fields frame inputs vs f1 hi
+          · simp at h
+          · simp at h
   | assetBurn asset cap burnValue =>
       by_cases hdecl : frame.contract.assets.any (fun declaration => declaration.name == asset) = true
       · by_cases hcap : frame.capabilities.contains cap = true
@@ -1167,32 +1206,6 @@ theorem Meta.refl (frame : Frame) : Meta frame frame := ⟨rfl, rfl, rfl⟩
 
 theorem Meta.trans {a b c : Frame} (hab : Meta a b) (hbc : Meta b c) : Meta a c :=
   ⟨hbc.1.trans hab.1, hbc.2.1.trans hab.2.1, hbc.2.2.trans hab.2.2⟩
-
-theorem evalOperands_preserves_world_fields (frame : Frame) (operands : List Operand)
-    (values : List Value) (frame' : Frame)
-    (h : evalOperands frame operands = .ok (values, frame')) :
-    PreservesWorld frame frame' := by
-  induction operands generalizing frame values frame' with
-  | nil =>
-      simp [evalOperands] at h
-      rcases h with ⟨_, hf⟩
-      rw [← hf]
-      exact PreservesWorld.refl frame
-  | cons op rest ih =>
-      simp only [evalOperands, bind, Except.bind] at h
-      cases ho : evalOperand frame op with
-      | error e => simp [ho] at h
-      | ok pair =>
-          rcases pair with ⟨v, f1⟩
-          simp only [ho] at h
-          cases hr : evalOperands f1 rest with
-          | error e => simp [hr] at h
-          | ok rpair =>
-              rcases rpair with ⟨vs, f2⟩
-              simp only [hr, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-              rcases h with ⟨_, hf⟩
-              rw [← hf]
-              exact (evalOperand_preserves_world_fields frame op v f1 ho).trans (ih f1 vs f2 hr)
 
 mutual
 /-- A successful statement never changes the contract, granted capabilities or
@@ -1464,6 +1477,8 @@ theorem checkExpr_preserves_violations (state : HandlerCheck) (expr : ExprKind)
       exact useOperand_preserves_violations _ _ v
         (useOperand_preserves_violations _ _ v
           (useOperand_preserves_violations _ _ v hv))
+  | chronoQuery _ inputs =>
+      exact foldl_useOperand_preserves_violations inputs state v hv
   | storageGet map key =>
       exact checkStorageRead_preserves_violations state map key v hv
   | storageTake map key amount =>
@@ -1682,6 +1697,13 @@ theorem checkExpr_contract (state : HandlerCheck) (expr : ExprKind) :
   | verifySignature message signature publicKey =>
       simp only [checkExpr]
       rw [useOperand_contract, useOperand_contract, useOperand_contract]
+  | chronoQuery _ inputs =>
+      simp only [checkExpr]
+      induction inputs generalizing state with
+      | nil => rfl
+      | cons operand rest ih =>
+          simp only [List.foldl]
+          rw [ih, useOperand_contract]
   | storageGet map key =>
       simp only [checkExpr]
       exact checkStorageRead_contract state map key
@@ -1720,6 +1742,13 @@ theorem checkExpr_handler (state : HandlerCheck) (expr : ExprKind) :
   | verifySignature message signature publicKey =>
       simp only [checkExpr]
       rw [useOperand_handler, useOperand_handler, useOperand_handler]
+  | chronoQuery _ inputs =>
+      simp only [checkExpr]
+      induction inputs generalizing state with
+      | nil => rfl
+      | cons operand rest ih =>
+          simp only [List.foldl]
+          rw [ih, useOperand_handler]
   | storageGet map key =>
       simp only [checkExpr]
       exact checkStorageRead_handler state map key

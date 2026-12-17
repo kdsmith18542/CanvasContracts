@@ -287,6 +287,103 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
         )
         .map_err(link_err)?;
 
+    // ChronoNode proofs and JSON reads are pure: the simulator runs the same
+    // functions as the node (`core::chrono`, a copy of BaaLS `chrono_host`).
+    linker
+        .func_wrap(
+            "env",
+            "baals_chrono_verify_proof",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             proof_ptr: i32,
+             proof_len: i32,
+             data_ptr: i32,
+             data_len: i32,
+             signer_ptr: i32|
+             -> wasmtime::Result<i32> {
+                let (Ok(proof), Ok(data), Ok(signer)) = (
+                    read_guest_bytes(&mut caller, proof_ptr, proof_len),
+                    read_guest_bytes(&mut caller, data_ptr, data_len),
+                    read_guest_bytes(&mut caller, signer_ptr, 32),
+                ) else {
+                    return Ok(-1);
+                };
+                let signer: [u8; 32] = signer.try_into().expect("read 32 bytes");
+                Ok(i32::from(crate::core::chrono::verify_block_proof(
+                    &proof, &data, &signer,
+                )))
+            },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            "env",
+            "baals_chrono_verify_range",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             proofs_ptr: i32,
+             proofs_len: i32,
+             chain_ptr: i32,
+             chain_len: i32,
+             from: i64,
+             to: i64,
+             signer_ptr: i32|
+             -> wasmtime::Result<i32> {
+                let (Ok(proofs), Ok(chain), Ok(signer)) = (
+                    read_guest_bytes(&mut caller, proofs_ptr, proofs_len),
+                    read_guest_bytes(&mut caller, chain_ptr, chain_len),
+                    read_guest_bytes(&mut caller, signer_ptr, 32),
+                ) else {
+                    return Ok(-1);
+                };
+                let (Ok(from), Ok(to)) = (u64::try_from(from), u64::try_from(to)) else {
+                    return Ok(0);
+                };
+                let Ok(chain) = std::str::from_utf8(&chain) else {
+                    return Ok(0);
+                };
+                let signer: [u8; 32] = signer.try_into().expect("read 32 bytes");
+                Ok(i32::from(crate::core::chrono::verify_range(
+                    &proofs, chain, from, to, &signer,
+                )))
+            },
+        )
+        .map_err(link_err)?;
+    linker
+        .func_wrap(
+            "env",
+            "baals_json_query",
+            |mut caller: wasmtime::Caller<'_, HostState>,
+             json_ptr: i32,
+             json_len: i32,
+             op: i32,
+             arg_ptr: i32,
+             arg_len: i32,
+             out_ptr: i32,
+             out_cap: i32|
+             -> wasmtime::Result<i32> {
+                let (Ok(json), Ok(arg)) = (
+                    read_guest_bytes(&mut caller, json_ptr, json_len),
+                    read_guest_bytes(&mut caller, arg_ptr, arg_len),
+                ) else {
+                    return Ok(-3);
+                };
+                let Some(op) = crate::core::chrono::JsonOp::from_code(op) else {
+                    return Ok(-1);
+                };
+                let Some(out) = crate::core::chrono::json_query(&json, op, &arg) else {
+                    return Ok(-1);
+                };
+                if out_cap < 0 || out.len() > out_cap as usize {
+                    return Ok(-2);
+                }
+                let memory = caller_memory(&mut caller)?;
+                if out_ptr < 0 || memory.write(&mut caller, out_ptr as usize, &out).is_err() {
+                    return Ok(-3);
+                }
+                Ok(out.len() as i32)
+            },
+        )
+        .map_err(link_err)?;
+
     linker
         .func_wrap(
             "env",

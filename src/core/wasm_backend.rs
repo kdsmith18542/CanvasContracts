@@ -73,8 +73,10 @@
 //! static data region; `text`/`bytes` payloads are copied out of the argument
 //! buffer before the handler runs.
 
+use super::interp::CHRONO_QUERY_FAILED;
 use super::{
-    CallerSpec, CoreContract, CoreType, ExprKind, Literal, Operand, SendMessage, Stmt, ValueId,
+    CallerSpec, ChronoOp, CoreContract, CoreType, ExprKind, Literal, Operand, SendMessage, Stmt,
+    ValueId,
 };
 use crate::core::graph_lowering::RESULT_EVENT;
 use std::collections::{BTreeMap, BTreeSet};
@@ -296,6 +298,10 @@ enum HostFn {
     VerifySignature,
     CallContract,
     TransferValue,
+    GetCallValue,
+    ChronoVerifyProof,
+    ChronoVerifyRange,
+    JsonQuery,
 }
 
 impl HostFn {
@@ -314,6 +320,10 @@ impl HostFn {
             HostFn::VerifySignature => "baals_verify_signature",
             HostFn::CallContract => "baals_call_contract",
             HostFn::TransferValue => "baals_transfer_value",
+            HostFn::GetCallValue => "baals_get_call_value",
+            HostFn::ChronoVerifyProof => "baals_chrono_verify_proof",
+            HostFn::ChronoVerifyRange => "baals_chrono_verify_range",
+            HostFn::JsonQuery => "baals_json_query",
         }
     }
 
@@ -332,6 +342,10 @@ impl HostFn {
             HostFn::VerifySignature => "$verify_signature",
             HostFn::CallContract => "$call_contract",
             HostFn::TransferValue => "$transfer_value",
+            HostFn::GetCallValue => "$get_call_value",
+            HostFn::ChronoVerifyProof => "$chrono_verify_proof",
+            HostFn::ChronoVerifyRange => "$chrono_verify_range",
+            HostFn::JsonQuery => "$json_query",
         }
     }
 
@@ -353,6 +367,13 @@ impl HostFn {
             HostFn::CallContract => "(param i32 i32 i32 i32 i32 i32 i64) (result i32)",
             // recipient_ptr, recipient_len, amount
             HostFn::TransferValue => "(param i32 i32 i64) (result i32)",
+            HostFn::GetCallValue => "(result i64)",
+            // proof_ptr, proof_len, data_ptr, data_len, signer_ptr
+            HostFn::ChronoVerifyProof => "(param i32 i32 i32 i32 i32) (result i32)",
+            // proofs_ptr, proofs_len, chain_ptr, chain_len, from, to, signer_ptr
+            HostFn::ChronoVerifyRange => "(param i32 i32 i32 i32 i64 i64 i32) (result i32)",
+            // json_ptr, json_len, op, arg_ptr, arg_len, out_ptr, out_cap
+            HostFn::JsonQuery => "(param i32 i32 i32 i32 i32 i32 i32) (result i32)",
         }
     }
 }
@@ -892,9 +913,49 @@ impl<'a> Backend<'a> {
                 self.hosts.insert(HostFn::GetBlockTimestamp);
                 Ok(())
             }
-            ExprKind::Payment => self.error(
-                "CoreIR WASM back end does not support incoming call payment (Payment) because baals-wasm-v1 exposes no call-value host function",
-            ),
+            ExprKind::Payment => {
+                self.hosts.insert(HostFn::GetCallValue);
+                Ok(())
+            }
+            ExprKind::ChronoQuery { op, inputs } => {
+                if inputs.len() != op.arity() {
+                    return self.error(format!(
+                        "ChronoQuery {op:?} takes {} operand(s), got {}",
+                        op.arity(),
+                        inputs.len()
+                    ));
+                }
+                match op {
+                    ChronoOp::VerifyProof { .. } | ChronoOp::VerifyRange { .. } => {
+                        let Some(signer) = op.signer_bytes() else {
+                            return self.error(
+                                "ChronoQuery proof check needs a 32-byte hex `signer` key",
+                            );
+                        };
+                        let _ = self.intern_blob(&signer)?;
+                        self.hosts.insert(if matches!(op, ChronoOp::VerifyProof { .. }) {
+                            HostFn::ChronoVerifyProof
+                        } else {
+                            HostFn::ChronoVerifyRange
+                        });
+                    }
+                    ChronoOp::StringField { field } | ChronoOp::U64Field { field } => {
+                        let _ = self.intern_blob(field.as_bytes())?;
+                        let _ = self.intern_blob(CHRONO_QUERY_FAILED.as_bytes())?;
+                        self.hosts.insert(HostFn::JsonQuery);
+                        self.hosts.insert(HostFn::Revert);
+                    }
+                    ChronoOp::FindEvent | ChronoOp::TxBySender | ChronoOp::TxByRecipient => {
+                        let _ = self.intern_blob(CHRONO_QUERY_FAILED.as_bytes())?;
+                        self.hosts.insert(HostFn::JsonQuery);
+                        self.hosts.insert(HostFn::Revert);
+                    }
+                }
+                for input in inputs {
+                    self.scan_operand(input)?;
+                }
+                Ok(())
+            }
             ExprKind::CheckedBinOp { left, right, .. } => {
                 self.scan_operand(left)?;
                 self.scan_operand(right)
@@ -1450,6 +1511,108 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
+    /// `ChronoQuery`: proof checks yield a bool; JSON reads revert with
+    /// `CHRONO_QUERY_FAILED` when nothing matches, like the interpreter.
+    fn emit_chrono_query(
+        &self,
+        out: &mut String,
+        pad: &str,
+        dest: u32,
+        op: &ChronoOp,
+        inputs: &[Operand],
+    ) -> Result<(), String> {
+        let addrs = inputs
+            .iter()
+            .map(|input| self.operand_addr(input))
+            .collect::<Result<Vec<u32>, String>>()?;
+        let store_bool = format!(
+            "{pad}i32.const 1\n{pad}i32.eq\n{pad}i64.extend_i32_u\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {TAG_BOOL}\n{pad}i32.store offset=16\n"
+        );
+        match op {
+            ChronoOp::VerifyProof { .. } => {
+                let signer = self.blob_ptr(&op.signer_bytes().ok_or("malformed signer")?);
+                let (proof, data) = (addrs[0], addrs[1]);
+                out.push_str(&bytes_or_text_check(pad, proof));
+                out.push_str(&bytes_or_text_check(pad, data));
+                out.push_str(&format!("{pad}i32.const {dest}\n"));
+                out.push_str(&ptr_len(pad, proof));
+                out.push_str(&ptr_len(pad, data));
+                out.push_str(&format!(
+                    "{pad}i32.const {signer}\n{pad}call $chrono_verify_proof\n"
+                ));
+                out.push_str(&store_bool);
+            }
+            ChronoOp::VerifyRange { .. } => {
+                let signer = self.blob_ptr(&op.signer_bytes().ok_or("malformed signer")?);
+                let (proofs, chain, from, to) = (addrs[0], addrs[1], addrs[2], addrs[3]);
+                out.push_str(&bytes_or_text_check(pad, proofs));
+                out.push_str(&tag_check(pad, chain, TAG_TEXT));
+                out.push_str(&tag_check(pad, from, TAG_UINT));
+                out.push_str(&tag_check(pad, to, TAG_UINT));
+                // Heights past i64 cannot verify (the host takes i64).
+                out.push_str(&format!("{pad}i32.const {dest}\n"));
+                out.push_str(&fits_i64(pad, from));
+                out.push_str(&fits_i64(pad, to));
+                out.push_str(&format!("{pad}i32.and\n{pad}if (result i32)\n"));
+                let inner = format!("{pad}  ");
+                out.push_str(&ptr_len(&inner, proofs));
+                out.push_str(&ptr_len(&inner, chain));
+                out.push_str(&format!(
+                    "{inner}i32.const {from}\n{inner}i64.load\n{inner}i32.const {to}\n{inner}i64.load\n{inner}i32.const {signer}\n{inner}call $chrono_verify_range\n{pad}else\n{inner}i32.const 0\n{pad}end\n"
+                ));
+                out.push_str(&store_bool);
+            }
+            _ => {
+                let json = addrs[0];
+                let (code, result_tag) = match op {
+                    ChronoOp::FindEvent => (0, TAG_BYTES),
+                    ChronoOp::TxBySender => (1, TAG_BYTES),
+                    ChronoOp::TxByRecipient => (2, TAG_BYTES),
+                    ChronoOp::StringField { .. } => (3, TAG_TEXT),
+                    _ => (4, TAG_UINT),
+                };
+                out.push_str(&bytes_or_text_check(pad, json));
+                let arg = match op {
+                    ChronoOp::StringField { field } | ChronoOp::U64Field { field } => format!(
+                        "{pad}i32.const {}\n{pad}i32.const {}\n",
+                        self.blob_ptr(field.as_bytes()),
+                        field.len()
+                    ),
+                    _ => {
+                        out.push_str(&tag_check(pad, addrs[1], TAG_TEXT));
+                        ptr_len(pad, addrs[1])
+                    }
+                };
+                // Results are no larger than a re-serialized subset of the
+                // input; twice its length plus slack is always enough.
+                out.push_str(&format!(
+                    "{pad}i32.const {json}\n{pad}i32.load offset=4\n{pad}i32.const 1\n{pad}i32.shl\n{pad}i32.const 64\n{pad}i32.add\n{pad}local.tee $t1\n{pad}call $alloc\n{pad}local.set $t2\n"
+                ));
+                out.push_str(&ptr_len(pad, json));
+                out.push_str(&format!("{pad}i32.const {code}\n"));
+                out.push_str(&arg);
+                let failed_ptr = self.blob_ptr(CHRONO_QUERY_FAILED.as_bytes());
+                let failed_len = CHRONO_QUERY_FAILED.len();
+                out.push_str(&format!(
+                    "{pad}local.get $t2\n{pad}local.get $t1\n{pad}call $json_query\n{pad}local.tee $t0\n{pad}i32.const 0\n{pad}i32.lt_s\n{pad}if\n{pad}  i32.const {failed_ptr}\n{pad}  i32.const {failed_len}\n{pad}  call $revert\n{pad}  i64.const 0\n{pad}  return\n{pad}end\n"
+                ));
+                if result_tag == TAG_UINT {
+                    out.push_str(&format!(
+                        "{pad}i32.const {dest}\n{pad}local.get $t2\n{pad}i64.load\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{pad}i32.const {dest}\n{pad}local.get $t2\n{pad}i32.store\n{pad}i32.const {dest}\n{pad}local.get $t0\n{pad}i32.store offset=4\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {result_tag}\n{pad}i32.store offset=16\n"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn emit_expr(
         &self,
         out: &mut String,
@@ -1476,10 +1639,14 @@ impl<'a> Backend<'a> {
                 ));
             }
             ExprKind::Payment => {
-                return Err(
-                    "CoreIR WASM back end does not support incoming call payment (Payment) because baals-wasm-v1 exposes no call-value host function"
-                        .to_string(),
-                )
+                // BaaLS values are u64 carried in an i64: the bits are the
+                // low limb of the u128 amount.
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}call $get_call_value\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {TAG_UINT}\n{pad}i32.store offset=16\n"
+                ));
+            }
+            ExprKind::ChronoQuery { op, inputs } => {
+                self.emit_chrono_query(out, &pad, dest, op, inputs)?;
             }
             ExprKind::BlockHeight | ExprKind::Now => {
                 let host = if matches!(expr, ExprKind::Now) {
@@ -1651,6 +1818,32 @@ impl<'a> Backend<'a> {
         }
         Ok(())
     }
+}
+
+/// Traps unless the slot at `addr` holds bytes or text.
+fn bytes_or_text_check(pad: &str, addr: u32) -> String {
+    format!(
+        "{pad}i32.const {addr}\n{pad}i32.load offset=16\n{pad}local.tee $t0\n{pad}i32.const {TAG_TEXT}\n{pad}i32.eq\n{pad}local.get $t0\n{pad}i32.const {TAG_BYTES}\n{pad}i32.eq\n{pad}i32.or\n{pad}i32.eqz\n{pad}if\n{pad}  unreachable\n{pad}end\n"
+    )
+}
+
+/// Traps unless the slot at `addr` holds a value tagged `tag`.
+fn tag_check(pad: &str, addr: u32, tag: i32) -> String {
+    format!(
+        "{pad}i32.const {addr}\n{pad}i32.load offset=16\n{pad}i32.const {tag}\n{pad}i32.ne\n{pad}if\n{pad}  unreachable\n{pad}end\n"
+    )
+}
+
+/// Pushes the pointer and length of the bytes/text slot at `addr`.
+fn ptr_len(pad: &str, addr: u32) -> String {
+    format!("{pad}i32.const {addr}\n{pad}i32.load\n{pad}i32.const {addr}\n{pad}i32.load offset=4\n")
+}
+
+/// Pushes 1 when the u128 slot at `addr` fits in a non-negative i64.
+fn fits_i64(pad: &str, addr: u32) -> String {
+    format!(
+        "{pad}i32.const {addr}\n{pad}i64.load offset=8\n{pad}i64.eqz\n{pad}i32.const {addr}\n{pad}i64.load\n{pad}i64.const 0\n{pad}i64.ge_s\n{pad}i32.and\n"
+    )
 }
 
 fn emit_param_bytes_decode(out: &mut String, pad: &str, slot: u32, tag: i32) {
@@ -5186,6 +5379,223 @@ mod tests {
         assert!(event_data(&result, 1).is_empty());
     }
 
+    /// Event payload encoding of one interpreter value.
+    fn encode_value(value: &crate::core::interp::Value, out: &mut Vec<u8>) {
+        use crate::core::interp::Value;
+        match value {
+            Value::UInt(number) => {
+                out.push(TAG_UINT as u8);
+                out.extend_from_slice(&number.to_le_bytes());
+            }
+            Value::Bool(flag) => out.extend_from_slice(&[TAG_BOOL as u8, u8::from(*flag)]),
+            Value::Text(text) => {
+                out.push(TAG_TEXT as u8);
+                out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
+            Value::Bytes(raw) => {
+                out.push(TAG_BYTES as u8);
+                out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                out.extend_from_slice(raw);
+            }
+            other => panic!("unexpected value {other:?}"),
+        }
+    }
+
+    /// A one-leaf `chrononode-proof-v1` proof signed by `key`.
+    fn chrono_proof(key: &ed25519_dalek::SigningKey, height: u64, hash: [u8; 32]) -> String {
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+        let (chain, backend, pointer) = ("doge", "fs", format!("b/{height}"));
+        let tag = b"chrononode:v1:block";
+        let mut h = Sha256::new();
+        h.update((tag.len() as u16).to_be_bytes());
+        h.update(tag);
+        h.update((chain.len() as u16).to_be_bytes());
+        h.update(chain);
+        h.update(height.to_be_bytes());
+        h.update(hash);
+        h.update((backend.len() as u16).to_be_bytes());
+        h.update(backend);
+        h.update((pointer.len() as u16).to_be_bytes());
+        h.update(&pointer);
+        let root: [u8; 32] = h.finalize().into();
+        serde_json::json!({
+            "version": "chrononode-proof-v1", "chain_id": chain, "height": height,
+            "block_hash": hex::encode(hash), "storage_backend": backend,
+            "storage_pointer": pointer, "proof": [],
+            "checkpoint": {"root": hex::encode(root),
+                "signer_pubkey": hex::encode(key.verifying_key().to_bytes()),
+                "signature": hex::encode(key.sign(&root).to_bytes())},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn chrono_queries_match_the_interpreter() {
+        use crate::core::interp::{Caller, Interpreter};
+        use crate::core::ChronoOp;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let signer = hex::encode(key.verifying_key().to_bytes());
+        let stranger = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[4u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let hash = [0x5a; 32];
+        let proof = chrono_proof(&key, 7, hash);
+        let range = format!(
+            "[{},{}]",
+            chrono_proof(&key, 7, hash),
+            chrono_proof(&key, 8, [1; 32])
+        );
+        let block = r#"{"events":[{"type":"Mint","n":1},{"event_type":"Burn","n":2}],"transactions":[{"from":"0xAB","to":"cd"},{"sender":"ab","recipient":"ef"}]}"#;
+        let doc = r#"{"chain_id":"bitcoin","dormant_since_block":123456}"#;
+        let text = |value: &str| Operand::Lit(Literal::Text(value.to_string()));
+        let bytes = |value: &[u8]| Operand::Lit(Literal::Bytes(value.to_vec()));
+        let uint = |value: u128| Operand::Lit(Literal::UInt(value));
+        let cases: Vec<(ChronoOp, Vec<Operand>)> = vec![
+            (
+                ChronoOp::VerifyProof {
+                    signer: signer.clone(),
+                },
+                vec![text(&proof), bytes(&hash)],
+            ),
+            (
+                ChronoOp::VerifyProof {
+                    signer: signer.clone(),
+                },
+                vec![bytes(proof.as_bytes()), text(&hex::encode(hash))],
+            ),
+            (
+                ChronoOp::VerifyProof {
+                    signer: stranger.clone(),
+                },
+                vec![text(&proof), bytes(&hash)],
+            ),
+            (
+                ChronoOp::VerifyProof {
+                    signer: signer.clone(),
+                },
+                vec![text(&proof), bytes(&[0; 32])],
+            ),
+            (
+                ChronoOp::VerifyRange {
+                    signer: signer.clone(),
+                },
+                vec![text(&range), text("doge"), uint(7), uint(8)],
+            ),
+            (
+                ChronoOp::VerifyRange {
+                    signer: signer.clone(),
+                },
+                vec![text(&range), text("doge"), uint(7), uint(9)],
+            ),
+            (
+                ChronoOp::VerifyRange {
+                    signer: signer.clone(),
+                },
+                vec![text(&range), text("doge"), uint(7), uint(u128::MAX)],
+            ),
+            (ChronoOp::FindEvent, vec![text(block), text("Burn")]),
+            (
+                ChronoOp::TxBySender,
+                vec![bytes(block.as_bytes()), text("0xab")],
+            ),
+            (ChronoOp::TxByRecipient, vec![text(block), text("EF")]),
+            (ChronoOp::TxByRecipient, vec![text(block), text("none")]),
+            (
+                ChronoOp::StringField {
+                    field: "chain_id".to_string(),
+                },
+                vec![text(doc)],
+            ),
+            (
+                ChronoOp::U64Field {
+                    field: "dormant_since_block".to_string(),
+                },
+                vec![text(doc)],
+            ),
+        ];
+        for (op, inputs) in cases {
+            let contract = contract_with(
+                vec![],
+                vec![
+                    bind(
+                        0,
+                        ExprKind::ChronoQuery {
+                            op: op.clone(),
+                            inputs,
+                        },
+                    ),
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![var(0)],
+                    },
+                ],
+            );
+            let outcome = Interpreter::new(contract.clone())
+                .call("main", &[], &Caller::anyone())
+                .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            let mut expected = Vec::new();
+            encode_value(&outcome.events[0].data[0], &mut expected);
+            let result = simulate(&contract).unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            assert_eq!(event_data(&result, 0), expected, "{op:?}");
+        }
+
+        // Nothing found: both revert with the same reason.
+        for (op, input) in [
+            (ChronoOp::FindEvent, vec![text(block), text("Swap")]),
+            (
+                ChronoOp::U64Field {
+                    field: "chain_id".to_string(),
+                },
+                vec![text(doc)],
+            ),
+            (ChronoOp::TxBySender, vec![text("not json"), text("ab")]),
+        ] {
+            let contract = contract_with(
+                vec![],
+                vec![bind(
+                    0,
+                    ExprKind::ChronoQuery {
+                        op: op.clone(),
+                        inputs: input,
+                    },
+                )],
+            );
+            let error = Interpreter::new(contract.clone())
+                .call("main", &[], &Caller::anyone())
+                .unwrap_err();
+            assert_eq!(
+                error,
+                crate::core::interp::AbortReason::Reverted(
+                    crate::core::interp::CHRONO_QUERY_FAILED.to_string()
+                )
+            );
+            let error = simulate(&contract).unwrap_err();
+            assert!(
+                error.contains(&hex::encode(CHRONO_QUERY_FAILED.as_bytes())),
+                "{op:?}: {error}"
+            );
+        }
+
+        // A malformed pinned signer is refused at compile time.
+        let bad = contract_with(
+            vec![],
+            vec![bind(
+                0,
+                ExprKind::ChronoQuery {
+                    op: ChronoOp::VerifyProof {
+                        signer: "zz".to_string(),
+                    },
+                    inputs: vec![text(&proof), bytes(&hash)],
+                },
+            )],
+        );
+        assert!(compile_core_contract(&bad).unwrap_err().contains("signer"));
+    }
+
     #[test]
     fn revert_records_reason_and_stops_execution() {
         let contract = contract_with(
@@ -6279,10 +6689,24 @@ mod tests {
             .unwrap_err()
             .contains("linear asset"));
 
-        let payment = contract_with(vec![], vec![bind(0, ExprKind::Payment)]);
-        assert!(compile_core_contract(&payment)
-            .unwrap_err()
-            .contains("incoming call payment"));
+        // Payment reads the BaaLS call value (zero in local simulation).
+        let payment = contract_with(
+            vec![],
+            vec![
+                bind(0, ExprKind::Payment),
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+        );
+        let module = compile_core_contract(&payment).unwrap();
+        assert!(module
+            .imports
+            .contains(&"env.baals_get_call_value".to_string()));
+        let mut zero = vec![TAG_UINT as u8];
+        zero.extend_from_slice(&0u128.to_le_bytes());
+        assert_eq!(event_data(&simulate(&payment).unwrap(), 0), zero);
 
         let burn = CoreContract::new("Test")
             .with_assets(vec![AssetDecl {

@@ -590,6 +590,9 @@ impl Generator {
             ExprKind::VerifySignature { .. } => reject(
                 "ExprKind::VerifySignature is not supported yet (Ed25519 has no EVM precompile)",
             ),
+            ExprKind::ChronoQuery { .. } => reject(
+                "ExprKind::ChronoQuery (ChronoNode proofs and JSON reads) needs the BaaLS host functions; the EVM has no equivalent",
+            ),
             ExprKind::StorageGet { map, key } => {
                 let info = ctx.maps.get(map).ok_or_else(|| {
                     CanvasError::Validation(format!(
@@ -877,6 +880,9 @@ fn infer_expr_type(
         ExprKind::CallerAddress => Ok(SolType::Address),
         ExprKind::BlockHeight | ExprKind::Now => Ok(SolType::Uint128),
         ExprKind::HashSha256 { .. } => Ok(SolType::Bytes),
+        ExprKind::ChronoQuery { .. } => {
+            reject("ExprKind::ChronoQuery needs the BaaLS host functions")
+        }
         ExprKind::CheckedBinOp { left, right, .. } | ExprKind::AssetMerge { left, right, .. } => {
             let left = infer_operand_type(ctx, left)?;
             let right = infer_operand_type(ctx, right)?;

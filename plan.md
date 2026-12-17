@@ -3544,6 +3544,35 @@ still open), the rest of the language core and items 8–10.
       `baals_local_node` tests deploy and call with signed transactions, the
       value test with a non-operator key.
 
+125. **ChronoNode, Resurgence and call arguments on-chain; received value** - done (2026-12-17):
+    - BaaLS (`145fef8`) adds pure host functions `baals_chrono_verify_proof`,
+      `baals_chrono_verify_range` and `baals_json_query`. Contracts cannot
+      fetch during consensus, so ChronoNode data arrives as call arguments
+      and is checked on-chain.
+    - CoreIR `ExprKind::ChronoQuery { op: ChronoOp, inputs }`: proof checks
+      (signer pinned in the op, never an operand), event lookup, transaction
+      filters by sender/recipient, typed string/u64 field reads. The
+      interpreter runs `core::chrono` (a copy of BaaLS `chrono_host.rs`);
+      reads that find nothing revert `CHRONO_QUERY_FAILED` in both the
+      interpreter and WASM. EVM and CCL refuse it with reasons.
+    - Lean: `ChronoOp`, `ExprKind.chronoQuery`, CBOR/JSON decoders, checker
+      (operand use) and host-oracle semantics (`Caller.chronoResults`); the
+      world-preservation and checker lemmas cover the new case.
+    - Graph lowering: new `CallInput` node (handler parameter; arguments in
+      graph node order); `FetchChronoBlock`/`FetchCheckpoint` become
+      caller-supplied byte parameters; `VerifyChronoProof`/`VerifyArchiveRange`
+      need a `trusted_signer` property (GraphExecutor honours it too);
+      `ExtractChronoEvent`/`ExtractTxBySender`/`ExtractTxByRecipient`; a
+      connected `DecodeProof`; `CheckTokenAge`, `CheckTokenActivityWindow`,
+      `CheckLiquidityDormancy`/`CheckGovernanceDormancy` (the `dormant` output;
+      a connected score output is refused) and constant-input
+      `GenerateDormancyProof` folded at compile time.
+    - `Payment` compiles to `baals_get_call_value`.
+    - Verified: interpreter/WASM agreement for every `ChronoOp`; graphs that
+      verify a pinned-signer proof from a call argument and read block JSON
+      agree across GraphExecutor, the interpreter and compiled WASM, and the
+      Lean checker accepts them.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

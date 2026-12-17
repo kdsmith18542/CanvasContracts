@@ -236,6 +236,17 @@ def decodeCompareOp (tag : String) : Decode CompareOp :=
   | "ge" => pure .ge
   | other => throw s!"unknown compare op '{other}'"
 
+def decodeChronoOp (item : Cbor) : Decode ChronoOp := do
+  match item with
+  | .array [.text "verify_proof", .text signer] => pure (.verifyProof signer)
+  | .array [.text "verify_range", .text signer] => pure (.verifyRange signer)
+  | .array [.text "find_event"] => pure .findEvent
+  | .array [.text "tx_by_sender"] => pure .txBySender
+  | .array [.text "tx_by_recipient"] => pure .txByRecipient
+  | .array [.text "string_field", .text field] => pure (.stringField field)
+  | .array [.text "u64_field", .text field] => pure (.u64Field field)
+  | _ => throw "invalid ChronoOp CBOR"
+
 def decodeExprKind (item : Cbor) : Decode ExprKind := do
   match item with
   | .array [.text "const", literal] => pure (.const (← decodeLiteral literal))
@@ -261,6 +272,8 @@ def decodeExprKind (item : Cbor) : Decode ExprKind := do
         (← decodeOperand message)
         (← decodeOperand signature)
         (← decodeOperand publicKey))
+  | .array [.text "chrono_query", op, .array inputs] =>
+      pure (.chronoQuery (← decodeChronoOp op) (← inputs.mapM decodeOperand))
   | .array [.text "storage_get", .text map, key] =>
       pure (.storageGet map (← decodeOperand key))
   | .array [.text "storage_take", .text map, key, amount] =>
@@ -537,6 +550,7 @@ def checkExpr (state : HandlerCheck) (expr : ExprKind) : HandlerCheck :=
   | .hashSha256 input => useOperand state input
   | .verifySignature message signature publicKey =>
       useOperand (useOperand (useOperand state message) signature) publicKey
+  | .chronoQuery _ inputs => inputs.foldl useOperand state
   | .storageGet map key => checkStorageRead state map key
   | .storageTake map key amount =>
       useOperand (checkStorageRead state map key) amount

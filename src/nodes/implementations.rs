@@ -951,6 +951,66 @@ fn value_matches_block_hash(
     }
 }
 
+/// An argument of the contract call. A compiled graph takes one handler
+/// parameter per `CallInput`; a local run reads the `value` property instead.
+pub struct CallInputNode;
+impl Node for CallInputNode {
+    fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
+        let name = node_string_input(context, "name", "CallInput")?;
+        let value = context
+            .get_input(&"value".to_string())
+            .cloned()
+            .ok_or_else(|| {
+                CanvasError::Node(format!(
+                    "CallInput `{name}` has no `value` for a local run (a deployed contract takes it as a call argument)"
+                ))
+            })?;
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert("value".to_string(), value);
+        Ok(NodeResult::success(outputs, 0))
+    }
+    fn node_type(&self) -> &str {
+        "CallInput"
+    }
+    fn name(&self) -> &str {
+        "Call Input"
+    }
+}
+
+/// The optional `trusted_signer` property (hex ed25519 key) of a ChronoNode
+/// proof node. With one, a proof only counts when its checkpoint is signed by
+/// that key; graphs compiled for BaaLS must set it.
+fn trusted_signer(
+    context: &crate::nodes::NodeContext,
+    node: &str,
+) -> CanvasResult<Option<[u8; 32]>> {
+    let Some(value) = context.get_input(&"trusted_signer".to_string()) else {
+        return Ok(None);
+    };
+    let text = value.as_str().map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    hex::decode(text.trim_start_matches("0x"))
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            CanvasError::Node(format!(
+                "{node} property 'trusted_signer' must be a 32-byte hex ed25519 key"
+            ))
+        })
+}
+
+/// A JSON input as the bytes a contract receives: strings as their text,
+/// anything else serialized compactly.
+fn json_value_bytes(value: &serde_json::Value) -> Vec<u8> {
+    match value {
+        serde_json::Value::String(text) => text.as_bytes().to_vec(),
+        other => serde_json::to_vec(other).unwrap_or_default(),
+    }
+}
+
 pub struct FetchChronoBlockNode;
 impl Node for FetchChronoBlockNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
@@ -1028,9 +1088,25 @@ impl Node for VerifyChronoProofNode {
             CanvasError::Node("Missing data input for VerifyChronoProof".to_string())
         })?;
 
-        let valid = match parse_chrono_block_proof_value(proof_value) {
-            Ok(proof) => proof.verify() && value_matches_block_hash(&proof, data),
-            Err(_) => false,
+        let valid = match trusted_signer(context, "VerifyChronoProof")? {
+            // A pinned signer: the same check a BaaLS contract runs on-chain.
+            Some(signer) => {
+                let proof_bytes = json_value_bytes(proof_value);
+                let data_bytes = match data {
+                    serde_json::Value::String(text) => text.as_bytes().to_vec(),
+                    serde_json::Value::Array(items) => items
+                        .iter()
+                        .map(|item| item.as_u64().filter(|byte| *byte <= 255).map(|b| b as u8))
+                        .collect::<Option<Vec<u8>>>()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                crate::core::chrono::verify_block_proof(&proof_bytes, &data_bytes, &signer)
+            }
+            None => match parse_chrono_block_proof_value(proof_value) {
+                Ok(proof) => proof.verify() && value_matches_block_hash(&proof, data),
+                Err(_) => false,
+            },
         };
 
         let mut outputs = std::collections::HashMap::new();
@@ -1246,6 +1322,18 @@ impl Node for VerifyArchiveRangeNode {
             value => parse_chrono_block_proof_value(value).map(|proof| vec![proof]),
         };
 
+        if let Some(signer) = trusted_signer(context, "VerifyArchiveRange")? {
+            let valid = crate::core::chrono::verify_range(
+                &json_value_bytes(proof_value),
+                &chain_id,
+                from_height,
+                to_height,
+                &signer,
+            );
+            let mut outputs = std::collections::HashMap::new();
+            outputs.insert("valid".to_string(), serde_json::Value::Bool(valid));
+            return Ok(NodeResult::success(outputs, 500));
+        }
         let valid = match parsed {
             Ok(proofs) => {
                 if proofs.len() as u64 != span {
@@ -1473,10 +1561,59 @@ impl Node for NormalizeDeadCoinRiskNode {
     }
 }
 
+/// Canonical `resurgence.dormancy_oracle.v1` manifest and its SHA-256 hex
+/// hash, as `GenerateDormancyProof` outputs them (graph lowering folds the
+/// same values for constant inputs).
+pub fn dormancy_proof_manifest(
+    chain_id: Option<String>,
+    token: String,
+    score: u64,
+    mut evidence_sources: Vec<String>,
+) -> CanvasResult<(String, serde_json::Map<String, serde_json::Value>)> {
+    use sha2::{Digest, Sha256};
+    evidence_sources.sort();
+    evidence_sources.dedup();
+
+    let mut manifest = serde_json::Map::new();
+    manifest.insert(
+        "schema".to_string(),
+        serde_json::Value::String("resurgence.dormancy_oracle.v1".to_string()),
+    );
+    if let Some(chain_id) = chain_id {
+        manifest.insert("chain_id".to_string(), serde_json::Value::String(chain_id));
+    }
+    manifest.insert(
+        "token_address".to_string(),
+        serde_json::Value::String(token),
+    );
+    manifest.insert(
+        "dormancy_score".to_string(),
+        serde_json::Value::Number(score.into()),
+    );
+    manifest.insert(
+        "evidence_sources".to_string(),
+        serde_json::Value::Array(
+            evidence_sources
+                .into_iter()
+                .map(serde_json::Value::String)
+                .collect(),
+        ),
+    );
+    let canonical = serde_json::to_vec(&serde_json::Value::Object(manifest.clone()))
+        .map_err(|error| CanvasError::Node(format!("manifest serialization failed: {error}")))?;
+    let hash = Sha256::digest(&canonical);
+    let proof_hash = hex::encode(hash);
+    manifest.insert(
+        "evidence_hash".to_string(),
+        serde_json::Value::String(format!("0x{proof_hash}")),
+    );
+
+    Ok((proof_hash, manifest))
+}
+
 pub struct GenerateDormancyProofNode;
 impl Node for GenerateDormancyProofNode {
     fn execute(&self, context: &mut crate::nodes::NodeContext) -> CanvasResult<NodeResult> {
-        use sha2::{Digest, Sha256};
         context.use_gas(200)?;
         let chain_id = context
             .get_input(&"chain_id".to_string())
@@ -1519,44 +1656,8 @@ impl Node for GenerateDormancyProofNode {
             }
             evidence_sources.push(source.trim().to_string());
         }
-        evidence_sources.sort();
-        evidence_sources.dedup();
-
-        let mut manifest = serde_json::Map::new();
-        manifest.insert(
-            "schema".to_string(),
-            serde_json::Value::String("resurgence.dormancy_oracle.v1".to_string()),
-        );
-        if let Some(chain_id) = chain_id {
-            manifest.insert("chain_id".to_string(), serde_json::Value::String(chain_id));
-        }
-        manifest.insert(
-            "token_address".to_string(),
-            serde_json::Value::String(token),
-        );
-        manifest.insert(
-            "dormancy_score".to_string(),
-            serde_json::Value::Number(score.into()),
-        );
-        manifest.insert(
-            "evidence_sources".to_string(),
-            serde_json::Value::Array(
-                evidence_sources
-                    .into_iter()
-                    .map(serde_json::Value::String)
-                    .collect(),
-            ),
-        );
-        let canonical =
-            serde_json::to_vec(&serde_json::Value::Object(manifest.clone())).map_err(|error| {
-                CanvasError::Node(format!("manifest serialization failed: {error}"))
-            })?;
-        let hash = Sha256::digest(&canonical);
-        let proof_hash = hex::encode(hash);
-        manifest.insert(
-            "evidence_hash".to_string(),
-            serde_json::Value::String(format!("0x{proof_hash}")),
-        );
+        let (proof_hash, manifest) =
+            dormancy_proof_manifest(chain_id, token, score, evidence_sources)?;
 
         let mut outputs = std::collections::HashMap::new();
         outputs.insert(
@@ -1675,6 +1776,7 @@ impl NodeFactory {
             "CallContract" => Ok(Box::new(CallContractNode)),
             "ReadCallResult" => Ok(Box::new(ReadCallResultNode)),
             "TransferValue" => Ok(Box::new(TransferValueNode)),
+            "CallInput" => Ok(Box::new(CallInputNode)),
             // ChronoNode proof nodes
             "FetchChronoBlock" => Ok(Box::new(FetchChronoBlockNode)),
             "FetchCheckpoint" => Ok(Box::new(FetchCheckpointNode)),
@@ -2066,6 +2168,7 @@ mod tests {
             "CallContract",
             "ReadCallResult",
             "TransferValue",
+            "CallInput",
             // ChronoNode (7)
             "FetchChronoBlock",
             "FetchCheckpoint",

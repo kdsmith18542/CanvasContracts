@@ -190,6 +190,111 @@ pub enum AbortReason {
     Reverted(String),
 }
 
+/// Revert reason of a `ChronoQuery` read that finds nothing or whose input is
+/// not JSON of the expected shape (the WASM back end reverts with the same).
+pub const CHRONO_QUERY_FAILED: &str = "CHRONO_QUERY_FAILED";
+
+fn chrono_bytes(value: Value) -> Result<Vec<u8>, AbortReason> {
+    match value {
+        Value::Bytes(raw) => Ok(raw),
+        Value::Text(text) => Ok(text.into_bytes()),
+        other => Err(AbortReason::TypeMismatch {
+            expected: "bytes or text",
+            found: other.type_name(),
+        }),
+    }
+}
+
+fn chrono_text(value: Value) -> Result<String, AbortReason> {
+    match value {
+        Value::Text(text) => Ok(text),
+        other => Err(AbortReason::TypeMismatch {
+            expected: "text",
+            found: other.type_name(),
+        }),
+    }
+}
+
+fn chrono_uint(value: Value) -> Result<u128, AbortReason> {
+    match value {
+        Value::UInt(number) => Ok(number),
+        other => Err(AbortReason::TypeMismatch {
+            expected: "uint",
+            found: other.type_name(),
+        }),
+    }
+}
+
+/// `ChronoQuery` semantics, matching the BaaLS host functions.
+fn eval_chrono_query(op: &super::ChronoOp, values: Vec<Value>) -> Result<Value, AbortReason> {
+    use super::chrono::{self, JsonOp};
+    use super::ChronoOp;
+    let mut values = values.into_iter();
+    let mut next = || values.next().expect("arity checked");
+    let signer = || {
+        op.signer_bytes().ok_or(AbortReason::TypeMismatch {
+            expected: "32-byte signer key",
+            found: "malformed signer",
+        })
+    };
+    let failed = || AbortReason::Reverted(CHRONO_QUERY_FAILED.to_string());
+    match op {
+        ChronoOp::VerifyProof { .. } => {
+            let proof = chrono_bytes(next())?;
+            let data = chrono_bytes(next())?;
+            Ok(Value::Bool(chrono::verify_block_proof(
+                &proof,
+                &data,
+                &signer()?,
+            )))
+        }
+        ChronoOp::VerifyRange { .. } => {
+            let proofs = chrono_bytes(next())?;
+            let chain = chrono_text(next())?;
+            let from = chrono_uint(next())?;
+            let to = chrono_uint(next())?;
+            // The host takes i64 heights; larger ones cannot verify.
+            let (Ok(from), Ok(to)) = (i64::try_from(from), i64::try_from(to)) else {
+                return Ok(Value::Bool(false));
+            };
+            Ok(Value::Bool(chrono::verify_range(
+                &proofs,
+                &chain,
+                from as u64,
+                to as u64,
+                &signer()?,
+            )))
+        }
+        ChronoOp::FindEvent | ChronoOp::TxBySender | ChronoOp::TxByRecipient => {
+            let json = chrono_bytes(next())?;
+            let arg = chrono_text(next())?;
+            let json_op = match op {
+                ChronoOp::FindEvent => JsonOp::FindEvent,
+                ChronoOp::TxBySender => JsonOp::TxBySender,
+                _ => JsonOp::TxByRecipient,
+            };
+            chrono::json_query(&json, json_op, arg.as_bytes())
+                .map(Value::Bytes)
+                .ok_or_else(failed)
+        }
+        ChronoOp::StringField { field } => {
+            let json = chrono_bytes(next())?;
+            let out = chrono::json_query(&json, JsonOp::StringField, field.as_bytes())
+                .ok_or_else(failed)?;
+            String::from_utf8(out)
+                .map(Value::Text)
+                .map_err(|_| failed())
+        }
+        ChronoOp::U64Field { field } => {
+            let json = chrono_bytes(next())?;
+            let out =
+                chrono::json_query(&json, JsonOp::U64Field, field.as_bytes()).ok_or_else(failed)?;
+            let raw: [u8; 8] = out.as_slice().try_into().map_err(|_| failed())?;
+            Ok(Value::UInt(u64::from_le_bytes(raw) as u128))
+        }
+    }
+}
+
 /// Map value types stored as numeric amounts (balances): missing keys default
 /// to 0, `put` adds with overflow checks and `take` subtracts.
 fn is_amount_type(ty: &CoreType) -> bool {
@@ -699,6 +804,19 @@ impl Frame<'_> {
                     found: other.type_name(),
                 }),
             },
+            ExprKind::ChronoQuery { op, inputs } => {
+                if inputs.len() != op.arity() {
+                    return Err(AbortReason::TypeMismatch {
+                        expected: "chrono query operands",
+                        found: "wrong operand count",
+                    });
+                }
+                let mut values = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    values.push(self.operand(input)?);
+                }
+                eval_chrono_query(op, values)
+            }
             ExprKind::HashSha256 { input } => match self.operand(input)? {
                 Value::Bytes(raw) => Ok(Value::Bytes(Sha256::digest(&raw).to_vec())),
                 Value::Text(text) => Ok(Value::Bytes(Sha256::digest(text.as_bytes()).to_vec())),

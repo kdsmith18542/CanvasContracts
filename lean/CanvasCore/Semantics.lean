@@ -17,6 +17,8 @@ Executable reference interpreter for `canvas.core.v1`, mirroring
   `bool`, `bytes`, ... maps overwrite on `put` and return typed defaults on
   `get` (type mismatches abort);
 - `assetMint` requires the capability role granted by `by role`;
+- `chronoQuery` (ChronoNode proof checks and JSON reads) is a host oracle
+  (`Caller.chronoResults`), like `verifySignature`;
 - `hashSha256` hashes `Bytes` or UTF-8 `Text` into a 32-byte `Bytes` digest
   using a pure Lean SHA-256 implementation checked against Rust `sha2`;
 - outgoing messages are queued and returned only after the state change is
@@ -85,6 +87,11 @@ structure Caller where
   `verifySignature` (the Lean reference semantics models Ed25519 verification
   as a BaaLS host oracle; malformed/absent triples verify as false). -/
   verifiedSignatures : List (List UInt8 × List UInt8 × List UInt8) := []
+  /-- Host results of `chronoQuery` (ChronoNode proof checks and JSON reads
+  run by pure BaaLS host functions): `(op, inputs, result)`, where a `none`
+  result is a read that found nothing (reverts `CHRONO_QUERY_FAILED`). An
+  unlisted query aborts with `missing_env`. -/
+  chronoResults : List (ChronoOp × List Value × Option Value) := []
   deriving Repr, DecidableEq
 
 structure OutgoingMessage where
@@ -601,6 +608,12 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       let valid := frame3.caller.verifiedSignatures.any (fun entry =>
         entry.1 == messageBytes && entry.2.1 == signatureBytes && entry.2.2 == publicKeyBytes)
       pure (.bool valid, frame3)
+  | .chronoQuery op inputs => do
+      let (values, frame1) ← evalOperands frame inputs
+      match frame1.caller.chronoResults.find? (fun entry => entry.1 == op && entry.2.1 == values) with
+      | some (_, _, some result) => pure (result, frame1)
+      | some (_, _, none) => .error (.reverted "CHRONO_QUERY_FAILED")
+      | none => .error (.missingEnv "chrono_query")
   | .storageGet map key => do
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key

@@ -92,6 +92,18 @@ inductive CompareOp where
   | ge
   deriving Repr, DecidableEq
 
+/-- Operation of `ExprKind.chronoQuery`; matches `ChronoOp` in `src/core/mod.rs`.
+Proof checks pin their trusted checkpoint signer (hex) in the op. -/
+inductive ChronoOp where
+  | verifyProof (signer : String)
+  | verifyRange (signer : String)
+  | findEvent
+  | txBySender
+  | txByRecipient
+  | stringField (field : String)
+  | u64Field (field : String)
+  deriving Repr, DecidableEq
+
 /-- Right-hand side of `Stmt.bind`; matches `ExprKind` in `src/core/mod.rs`. -/
 inductive ExprKind where
   | const (value : Literal)
@@ -108,6 +120,7 @@ inductive ExprKind where
   | not (operand : Operand)
   | hashSha256 (input : Operand)
   | verifySignature (message signature publicKey : Operand)
+  | chronoQuery (op : ChronoOp) (inputs : List Operand)
   | storageGet (map : String) (key : Operand)
   | storageTake (map : String) (key amount : Operand)
   | assetMint (asset cap : String) (amount : Operand)

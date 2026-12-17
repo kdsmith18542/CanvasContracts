@@ -13,7 +13,7 @@ use crate::{
 
 pub use custom::{CustomNodeBuilder, CustomNodeDefinition, CustomNodeRegistry};
 pub use definitions::{builtin_node_definitions, NodeDefinition};
-pub use implementations::{Node, NodeFactory};
+pub use implementations::{dormancy_proof_manifest, Node, NodeFactory};
 
 /// Node context for execution
 pub struct NodeContext {
