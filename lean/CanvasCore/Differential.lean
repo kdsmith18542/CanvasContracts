@@ -284,6 +284,15 @@ def decodeExprKind (j : Json) : Decode ExprKind := do
         | other => throw s!"unknown chrono op '{other}'"
       let inputs ← (← field j "inputs").getArr?
       pure (.chronoQuery op (← inputs.toList.mapM decodeOperand))
+  | "contract_view" => do
+      let contract ← decodeOperand (← field j "contract")
+      let method ← fieldStr j "method"
+      let args ←
+        match ← fieldOpt j "args" with
+        | none => pure []
+        | some value => do (← value.getArr?).toList.mapM decodeOperand
+      let returns ← decodeCoreType (← field j "returns")
+      pure (.contractView contract method args returns)
   | other => throw s!"unknown expression kind '{other}'"
 
 partial def decodeStmt (j : Json) : Decode Stmt := do
@@ -421,10 +430,28 @@ def decodeCaller (j : Json) : Decode Caller := do
               pure (← decodeBytes messageJson, ← decodeBytes signatureJson,
                     ← decodeBytes publicKeyJson)
           | _ => throw "verified_signatures entry must be [message, signature, public_key]")
+  let viewResults ←
+    match ← fieldOpt j "views" with
+    | none => pure []
+    | some value => do
+        let entries ← value.getArr?
+        entries.toList.mapM (fun entry => do
+          let contract ← decodeValue (← field entry "contract")
+          let method ← fieldStr entry "method"
+          let args ←
+            match ← fieldOpt entry "args" with
+            | none => pure []
+            | some argsJson => do (← argsJson.getArr?).toList.mapM decodeValue
+          let result ←
+            match ← fieldOpt entry "result" with
+            | none => pure none
+            | some Json.null => pure none
+            | some resultJson => pure (some (← decodeValue resultJson))
+          pure (contract, method, args, result))
   pure { address := address, roles := roles, actors := actors,
          contract_id := contractId, block_height := blockHeight,
          block_timestamp := blockTimestamp, payment := payment,
-         verifiedSignatures := verifiedSignatures }
+         verifiedSignatures := verifiedSignatures, viewResults := viewResults }
 
 def decodeScenario (j : Json) : Decode Scenario := do
   let contract ← decodeContract (← field j "contract")

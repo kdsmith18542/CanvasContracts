@@ -65,7 +65,24 @@ pub struct Caller {
     pub block_timestamp: Option<u128>,
     /// Native payment amount sent with the call (`ExprKind::Payment`).
     pub payment: Option<u128>,
+    /// Host answers to `ExprKind::ContractView` calls into other contracts.
+    pub views: Vec<ViewResult>,
 }
+
+/// The host's answer to one read-only `ContractView` call: the callee's
+/// result, or `None` when the callee failed (the view reverts with
+/// [`VIEW_FAILED`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewResult {
+    pub contract: Value,
+    pub method: String,
+    pub args: Vec<Value>,
+    pub result: Option<Value>,
+}
+
+/// Revert reason of a `ContractView` whose callee failed or returned a value
+/// of another type than declared (the WASM back end reverts with the same).
+pub const VIEW_FAILED: &str = "VIEW_FAILED";
 
 impl Caller {
     pub fn anyone() -> Self {
@@ -805,6 +822,32 @@ impl Frame<'_> {
                     found: other.type_name(),
                 }),
             },
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => {
+                let contract = self.operand(contract)?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.operand(arg)?);
+                }
+                let answer = self
+                    .caller
+                    .views
+                    .iter()
+                    .find(|view| {
+                        view.contract == contract && &view.method == method && view.args == values
+                    })
+                    .ok_or_else(|| AbortReason::MissingEnv("contract_view".to_string()))?;
+                match (&answer.result, returns) {
+                    (Some(value @ Value::UInt(_)), CoreType::UInt { .. })
+                    | (Some(value @ Value::Int(_)), CoreType::Int { .. })
+                    | (Some(value @ Value::Bool(_)), CoreType::Bool) => Ok(value.clone()),
+                    _ => Err(AbortReason::Reverted(VIEW_FAILED.to_string())),
+                }
+            }
             ExprKind::ChronoQuery { op, inputs } => {
                 if inputs.len() != op.arity() {
                     return Err(AbortReason::TypeMismatch {

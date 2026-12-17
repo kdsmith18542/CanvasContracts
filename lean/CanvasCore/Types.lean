@@ -126,6 +126,9 @@ inductive ExprKind where
   | assetMint (asset cap : String) (amount : Operand)
   | assetMerge (asset : String) (left right : Operand)
   | assetBurn (asset cap : String) (value : Operand)
+  /-- Read-only call of `method` on another contract, typed `returns`. -/
+  | contractView (contract : Operand) (method : String) (args : List Operand)
+      (returns : CoreType)
   deriving Repr, DecidableEq
 
 inductive Stmt where

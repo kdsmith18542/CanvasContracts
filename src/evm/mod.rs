@@ -593,6 +593,9 @@ impl Generator {
             ExprKind::ChronoQuery { .. } => reject(
                 "ExprKind::ChronoQuery (ChronoNode proofs and JSON reads) needs the BaaLS host functions; the EVM has no equivalent",
             ),
+            ExprKind::ContractView { .. } => reject(
+                "ExprKind::ContractView (read-only contract calls) is not supported on the EVM yet; it compiles to the BaaLS back end",
+            ),
             ExprKind::StorageGet { map, key } => {
                 let info = ctx.maps.get(map).ok_or_else(|| {
                     CanvasError::Validation(format!(
@@ -882,6 +885,9 @@ fn infer_expr_type(
         ExprKind::HashSha256 { .. } => Ok(SolType::Bytes),
         ExprKind::ChronoQuery { .. } => {
             reject("ExprKind::ChronoQuery needs the BaaLS host functions")
+        }
+        ExprKind::ContractView { .. } => {
+            reject("ExprKind::ContractView is not supported on the EVM yet")
         }
         ExprKind::CheckedBinOp { left, right, .. } | ExprKind::AssetMerge { left, right, .. } => {
             let left = infer_operand_type(ctx, left)?;

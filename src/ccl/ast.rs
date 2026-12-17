@@ -116,6 +116,12 @@ pub enum Stmt {
         event: String,
         args: Vec<Expr>,
     },
+    /// `return <expr>`: the handler's result (what a `view_*` call or a
+    /// BaaLS caller receives). Only as the last top-level statement; lowers
+    /// to the `GraphResult` event, whose `emit` effect it adds.
+    Return {
+        value: Expr,
+    },
     Revert {
         reason: String,
     },
@@ -200,6 +206,42 @@ pub enum Expr {
     },
     /// Pre-handler snapshot `old(<expr>)`, valid only inside `ensures`.
     Old(Box<Expr>),
+    /// Built-in read-only call `view_uint(contract, "method", args...)`
+    /// (also `view_int`, `view_bool`): runs another contract's handler
+    /// without letting it change state, and yields its typed result.
+    View {
+        returns: ViewReturn,
+        contract: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+}
+
+/// Result type of [`Expr::View`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewReturn {
+    UInt,
+    Int,
+    Bool,
+}
+
+impl ViewReturn {
+    pub fn builtin(self) -> &'static str {
+        match self {
+            ViewReturn::UInt => "view_uint",
+            ViewReturn::Int => "view_int",
+            ViewReturn::Bool => "view_bool",
+        }
+    }
+
+    pub fn from_builtin(name: &str) -> Option<Self> {
+        match name {
+            "view_uint" => Some(ViewReturn::UInt),
+            "view_int" => Some(ViewReturn::Int),
+            "view_bool" => Some(ViewReturn::Bool),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

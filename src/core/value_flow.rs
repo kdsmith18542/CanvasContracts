@@ -403,6 +403,7 @@ fn eval_expr(
         ExprKind::AssetBurn { .. } => AbstractValue::Unknown,
         ExprKind::VerifySignature { .. } => AbstractValue::Unknown,
         ExprKind::ChronoQuery { .. } => AbstractValue::Unknown,
+        ExprKind::ContractView { .. } => AbstractValue::Unknown,
     }
 }
 

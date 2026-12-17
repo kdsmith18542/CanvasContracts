@@ -412,6 +412,40 @@ impl HandlerConverter<'_> {
                     None,
                 ))
             }
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => {
+                let returns = match returns {
+                    CoreType::UInt { bits: 128 } => ViewReturn::UInt,
+                    CoreType::Int { bits: 128 } => ViewReturn::Int,
+                    CoreType::Bool => ViewReturn::Bool,
+                    other => {
+                        return self.error(format!(
+                            "ContractView returning {other:?} has no CCL syntax (only u128, i128 and bool)"
+                        ))
+                    }
+                };
+                let contract_expr = self.operand_expr(contract)?;
+                self.consume_operand(contract, "view contract")?;
+                let mut arg_exprs = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_exprs.push(self.operand_expr(arg)?);
+                    self.consume_operand(arg, "view argument")?;
+                }
+                Ok((
+                    Expr::View {
+                        returns,
+                        contract: Box::new(contract_expr),
+                        method: method.clone(),
+                        args: arg_exprs,
+                    },
+                    false,
+                    None,
+                ))
+            }
             ExprKind::ChronoQuery { .. } => self.error(
                 "ChronoQuery (ChronoNode proofs and JSON reads) has no CCL syntax yet; keep the graph or CoreIR form",
             ),

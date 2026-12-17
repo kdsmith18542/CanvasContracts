@@ -39,7 +39,7 @@ it, and every back end translates it. The Rust implementation lives in
 | `CoreContract` | `schema`, `name`, `assets`, `roles`, `states`, optional `initial_state`, `storage`, `handlers` |
 | `Handler` | `by` guard, `uses` effects, optional `in_state`/`next_state`, `params`, A-normal `body`, queued `sends` |
 | `Stmt` | `Bind { result, linear, expr }`, `PutStorage { map, key, value }`, `SetState { state }`, `Emit { event, data }`, `Revert { reason }`, `If { condition, then_body, else_body }` (run-time bool branch; branch-local binds are scoped) |
-| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `VerifySignature`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge`, `AssetBurn` |
+| `ExprKind` | `Const`, `Param`, `CallerAddress`, `ContractId`, `BlockHeight`, `Now`, `Payment`, `CheckedBinOp`, `Compare`, `And`, `Or`, `Not`, `HashSha256`, `VerifySignature`, `ChronoQuery`, `StorageGet`, `StorageTake`, `AssetMint`, `AssetMerge`, `AssetBurn`, `ContractView` |
 | `Effect` | `Read(field)`, `Write(field)`, `Send(route)`, `Emit(event)`, `Now` |
 | `CallerSpec` | `Anyone`, `Role(name)` (brings `Cap<Role>` into scope), `Actor(name)` |
 | `CoreType` | unsigned/signed ints, `Decimal<D>`, `Bool`, `Bytes`, `Text`, `Address@chain`, `Asset`, `Vault`, `Cap<Role>`, `Map`, `BoundedVec`, `Option`, `Result` (no floats, no null) |
@@ -159,6 +159,18 @@ rules that the Lean semantics will define:
   host oracle (`Caller.verifiedSignatures`), and differential scenarios supply
   the actually-valid triple in `CallerJson.verified_signatures` so both
   interpreters agree.
+- **Read-only views `ContractView`:** `ContractView { contract, method, args,
+  returns }` (CBOR `["contract_view", contract, method, [args], returns]`)
+  runs `method` on another contract read-only and yields its result typed
+  `returns` (`uint`, `int` or `bool`). The interpreters take answers from
+  the host (`Caller.views` in Rust, `Caller.viewResults` in Lean, and
+  `CallerJson.views` in differential scenarios): a matching answer of the
+  declared type is the result, a failed callee or another type reverts
+  `VIEW_FAILED`, and an unanswered view aborts `missing_env("contract_view")`.
+  The CoreIR WASM back end calls `env.baals_view_contract`, which runs the
+  callee with storage writes, nested calls and value refused and its side
+  effects discarded, so a view cannot reenter the caller's state. The view
+  reads the callee's 8-byte result word.
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge, burn). Reusing it aborts
   with `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.

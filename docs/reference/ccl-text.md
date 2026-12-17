@@ -153,6 +153,13 @@ contract <Name> {
     a bounded `Map<K, V, N>` at capacity aborts with `map_full` (updates to an
     existing key and inserts after a `take` frees an entry succeed);
   - `emit <Event>(<arg>, ...)`;
+  - `return <expr>` — the handler's result, the 8-byte little-endian word a
+    BaaLS caller, query or `view_*` call receives (`uint`, `int` or `bool`).
+    Only allowed as the last top-level statement; it lowers to
+    `Emit { event: "GraphResult", data: [<expr>] }` and adds
+    `uses emit(GraphResult)` if it is missing (a handler with no other
+    effect still writes that clause, since `uses` is mandatory), so
+    `core_to_text` prints it back in that form;
   - `revert "<reason>"` — aborts the handler call atomically with a constant
     string reason (`Stmt::Revert`); no statement may follow a `revert` in the
     same block;
@@ -222,6 +229,16 @@ contract <Name> {
     and malformed signature/key bytes verify as `false`. It lowers to a
     non-linear `Bind` of `ExprKind::VerifySignature` and prints back through
     `core_to_text`;
+  - `view_uint(contract, "method", <arg>, ...)`, `view_int(...)` and
+    `view_bool(...)` — read-only call into another contract returning its
+    typed result (`ExprKind::ContractView`). `contract` is a 64-hex BaaLS
+    contract id (`Address`/text), the method name must be a string literal
+    and the arguments are encoded like `send` arguments. The callee cannot
+    write storage, send messages or move value, so it cannot reenter state.
+    A failing callee, a missing method or a result of another type reverts
+    with `VIEW_FAILED`. It compiles to `env.baals_view_contract` and is
+    refused by the EVM back end for now. Callee results are 8 bytes, so
+    `view_uint` sees at most the low 64 bits of a larger `u128`;
   - `old(expr)` — pre-handler snapshot expression, valid only inside
     `ensures` postconditions (see Specs above).
 - **Payment**: `payment` is the incoming native coin sent with the call

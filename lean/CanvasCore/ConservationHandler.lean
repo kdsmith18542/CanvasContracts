@@ -891,6 +891,31 @@ theorem evalExpr_exprOk (st st1 : AssetState) (frame frame1 : Frame) (expr : Exp
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
         simp [evalExpr, hfalse, bind, Except.bind] at h
+  | contractView contract method args returns =>
+      obtain ⟨hc, hst⟩ := check_if_some hcheck
+      have hst' := hst.symm; subst hst'
+      obtain ⟨hcc, hca⟩ := and_true_split hc
+      unfold evalExpr at h
+      cases hcv : evalOperand frame contract with
+      | error e => simp [hcv, bind, Except.bind] at h
+      | ok cpair =>
+          rcases cpair with ⟨cv, f1⟩
+          simp only [hcv, bind, Except.bind] at h
+          have s1 := evalOperand_clearStep st frame f1 contract cv hcc hmatch hcv
+          cases ha : evalOperands f1 args with
+          | error e => simp [ha] at h
+          | ok apair =>
+              rcases apair with ⟨vs, f2⟩
+              simp only [ha] at h
+              have s := s1.trans (evalOperands_clearStep st args f1 f2 vs hca s1.matches ha)
+              split at h
+              · split at h
+                · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨_, rfl⟩
+                  exact exprOk_of_clearStep st frame _ _ s hwf
+                · simp at h
+              · simp at h
+              · simp at h
 
 /-! ## Binding a value -/
 

@@ -29,6 +29,7 @@ pub mod wasm_backend;
 pub use cbor::{Cbor, CborError};
 pub use interp::{
     AbortReason, Caller, EmittedEvent, HandlerOutcome, Interpreter, OutgoingMessage, Value,
+    ViewResult, VIEW_FAILED,
 };
 
 use serde::{Deserialize, Serialize};
@@ -736,6 +737,19 @@ pub enum ExprKind {
         cap: String,
         value: Operand,
     },
+    /// Runs `method` on another contract read-only and yields its result,
+    /// typed `returns` (`uint`, `int` or `bool`). The callee cannot write
+    /// storage, send messages or move value, so the call cannot reenter this
+    /// handler's state. Fails, reverting `VIEW_FAILED`, when the callee
+    /// reverts or returns a value of another type. On BaaLS it compiles to
+    /// `env.baals_view_contract`.
+    ContractView {
+        contract: Operand,
+        method: String,
+        #[serde(default)]
+        args: Vec<Operand>,
+        returns: CoreType,
+    },
 }
 
 impl ExprKind {
@@ -824,6 +838,18 @@ impl ExprKind {
                 Cbor::Text(asset.clone()),
                 Cbor::Text(cap.clone()),
                 value.to_cbor(),
+            ]),
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => Cbor::Array(vec![
+                Cbor::Text("contract_view".to_string()),
+                contract.to_cbor(),
+                Cbor::Text(method.clone()),
+                Cbor::Array(args.iter().map(Operand::to_cbor).collect()),
+                returns.to_cbor(),
             ]),
         }
     }

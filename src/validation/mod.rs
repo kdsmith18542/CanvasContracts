@@ -90,6 +90,11 @@ const BAALS_HOST_FUNCTIONS: &[(&str, &[HostVal], &[HostVal])] = {
             &[I32, I32, I32, I32, I32, I32, I32],
             &[I32],
         ),
+        (
+            "baals_view_contract",
+            &[I32, I32, I32, I32, I32, I32, I32, I32],
+            &[I32],
+        ),
     ]
 };
 

@@ -43,6 +43,14 @@ inductive Value where
   | bytes (value : List UInt8)
   deriving Repr, DecidableEq
 
+/-- Whether a `contractView` result has its declared type (`uint`, `int` or
+`bool`); anything else reverts `VIEW_FAILED`. -/
+def viewResultFits : CoreType → Value → Bool
+  | .uint _, .uint _ => true
+  | .int _, .int _ => true
+  | .bool, .bool _ => true
+  | _, _ => false
+
 def Value.typeName : Value → String
   | .unit => "unit"
   | .bool _ => "bool"
@@ -92,6 +100,10 @@ structure Caller where
   result is a read that found nothing (reverts `CHRONO_QUERY_FAILED`). An
   unlisted query aborts with `missing_env`. -/
   chronoResults : List (ChronoOp × List Value × Option Value) := []
+  /-- Host results of `contractView` (read-only calls into other contracts):
+  `(contract, method, args, result)`, where a `none` result is a callee that
+  failed (reverts `VIEW_FAILED`). An unlisted view aborts with `missing_env`. -/
+  viewResults : List (Value × String × List Value × Option Value) := []
   deriving Repr, DecidableEq
 
 structure OutgoingMessage where
@@ -713,6 +725,16 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
         | .uint amount =>
             pure (.unit, { frame1 with burned := frame1.burned ++ [(asset, amount)] })
         | other => .error (.typeMismatch "uint" other.typeName)
+  | .contractView contract method args returns => do
+      let (target, frame1) ← evalOperand frame contract
+      let (values, frame2) ← evalOperands frame1 args
+      match frame2.caller.viewResults.find?
+          (fun entry => entry.1 == target && entry.2.1 == method && entry.2.2.1 == values) with
+      | some (_, _, _, some result) =>
+          if viewResultFits returns result then pure (result, frame2)
+          else .error (.reverted "VIEW_FAILED")
+      | some (_, _, _, none) => .error (.reverted "VIEW_FAILED")
+      | none => .error (.missingEnv "contract_view")
 
 mutual
 def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=

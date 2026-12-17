@@ -246,6 +246,16 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
             format_expr(public_key, 0)
         ),
         Expr::Old(inner) => format!("old({})", format_expr(inner, 0)),
+        Expr::View {
+            returns,
+            contract,
+            method,
+            args,
+        } => {
+            let mut parts = vec![format_expr(contract, 0), format_string(method)];
+            parts.extend(args.iter().map(|arg| format_expr(arg, 0)));
+            format!("{}({})", returns.builtin(), parts.join(", "))
+        }
     };
     if precedence < context {
         format!("({text})")
@@ -288,6 +298,7 @@ pub fn format_stmt(stmt: &Stmt) -> String {
             let args: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
             format!("emit {event}({})", args.join(", "))
         }
+        Stmt::Return { value } => format!("return {}", format_expr(value, 0)),
         Stmt::Revert { reason } => format!("revert {}", format_string(reason)),
         Stmt::SetState { state } => format!("state <- {state}"),
         Stmt::Send {

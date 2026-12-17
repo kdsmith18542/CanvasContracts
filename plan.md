@@ -3588,6 +3588,29 @@ still open), the rest of the language core and items 8–10.
       created through `StorageGet` of an asset map, raw-amount asset sends and
       `payment` deposits (the asset check refuses them).
 
+127. **Typed returns: read-only contract views and `return`** - done (2026-12-17):
+    - BaaLS `baals_view_contract` host function runs another contract's
+      method read-only (no storage writes, nested calls or value; side
+      effects discarded) and copies its output to the caller.
+    - CoreIR `ExprKind::ContractView { contract, method, args, returns }`
+      (`uint`/`int`/`bool`) across the Rust interpreter (`Caller.views`),
+      Lean semantics (`Caller.viewResults`), Lean checker, Rust↔Lean
+      differential (`views` scenario), value flow, CoreIR WASM back end
+      (`env.baals_view_contract`, `VIEW_FAILED` on failure or type
+      mismatch), the local simulator (views fail closed) and the
+      `baals-wasm-v1` import profile. The EVM back end refuses it for now.
+    - CCL `view_uint`/`view_int`/`view_bool(contract, "method", args...)` and
+      `return <expr>` (last top-level statement; lowers to the `GraphResult`
+      result event), with canonical printing and `core_to_text`.
+    - Lean proofs extended to the new expression, including the
+      whole-handler asset conservation theorem.
+    - Live baalsd test: a CCL consumer views a CCL oracle in a query and in
+      a transaction; a view of a missing contract fails.
+    - Limits: results are the callee's 8-byte return word, so `view_uint`
+      sees the low 64 bits of a larger `u128`; synchronous calls that change
+      the callee's state remain unsupported by design (sends run after the
+      body).
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

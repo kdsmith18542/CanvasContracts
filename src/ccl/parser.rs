@@ -457,7 +457,7 @@ impl Parser {
                 token.line,
                 token.col,
                 format!(
-                    "expected statement (`let`, `map.put`, `emit`, `revert`, `state <- <State>`, `if` or `send`), found {}",
+                    "expected statement (`let`, `map.put`, `emit`, `return`, `revert`, `state <- <State>`, `if` or `send`), found {}",
                     token.kind.describe()
                 ),
             ));
@@ -469,6 +469,11 @@ impl Parser {
                 self.expect(TokenKind::Eq, "`=`")?;
                 let expr = self.parse_expr()?;
                 Ok(Stmt::Let { name, expr })
+            }
+            "return" => {
+                self.bump();
+                let value = self.parse_expr()?;
+                Ok(Stmt::Return { value })
             }
             "emit" => {
                 self.bump();
@@ -850,6 +855,30 @@ impl Parser {
                             public_key: Box::new(args.next().unwrap()),
                         });
                     }
+                    if let Some(returns) = ViewReturn::from_builtin(&name) {
+                        self.bump();
+                        let args = self.parse_args()?;
+                        let mut args = args.into_iter();
+                        let contract = args.next();
+                        let method = match args.next() {
+                            Some(Expr::Text(method)) if contract.is_some() => method,
+                            _ => {
+                                return Err(CclError::new(
+                                    token.line,
+                                    token.col,
+                                    format!(
+                                        "`{name}` expects a contract, a method name text literal and then the method's arguments"
+                                    ),
+                                ))
+                            }
+                        };
+                        return Ok(Expr::View {
+                            returns,
+                            contract: Box::new(contract.unwrap()),
+                            method,
+                            args: args.collect(),
+                        });
+                    }
                     if name == "int" {
                         return self.parse_int_literal(token.line, token.col);
                     }
@@ -870,7 +899,7 @@ impl Parser {
                         token.line,
                         token.col,
                         format!(
-                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)`, `verify_signature(message, signature, public_key)`, `int(N)` and `old(x)` are built-in functions)"
+                            "bare call `{name}(...)` is not supported; use a method call such as `balances.take(...)` or `Coin.mint(cap, amount)` (only `sha256(x)`, `verify_signature(message, signature, public_key)`, `view_uint`/`view_int`/`view_bool(contract, \"method\", args...)`, `int(N)` and `old(x)` are built-in functions)"
                         ),
                     ));
                 }

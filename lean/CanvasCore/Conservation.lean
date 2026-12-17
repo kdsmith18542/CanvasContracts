@@ -714,6 +714,8 @@ def checkExprAssets (_contract : CoreContract) (st : AssetState) :
       | some st1 => consumeLiveOperand st1 right asset
   | .assetBurn asset _ value =>
       consumeLiveOperand st value asset
+  | .contractView contract _ args _ =>
+      if clearTag st.tags contract && allClear st.tags args then some st else none
 
 def checkBindAssets (contract : CoreContract) (handler : Handler) (st : AssetState)
     (result : Nat) (linear : Bool) (expr : ExprKind) : Option AssetState :=

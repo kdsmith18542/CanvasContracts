@@ -273,6 +273,23 @@ fn link_baals_env(linker: &mut wasmtime::Linker<HostState>) -> CanvasResult<()> 
              -> i32 { -1 },
         )
         .map_err(link_err)?;
+    // No other contracts exist locally either: views fail closed, so the
+    // handler reverts with `VIEW_FAILED`.
+    linker
+        .func_wrap(
+            "env",
+            "baals_view_contract",
+            |_callee_ptr: i32,
+             _callee_len: i32,
+             _method_ptr: i32,
+             _method_len: i32,
+             _args_ptr: i32,
+             _args_len: i32,
+             _out_ptr: i32,
+             _out_cap: i32|
+             -> i32 { -1 },
+        )
+        .map_err(link_err)?;
 
     // No ledger locally: nothing is received and payments fail closed, so a
     // handler that checks the result reverts instead of pretending to pay.

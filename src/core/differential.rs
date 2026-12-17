@@ -7,7 +7,10 @@
 //! reference interpreter and prints the same outcome shape, so a test can
 //! compare them field by field.
 
-use super::{AbortReason, Caller, CoreContract, EmittedEvent, Interpreter, OutgoingMessage, Value};
+use super::{
+    AbortReason, Caller, CoreContract, EmittedEvent, Interpreter, OutgoingMessage, Value,
+    ViewResult,
+};
 use serde::{Deserialize, Serialize};
 
 /// Caller description in scenario JSON. Actors are `[name, address]` pairs.
@@ -33,6 +36,19 @@ pub struct CallerJson {
     /// both interpreters agree.
     #[serde(default)]
     pub verified_signatures: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// Host answers to `ContractView` calls, shared by both interpreters.
+    #[serde(default)]
+    pub views: Vec<ViewJson>,
+}
+
+/// One `ContractView` answer: `result` is `None` when the callee failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewJson {
+    pub contract: Value,
+    pub method: String,
+    #[serde(default)]
+    pub args: Vec<Value>,
+    pub result: Option<Value>,
 }
 
 impl CallerJson {
@@ -45,6 +61,16 @@ impl CallerJson {
             block_height: self.block_height,
             block_timestamp: self.block_timestamp,
             payment: self.payment,
+            views: self
+                .views
+                .iter()
+                .map(|view| ViewResult {
+                    contract: view.contract.clone(),
+                    method: view.method.clone(),
+                    args: view.args.clone(),
+                    result: view.result.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -95,6 +121,16 @@ impl From<&Caller> for CallerJson {
             block_timestamp: caller.block_timestamp,
             payment: caller.payment,
             verified_signatures: Vec::new(),
+            views: caller
+                .views
+                .iter()
+                .map(|view| ViewJson {
+                    contract: view.contract.clone(),
+                    method: view.method.clone(),
+                    args: view.args.clone(),
+                    result: view.result.clone(),
+                })
+                .collect(),
         }
     }
 }

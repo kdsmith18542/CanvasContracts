@@ -4189,6 +4189,110 @@ fn send_source_rules_refuse_undeclared_assets_missing_effects_and_malformed_synt
 }
 
 #[test]
+fn view_builtins_lower_roundtrip_check_and_compile() {
+    let source = r#"
+contract Pricing {
+  storage {
+    quotes: Map<text, u128>
+  }
+
+  handler refresh(oracle: Address, amount: u128)
+    by anyone
+    uses write(quotes)
+  {
+    let price = view_uint(oracle, "quote", amount, true)
+    let open = view_bool(oracle, "is_open")
+    let skew = view_int(oracle, "skew", amount)
+    quotes.put("last", price)
+  }
+}
+"#;
+    let tree = parse_contract(source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains("    let price = view_uint(oracle, \"quote\", amount, true)\n"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("view_bool(oracle, \"is_open\")"),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let handler = core.handler("refresh").unwrap();
+    assert_eq!(
+        handler.body[0],
+        bind(
+            0,
+            false,
+            ExprKind::ContractView {
+                contract: param_op(0),
+                method: "quote".to_string(),
+                args: vec![param_op(1), lit(Literal::Bool(true))],
+                returns: CoreType::UInt { bits: 128 },
+            }
+        )
+    );
+    let printed = core_to_text(&core).unwrap();
+    assert!(
+        printed.contains("view_int(oracle, \"skew\", amount)"),
+        "{printed}"
+    );
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("contract_view", &core);
+    let module = canvas_contracts::core::wasm_backend::compile_core_contract(&core).unwrap();
+    assert!(module
+        .imports
+        .contains(&"env.baals_view_contract".to_string()));
+
+    // The interpreter takes view answers from the host.
+    let view = |method: &str, args: Vec<Value>, result: Option<Value>| {
+        canvas_contracts::core::ViewResult {
+            contract: Value::Text("0xoracle".to_string()),
+            method: method.to_string(),
+            args,
+            result,
+        }
+    };
+    let mut caller = Caller::anyone();
+    caller.views = vec![
+        view(
+            "quote",
+            vec![Value::UInt(5), Value::Bool(true)],
+            Some(Value::UInt(500)),
+        ),
+        view("is_open", vec![], Some(Value::Bool(true))),
+        view("skew", vec![Value::UInt(5)], Some(Value::Int(-3))),
+    ];
+    let args = [Value::Text("0xoracle".to_string()), Value::UInt(5)];
+    let mut interpreter = Interpreter::new(core.clone());
+    interpreter.call("refresh", &args, &caller).unwrap();
+    assert_eq!(
+        interpreter
+            .storage_value("quotes", &Value::Text("last".to_string()))
+            .unwrap(),
+        Value::UInt(500)
+    );
+    caller.views[2].result = Some(Value::UInt(3));
+    let error = Interpreter::new(core)
+        .call("refresh", &args, &caller)
+        .unwrap_err();
+    assert_eq!(error, AbortReason::Reverted("VIEW_FAILED".to_string()));
+
+    for (bad, message) in [
+        ("view_uint(oracle)", "expects a contract, a method name"),
+        (
+            "view_uint(oracle, amount)",
+            "expects a contract, a method name",
+        ),
+    ] {
+        let source = source.replace("view_uint(oracle, \"quote\", amount, true)", bad);
+        let error = parse_contract(&source).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn verify_signature_builtin_lowers_roundtrips_and_checks_ed25519() {
     const MESSAGE: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
     const SIGNATURE_HEX: &str = "f984d6ce0945988ef50ebe934dd27c2d51598383b74328cca0403c508ef5411a7f4d1ebb2830321ab2af159a6091bc956fbdb69d490194cb508ba243dd864503";

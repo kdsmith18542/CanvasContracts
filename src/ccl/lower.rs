@@ -8,6 +8,7 @@
 
 use super::ast::*;
 use super::CclError;
+use crate::core::graph_lowering::RESULT_EVENT;
 use crate::core::{
     AssetDecl as CoreAssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp,
     CoreContract, CoreType, Effect, ExprKind, Handler as CoreHandler, Literal, Operand,
@@ -50,6 +51,9 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         } => first_identifier(message)
             .or_else(|| first_identifier(signature))
             .or_else(|| first_identifier(public_key)),
+        Expr::View { contract, args, .. } => {
+            first_identifier(contract).or_else(|| args.iter().find_map(first_identifier))
+        }
         Expr::UInt(_)
         | Expr::Int(_)
         | Expr::Unit
@@ -805,6 +809,21 @@ impl LowerCtx<'_> {
                 });
                 Ok(())
             }
+            Stmt::Return { value } => {
+                if self.branch_depth > 0 {
+                    return self.error(format!(
+                        "handler `{}`: `return` is only allowed as the last statement of the handler body, not inside `if`",
+                        self.handler.name
+                    ));
+                }
+                let operand = self.lower_expr(value)?;
+                self.consume(&operand)?;
+                self.statements.push(CoreStmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![operand],
+                });
+                Ok(())
+            }
             Stmt::Emit { event, args } => {
                 self.require_emit(event)?;
                 let mut data = Vec::with_capacity(args.len());
@@ -1122,6 +1141,36 @@ impl LowerCtx<'_> {
                         message,
                         signature,
                         public_key,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            Expr::View {
+                returns,
+                contract,
+                method,
+                args,
+            } => {
+                let contract = self.lower_expr(contract)?;
+                self.consume(&contract)?;
+                let mut lowered = Vec::with_capacity(args.len());
+                for arg in args {
+                    let arg = self.lower_expr(arg)?;
+                    self.consume(&arg)?;
+                    lowered.push(arg);
+                }
+                let returns = match returns {
+                    ViewReturn::UInt => CoreType::UInt { bits: 128 },
+                    ViewReturn::Int => CoreType::Int { bits: 128 },
+                    ViewReturn::Bool => CoreType::Bool,
+                };
+                let id = self.bind(
+                    false,
+                    ExprKind::ContractView {
+                        contract,
+                        method: method.clone(),
+                        args: lowered,
+                        returns,
                     },
                 );
                 Ok(Operand::Var(id))
@@ -1497,6 +1546,10 @@ fn lower_handler(
             EffectClause::Now => uses.push(Effect::Now),
         }
     }
+    let result_effect = Effect::Emit(RESULT_EVENT.to_string());
+    if matches!(handler.body.last(), Some(Stmt::Return { .. })) && !uses.contains(&result_effect) {
+        uses.push(result_effect);
+    }
     for map in limit_maps.iter().flatten() {
         for effect in [Effect::Read(map.clone()), Effect::Write(map.clone())] {
             if !uses.contains(&effect) {
@@ -1547,7 +1600,13 @@ fn lower_handler(
         let operand = ctx.lower_spec_operand(old_expr, "old")?;
         ctx.locals.insert(format!("\0old_{index}"), operand);
     }
-    for stmt in &handler.body {
+    for (index, stmt) in handler.body.iter().enumerate() {
+        if matches!(stmt, Stmt::Return { .. }) && index + 1 != handler.body.len() {
+            return semantic(format!(
+                "handler `{}`: `return` must be the last statement of the handler body",
+                handler.name
+            ));
+        }
         ctx.lower_stmt(stmt)?;
     }
     if let Some((_, entry)) = ctx.linear_live.iter().next() {

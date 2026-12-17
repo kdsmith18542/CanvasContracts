@@ -798,6 +798,7 @@ impl<'a> SpecAnalyzer<'a> {
             | Expr::Bytes(_)
             | Expr::Sha256(_)
             | Expr::VerifySignature { .. }
+            | Expr::View { .. }
             | Expr::Call { .. } => SymValue::Unknown,
         }
     }
@@ -900,7 +901,10 @@ impl<'a> SpecAnalyzer<'a> {
                         self.store_put(&mut state, map, key, value, old_values);
                         next.push(state);
                     }
-                    Stmt::Emit { .. } | Stmt::SetState { .. } | Stmt::Send { .. } => {
+                    Stmt::Emit { .. }
+                    | Stmt::Return { .. }
+                    | Stmt::SetState { .. }
+                    | Stmt::Send { .. } => {
                         next.push(state);
                     }
                     Stmt::Revert { .. } => {}

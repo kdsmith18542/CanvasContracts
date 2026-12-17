@@ -646,6 +646,109 @@ fn local_node_deployer_is_admin_and_role_guards_hold() {
     }
 }
 
+#[test]
+#[ignore = "requires CANVAS_BAALSD_PATH pointing at a built baalsd"]
+fn local_node_contract_views_return_typed_results() {
+    use canvas_contracts::adapter::{BaaLSAdapter, LedgerAdapter};
+    use canvas_contracts::core::wasm_backend::compile_core_contract;
+
+    assert!(
+        std::env::var("CANVAS_BAALSD_PATH").is_ok(),
+        "set CANVAS_BAALSD_PATH to an absolute baalsd path"
+    );
+    const PORT: u16 = 18095;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.app.data_dir = data.path().to_path_buf();
+    config.baals.enable_local_node = true;
+    config.baals.local_node_port = PORT;
+    config.baals.node_url = format!("http://127.0.0.1:{PORT}");
+
+    let mut manager = BaalsNodeManager::new(&config).unwrap();
+    manager.initialize().expect("baalsd should start");
+    let client = HttpBaalsClient::new(&config).unwrap();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if client.get_block_info(0).is_ok() {
+            break;
+        }
+    }
+    let operator_key =
+        hex::encode(std::fs::read(data.path().join("baals-node").join("consensus.key")).unwrap());
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[79; 32]);
+    let account = hex::encode(signing.verifying_key().to_bytes());
+    client
+        .create_account(&account, 1_000_000_000, &operator_key)
+        .expect("local node should fund the key");
+    let key = hex::encode(signing.to_bytes());
+    let adapter = BaaLSAdapter::new(&config).unwrap();
+
+    let compile = |source: &str| {
+        let (_, core) = canvas_contracts::ccl::compile_text(source).unwrap();
+        compile_core_contract(&core).unwrap().wasm_bytes
+    };
+    let oracle_wasm = compile(
+        r#"
+contract Oracle {
+  handler quote(amount: u128)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return amount + 1
+  }
+}
+"#,
+    );
+    let consumer_wasm = compile(
+        r#"
+contract Consumer {
+  handler price(oracle: Address)
+    by anyone
+    uses emit(GraphResult)
+  {
+    let quoted = view_uint(oracle, "quote", 41)
+    return quoted + 100
+  }
+}
+"#,
+    );
+
+    let result = (|| {
+        let deploy = |wasm: &[u8]| {
+            client
+                .deploy_contract(wasm, serde_json::Value::Null, &key)
+                .unwrap()
+                .contract_address
+        };
+        let oracle = deploy(&oracle_wasm);
+        let consumer = deploy(&consumer_wasm);
+
+        // Consumer.price views Oracle.quote(41) = 42 and returns 142, inside
+        // a read-only query (views are allowed there).
+        let price = adapter
+            .query_contract(&consumer, "price", vec![serde_json::json!(oracle)])
+            .unwrap();
+        assert_eq!(price["result_u64"], 142, "{price}");
+
+        // The same through a transaction.
+        let call = adapter
+            .call_contract(&consumer, "price", vec![serde_json::json!(oracle)], &key)
+            .unwrap();
+        assert!(call.success, "{:?}", call.output);
+
+        // A view of an address with no contract fails, reverting the caller.
+        let missing = "11".repeat(32);
+        let failed = adapter.query_contract(&consumer, "price", vec![serde_json::json!(missing)]);
+        assert!(failed.is_err(), "{failed:?}");
+    })
+    .pipe_unwind();
+
+    let _ = manager.shutdown();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Runs a closure, catching a panic so the node can be shut down first.
 trait PipeUnwind {
     fn pipe_unwind(self) -> std::thread::Result<()>;

@@ -9,7 +9,7 @@
 //! return; set `CANVAS_REQUIRE_LEAN=1` to make a missing Lean runner a failure.
 
 use canvas_contracts::core::differential::{
-    run_scenario, CallRequest, CallerJson, Scenario, ScenarioOutcome, SeedBalance,
+    run_scenario, CallRequest, CallerJson, Scenario, ScenarioOutcome, SeedBalance, ViewJson,
 };
 use canvas_contracts::core::{
     AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType,
@@ -129,6 +129,7 @@ fn caller(address: Option<&str>, roles: &[&str], actors: &[(&str, &str)]) -> Cal
         block_timestamp: None,
         payment: None,
         verified_signatures: Vec::new(),
+        views: Vec::new(),
     }
 }
 
@@ -714,6 +715,106 @@ fn send_args_scenario() -> Scenario {
             caller(Some("0xcaller"), &[], &[]),
         )],
     }
+}
+
+/// Read-only `ContractView` calls answered by the host: a typed uint and
+/// bool result, a result of the wrong type and a failed callee (both revert
+/// `VIEW_FAILED`), and a view the host has no answer for (`missing_env`).
+fn views_scenario() -> Scenario {
+    let view = |returns: CoreType| ExprKind::ContractView {
+        contract: param_op(0),
+        method: "quote".to_string(),
+        args: vec![param_op(1)],
+        returns,
+    };
+    let contract = CoreContract::new("Views")
+        .with_handler(Handler {
+            name: "price".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("oracle", CoreType::Text), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, view(uint_ty())),
+                bind(
+                    1,
+                    false,
+                    ExprKind::CheckedBinOp {
+                        op: BinaryOp::Add,
+                        left: var(0),
+                        right: lit(Literal::UInt(1)),
+                    },
+                ),
+                Stmt::Emit {
+                    event: "Price".to_string(),
+                    data: vec![var(1)],
+                },
+            ],
+            sends: vec![],
+        })
+        .with_handler(Handler {
+            name: "check".to_string(),
+            by: CallerSpec::Anyone,
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![param("oracle", CoreType::Text), param("amount", uint_ty())],
+            body: vec![
+                bind(0, false, view(CoreType::Bool)),
+                Stmt::Emit {
+                    event: "Checked".to_string(),
+                    data: vec![var(0)],
+                },
+            ],
+            sends: vec![],
+        });
+    let answers = |caller: CallerJson| CallerJson {
+        views: vec![
+            ViewJson {
+                contract: text("0xoracle"),
+                method: "quote".to_string(),
+                args: vec![Value::UInt(10)],
+                result: Some(Value::UInt(99)),
+            },
+            ViewJson {
+                contract: text("0xoracle"),
+                method: "quote".to_string(),
+                args: vec![Value::UInt(11)],
+                result: Some(Value::Bool(true)),
+            },
+            ViewJson {
+                contract: text("0xbroken"),
+                method: "quote".to_string(),
+                args: vec![Value::UInt(10)],
+                result: None,
+            },
+        ],
+        ..caller
+    };
+    let anyone = || answers(caller(Some("0xcaller"), &[], &[]));
+    let args = |oracle: &str, amount: u128| vec![text(oracle), Value::UInt(amount)];
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![
+            call("price", args("0xoracle", 10), anyone()),
+            call("check", args("0xoracle", 11), anyone()),
+            call("check", args("0xoracle", 10), anyone()),
+            call("price", args("0xbroken", 10), anyone()),
+            call("price", args("0xoracle", 12), anyone()),
+        ],
+    }
+}
+
+#[test]
+fn views_scenario_agrees_between_rust_and_lean() {
+    let scenario = views_scenario();
+    let outcome = run_scenario(&scenario).unwrap();
+    let results = serde_json::to_value(&outcome.results).unwrap().to_string();
+    assert!(results.contains("VIEW_FAILED"), "{results}");
+    assert!(results.contains("contract_view"), "{results}");
+    assert_matches_lean("views", &scenario);
 }
 
 /// Contract exercising runtime environment reads: `ContractId`, `BlockHeight`

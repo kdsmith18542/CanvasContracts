@@ -1203,6 +1203,28 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
       · have hfalse : frame.contract.assets.any
             (fun declaration => declaration.name == asset) = false := by simpa using hdecl
         simp [evalExpr, hfalse, bind, Except.bind] at h
+  | contractView contract method args returns =>
+      unfold evalExpr at h
+      cases hc : evalOperand frame contract with
+      | error e => simp [hc, bind, Except.bind] at h
+      | ok cpair =>
+          rcases cpair with ⟨cv, f1⟩
+          simp only [hc, bind, Except.bind] at h
+          cases ha : evalOperands f1 args with
+          | error e => simp [ha] at h
+          | ok apair =>
+              rcases apair with ⟨vs, f2⟩
+              simp only [ha] at h
+              have hw := (evalOperand_preserves_world_fields frame contract cv f1 hc).trans
+                (evalOperands_preserves_world_fields f1 args vs f2 ha)
+              split at h
+              · split at h
+                · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨_, rfl⟩
+                  exact hw
+                · simp at h
+              · simp at h
+              · simp at h
 
 /-! ## Bounded execution: loop-free statement evaluation terminates structurally -/
 
@@ -1564,6 +1586,9 @@ theorem checkExpr_preserves_violations (state : HandlerCheck) (expr : ExprKind)
       by_cases hasset : isDeclaredAsset state.contract asset = true <;>
         by_cases hcap : cap ∈ state.capabilities <;>
           simp [hcap, hasset, mem_addViolation, hv]
+  | contractView contract _ args _ =>
+      exact foldl_useOperand_preserves_violations args _ v
+        (useOperand_preserves_violations state contract v hv)
 
 theorem checkStmt_preserves_violations (state : HandlerCheck) (stmt : Stmt)
     (v : Violation) (hv : v ∈ state.violations) :
@@ -1803,6 +1828,16 @@ theorem checkExpr_contract (state : HandlerCheck) (expr : ExprKind) :
       simp only [checkExpr]
       split <;> split <;>
         simp [useOperand_contract, addViolation_contract]
+  | contractView contract _ args _ =>
+      simp only [checkExpr]
+      suffices ∀ s : HandlerCheck, (args.foldl useOperand s).contract = s.contract by
+        rw [this, useOperand_contract]
+      intro s
+      induction args generalizing s with
+      | nil => rfl
+      | cons operand rest ih =>
+          simp only [List.foldl]
+          rw [ih, useOperand_contract]
 
 theorem checkExpr_handler (state : HandlerCheck) (expr : ExprKind) :
     (checkExpr state expr).handler = state.handler := by
@@ -1848,6 +1883,16 @@ theorem checkExpr_handler (state : HandlerCheck) (expr : ExprKind) :
       simp only [checkExpr]
       split <;> split <;>
         simp [useOperand_handler, addViolation_handler]
+  | contractView contract _ args _ =>
+      simp only [checkExpr]
+      suffices ∀ s : HandlerCheck, (args.foldl useOperand s).handler = s.handler by
+        rw [this, useOperand_handler]
+      intro s
+      induction args generalizing s with
+      | nil => rfl
+      | cons operand rest ih =>
+          simp only [List.foldl]
+          rw [ih, useOperand_handler]
 
 theorem foldl_useOperand_contract (operands : List Operand) (state : HandlerCheck) :
     (operands.foldl useOperand state).contract = state.contract := by

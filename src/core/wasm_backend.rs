@@ -73,7 +73,7 @@
 //! static data region; `text`/`bytes` payloads are copied out of the argument
 //! buffer before the handler runs.
 
-use super::interp::CHRONO_QUERY_FAILED;
+use super::interp::{CHRONO_QUERY_FAILED, VIEW_FAILED};
 use super::{
     CallerSpec, ChronoOp, CoreContract, CoreType, ExprKind, Handler, Literal, Operand, SendMessage,
     Stmt, ValueId,
@@ -395,6 +395,7 @@ enum HostFn {
     ChronoVerifyProof,
     ChronoVerifyRange,
     JsonQuery,
+    ViewContract,
 }
 
 impl HostFn {
@@ -417,6 +418,7 @@ impl HostFn {
             HostFn::ChronoVerifyProof => "baals_chrono_verify_proof",
             HostFn::ChronoVerifyRange => "baals_chrono_verify_range",
             HostFn::JsonQuery => "baals_json_query",
+            HostFn::ViewContract => "baals_view_contract",
         }
     }
 
@@ -439,6 +441,7 @@ impl HostFn {
             HostFn::ChronoVerifyProof => "$chrono_verify_proof",
             HostFn::ChronoVerifyRange => "$chrono_verify_range",
             HostFn::JsonQuery => "$json_query",
+            HostFn::ViewContract => "$view_contract",
         }
     }
 
@@ -467,6 +470,8 @@ impl HostFn {
             HostFn::ChronoVerifyRange => "(param i32 i32 i32 i32 i64 i64 i32) (result i32)",
             // json_ptr, json_len, op, arg_ptr, arg_len, out_ptr, out_cap
             HostFn::JsonQuery => "(param i32 i32 i32 i32 i32 i32 i32) (result i32)",
+            // callee_ptr, callee_len, method_ptr, method_len, args_ptr, args_len, out_ptr, out_cap
+            HostFn::ViewContract => "(param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
         }
     }
 }
@@ -652,6 +657,10 @@ struct Backend<'a> {
     callee_buf: u32,
     /// Some send passes arguments: emit `$send_arg_size`/`$send_arg_write`.
     send_args_used: bool,
+    /// Some expression is a `ContractView`: 32-byte contract id buffer and
+    /// an 8-byte result buffer (0 until used).
+    view_callee_buf: u32,
+    view_out_buf: u32,
     access_control: bool,
     /// Buffer for role membership keys.
     role_key_buf: u32,
@@ -693,6 +702,8 @@ impl<'a> Backend<'a> {
             sends_used: false,
             callee_buf: 0,
             send_args_used: false,
+            view_callee_buf: 0,
+            view_out_buf: 0,
             access_control: false,
             role_key_buf: 0,
             account_buf: 0,
@@ -1132,6 +1143,37 @@ impl<'a> Backend<'a> {
                 self.hosts.insert(HostFn::GetCallValue);
                 Ok(())
             }
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => {
+                match returns {
+                    CoreType::UInt { .. } | CoreType::Bool => {}
+                    CoreType::Int { .. } => self.int_used = true,
+                    other => {
+                        return self.error(format!(
+                            "ContractView returning {other:?} is not supported (BaaLS handlers return uint, int or bool)"
+                        ))
+                    }
+                }
+                self.scan_operand(contract)?;
+                for arg in args {
+                    self.scan_operand(arg)?;
+                    self.send_args_used = true;
+                }
+                if self.view_callee_buf == 0 {
+                    self.view_callee_buf = self.alloc_static(32, 8)?;
+                    self.view_out_buf = self.alloc_static(8, 8)?;
+                }
+                self.hosts.insert(HostFn::ViewContract);
+                self.hosts.insert(HostFn::Revert);
+                self.intern_blob(VIEW_FAILED.as_bytes())?;
+                self.intern_blob(&SEND_NO_ARGS)?;
+                self.intern_blob(method.as_bytes())?;
+                Ok(())
+            }
             ExprKind::ChronoQuery { op, inputs } => {
                 if inputs.len() != op.arity() {
                     return self.error(format!(
@@ -1359,7 +1401,7 @@ impl<'a> Backend<'a> {
             self.state_key_ptr,
             self.state_key_len,
         ));
-        if self.sends_used || self.access_control {
+        if self.sends_used || self.access_control || self.view_callee_buf != 0 {
             wat.push_str(HEX_DECODE32_WAT);
         }
         if self.send_args_used {
@@ -1792,40 +1834,110 @@ impl<'a> Backend<'a> {
         } else {
             let route_ptr = self.blob_ptr(send.route.as_bytes());
             let route_len = send.route.len();
-            let args_wat = if send.args.is_empty() {
-                let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
-                let args_len = SEND_NO_ARGS.len();
-                format!("    i32.const {args_ptr}\n    i32.const {args_len}\n")
-            } else {
-                // bincode `Vec<Vec<u8>>` in a fresh buffer: $t0 = start,
-                // $t1 = write position. Each argument carries the bytes the
-                // callee's parameter decoder expects for its type.
-                let addrs = send
-                    .args
-                    .iter()
-                    .map(|arg| self.operand_addr(arg))
-                    .collect::<Result<Vec<_>, _>>()?;
-                out.push_str("    i32.const 8\n");
-                for addr in &addrs {
-                    out.push_str(&format!(
-                        "    i32.const {addr}\n    call $send_arg_size\n    i32.add\n    i32.const 8\n    i32.add\n"
-                    ));
-                }
-                out.push_str(&format!(
-                    "    call $alloc\n    local.tee $t0\n    i64.const {}\n    i64.store\n    local.get $t0\n    i32.const 8\n    i32.add\n    local.set $t1\n",
-                    addrs.len()
-                ));
-                for addr in &addrs {
-                    out.push_str(&format!(
-                        "    i32.const {addr}\n    local.get $t1\n    call $send_arg_write\n    local.set $t1\n"
-                    ));
-                }
-                "    local.get $t0\n    local.get $t1\n    local.get $t0\n    i32.sub\n".to_string()
-            };
+            let args_wat = self.emit_call_args(out, "    ", &send.args)?;
             out.push_str(&format!(
                 "    i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n{args_wat}{amount_wat}    call $call_contract\n    i32.const 0\n    i32.lt_s\n{revert_failed}"
             ));
         }
+        Ok(())
+    }
+
+    /// Writes the bincode `Vec<Vec<u8>>` arguments of a call and returns the
+    /// WAT that pushes their pointer and length. Each argument carries the
+    /// bytes the callee's parameter decoder expects for its type. With
+    /// arguments, the buffer is fresh: $t0 = start, $t1 = write position.
+    fn emit_call_args(
+        &self,
+        out: &mut String,
+        pad: &str,
+        args: &[Operand],
+    ) -> Result<String, String> {
+        if args.is_empty() {
+            let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
+            let args_len = SEND_NO_ARGS.len();
+            return Ok(format!(
+                "{pad}i32.const {args_ptr}\n{pad}i32.const {args_len}\n"
+            ));
+        }
+        let addrs = args
+            .iter()
+            .map(|arg| self.operand_addr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push_str(&format!("{pad}i32.const 8\n"));
+        for addr in &addrs {
+            out.push_str(&format!(
+                "{pad}i32.const {addr}\n{pad}call $send_arg_size\n{pad}i32.add\n{pad}i32.const 8\n{pad}i32.add\n"
+            ));
+        }
+        out.push_str(&format!(
+            "{pad}call $alloc\n{pad}local.tee $t0\n{pad}i64.const {}\n{pad}i64.store\n{pad}local.get $t0\n{pad}i32.const 8\n{pad}i32.add\n{pad}local.set $t1\n",
+            addrs.len()
+        ));
+        for addr in &addrs {
+            out.push_str(&format!(
+                "{pad}i32.const {addr}\n{pad}local.get $t1\n{pad}call $send_arg_write\n{pad}local.set $t1\n"
+            ));
+        }
+        Ok(format!(
+            "{pad}local.get $t0\n{pad}local.get $t1\n{pad}local.get $t0\n{pad}i32.sub\n"
+        ))
+    }
+
+    /// `ContractView`: decodes the 64-hex contract id, calls the method
+    /// read-only through `env.baals_view_contract` and stores its 8-byte
+    /// result (a Canvas handler's return value) typed as `returns`. Any
+    /// failure, a bad id, or a result of the wrong size or bool range
+    /// reverts with `VIEW_FAILED`, like the interpreter.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_contract_view(
+        &self,
+        out: &mut String,
+        pad: &str,
+        dest: u32,
+        contract: &Operand,
+        method: &str,
+        args: &[Operand],
+        returns: &CoreType,
+    ) -> Result<(), String> {
+        let addr = self.operand_addr(contract)?;
+        let callee = self.view_callee_buf;
+        let result = self.view_out_buf;
+        let failed_ptr = self.blob_ptr(VIEW_FAILED.as_bytes());
+        let failed_len = VIEW_FAILED.len();
+        let fail = format!(
+            "{pad}if\n{pad}  i32.const {failed_ptr}\n{pad}  i32.const {failed_len}\n{pad}  call $revert\n{pad}  i64.const 0\n{pad}  return\n{pad}end\n"
+        );
+        out.push_str(&tag_check(pad, addr, TAG_TEXT));
+        out.push_str(&format!(
+            "{pad}i32.const {addr}\n{pad}i32.load\n{pad}i32.const {addr}\n{pad}i32.load offset=4\n{pad}i32.const {callee}\n{pad}call $hex_decode32\n{pad}i32.eqz\n"
+        ));
+        out.push_str(&fail);
+        let args_wat = self.emit_call_args(out, pad, args)?;
+        let method_ptr = self.blob_ptr(method.as_bytes());
+        out.push_str(&format!(
+            "{pad}i32.const {callee}\n{pad}i32.const 32\n{pad}i32.const {method_ptr}\n{pad}i32.const {}\n{args_wat}{pad}i32.const {result}\n{pad}i32.const 8\n{pad}call $view_contract\n{pad}i32.const 8\n{pad}i32.ne\n",
+            method.len()
+        ));
+        out.push_str(&fail);
+        let (tag, high) = match returns {
+            CoreType::Int { .. } => (
+                TAG_INT,
+                format!(
+                    "{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.const 63\n{pad}i64.shr_s\n"
+                ),
+            ),
+            CoreType::Bool => {
+                out.push_str(&format!(
+                    "{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.const 1\n{pad}i64.gt_u\n"
+                ));
+                out.push_str(&fail);
+                (TAG_BOOL, format!("{pad}i64.const 0\n"))
+            }
+            _ => (TAG_UINT, format!("{pad}i64.const 0\n")),
+        };
+        out.push_str(&format!(
+            "{pad}i32.const {dest}\n{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.store\n{pad}i32.const {dest}\n{high}{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {tag}\n{pad}i32.store offset=16\n"
+        ));
         Ok(())
     }
 
@@ -2139,6 +2251,14 @@ impl<'a> Backend<'a> {
             }
             ExprKind::ChronoQuery { op, inputs } => {
                 self.emit_chrono_query(out, &pad, dest, op, inputs)?;
+            }
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => {
+                self.emit_contract_view(out, &pad, dest, contract, method, args, returns)?;
             }
             ExprKind::BlockHeight | ExprKind::Now => {
                 let host = if matches!(expr, ExprKind::Now) {
@@ -4403,8 +4523,9 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::core::{
-        AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CoreContract, CoreType,
-        ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField, ValueId,
+        AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract,
+        CoreType, ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField,
+        ValueId,
     };
     use crate::wasm::WasmRuntime;
     use sha2::{Digest, Sha256};
@@ -4446,6 +4567,301 @@ mod tests {
             value: None,
         });
         contract
+    }
+
+    /// Runs one export of a compiled callee as BaaLS does: bincode args at
+    /// offset 0, output from offset 0. `None` when it reverts or traps.
+    fn run_callee(wasm: &[u8], method: &str, args: &[u8]) -> Option<Vec<u8>> {
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, wasm).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "env",
+                "baals_revert",
+                |mut caller: wasmtime::Caller<'_, bool>, _ptr: i32, _len: i32| {
+                    *caller.data_mut() = true;
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "baals_emit_event",
+                |_: i32, _: i32, _: i32, _: i32| {},
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, false);
+        let instance = linker.instantiate(&mut store, &module).ok()?;
+        let func = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, method)
+            .ok()?;
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        memory.write(&mut store, 0, args).unwrap();
+        let len = func.call(&mut store, (0, args.len() as i32)).ok()?;
+        if *store.data() {
+            return None;
+        }
+        let mut output = vec![0u8; len.max(0) as usize];
+        memory.read(&store, 0, &mut output).unwrap();
+        Some(output)
+    }
+
+    #[derive(Default)]
+    struct ViewHost {
+        /// (callee, method, bincode args) of each view.
+        views: Vec<(Vec<u8>, String, Vec<u8>)>,
+        revert: Option<String>,
+    }
+
+    /// Runs `caller.main`; `env.baals_view_contract` runs `callee` through
+    /// the local runtime and copies its output, as the node does.
+    fn run_view(caller: &CoreContract, callee: &CoreContract) -> (ViewHost, Vec<u8>) {
+        let module = compile_core_contract(caller).unwrap();
+        let validation = crate::validation::validate_wasm_against_profile(
+            &module.wasm_bytes,
+            &crate::validation::baals_wasm_v1_profile(),
+        )
+        .unwrap();
+        assert_eq!(validation.status, "pass", "{:?}", validation.errors);
+        fn read(caller: &mut wasmtime::Caller<'_, ViewHost>, ptr: i32, len: i32) -> Vec<u8> {
+            let memory = caller
+                .get_export("memory")
+                .and_then(|export| export.into_memory())
+                .unwrap();
+            let mut bytes = vec![0u8; len as usize];
+            memory.read(&*caller, ptr as usize, &mut bytes).unwrap();
+            bytes
+        }
+        let engine = wasmtime::Engine::default();
+        let wasm = wasmtime::Module::new(&engine, &module.wasm_bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        let callee_wasm = compile_core_contract(callee).unwrap().wasm_bytes;
+        linker
+            .func_wrap(
+                "env",
+                "baals_view_contract",
+                move |mut caller: wasmtime::Caller<'_, ViewHost>,
+                      callee_ptr: i32,
+                      callee_len: i32,
+                      method_ptr: i32,
+                      method_len: i32,
+                      args_ptr: i32,
+                      args_len: i32,
+                      out_ptr: i32,
+                      out_cap: i32|
+                      -> i32 {
+                    let id = read(&mut caller, callee_ptr, callee_len);
+                    let method =
+                        String::from_utf8(read(&mut caller, method_ptr, method_len)).unwrap();
+                    let args = read(&mut caller, args_ptr, args_len);
+                    caller
+                        .data_mut()
+                        .views
+                        .push((id, method.clone(), args.clone()));
+                    let Some(output) = run_callee(&callee_wasm, &method, &args) else {
+                        return -1;
+                    };
+                    if output.len() > out_cap as usize {
+                        return -2;
+                    }
+                    let memory = caller
+                        .get_export("memory")
+                        .and_then(|export| export.into_memory())
+                        .unwrap();
+                    memory
+                        .write(&mut caller, out_ptr as usize, &output)
+                        .unwrap();
+                    output.len() as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "baals_revert",
+                |mut caller: wasmtime::Caller<'_, ViewHost>, ptr: i32, len: i32| {
+                    let reason = String::from_utf8(read(&mut caller, ptr, len)).unwrap();
+                    caller.data_mut().revert = Some(reason);
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "baals_emit_event",
+                |_: i32, _: i32, _: i32, _: i32| {},
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, ViewHost::default());
+        let instance = linker.instantiate(&mut store, &wasm).unwrap();
+        let main = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "main")
+            .unwrap();
+        let len = main.call(&mut store, (0, 0)).unwrap();
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let mut output = vec![0u8; len.max(0) as usize];
+        memory.read(&store, 0, &mut output).unwrap();
+        (store.into_data(), output)
+    }
+
+    #[test]
+    fn contract_views_return_the_callees_typed_result() {
+        // Oracle.quote(x) returns x + 1; Oracle.negate(x) returns 0 - x;
+        // Oracle.even(x) returns x == 4; Oracle.fail() reverts.
+        let uint = CoreType::UInt { bits: 128 };
+        let quote = Handler {
+            params: vec![Param {
+                name: "x".to_string(),
+                ty: uint.clone(),
+            }],
+            ..named_handler(
+                "quote",
+                vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::CheckedBinOp {
+                            op: BinaryOp::Add,
+                            left: Operand::Param(0),
+                            right: Operand::Lit(Literal::UInt(1)),
+                        },
+                    },
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![Operand::Var(ValueId(0))],
+                    },
+                ],
+            )
+        };
+        let negate = Handler {
+            params: vec![Param {
+                name: "x".to_string(),
+                ty: CoreType::Int { bits: 128 },
+            }],
+            ..named_handler(
+                "negate",
+                vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::CheckedBinOp {
+                            op: BinaryOp::Sub,
+                            left: Operand::Lit(Literal::Int(0)),
+                            right: Operand::Param(0),
+                        },
+                    },
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![Operand::Var(ValueId(0))],
+                    },
+                ],
+            )
+        };
+        let even = Handler {
+            params: vec![Param {
+                name: "x".to_string(),
+                ty: uint.clone(),
+            }],
+            ..named_handler(
+                "even",
+                vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::Compare {
+                            op: CompareOp::Eq,
+                            left: Operand::Param(0),
+                            right: Operand::Lit(Literal::UInt(4)),
+                        },
+                    },
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![Operand::Var(ValueId(0))],
+                    },
+                ],
+            )
+        };
+        let fail = named_handler(
+            "fail",
+            vec![Stmt::Revert {
+                reason: "no".to_string(),
+            }],
+        );
+        let oracle = CoreContract::new("Oracle")
+            .with_handler(quote)
+            .with_handler(negate)
+            .with_handler(even)
+            .with_handler(fail);
+
+        let viewer = |method: &str, args: Vec<Operand>, returns: CoreType| {
+            CoreContract::new("Viewer").with_handler(named_handler(
+                "main",
+                vec![
+                    Stmt::Bind {
+                        result: ValueId(0),
+                        linear: false,
+                        expr: ExprKind::ContractView {
+                            contract: Operand::Lit(Literal::Text(CALLEE_HEX.to_string())),
+                            method: method.to_string(),
+                            args,
+                            returns,
+                        },
+                    },
+                    Stmt::Emit {
+                        event: RESULT_EVENT.to_string(),
+                        data: vec![Operand::Var(ValueId(0))],
+                    },
+                ],
+            ))
+        };
+
+        let (host, output) = run_view(
+            &viewer("quote", vec![Operand::Lit(Literal::UInt(41))], uint.clone()),
+            &oracle,
+        );
+        assert_eq!(host.revert, None);
+        assert_eq!(host.views.len(), 1);
+        assert_eq!(host.views[0].0, hex::decode(CALLEE_HEX).unwrap());
+        assert_eq!(host.views[0].1, "quote");
+        assert_eq!(output, 42u64.to_le_bytes());
+
+        let (host, output) = run_view(
+            &viewer(
+                "negate",
+                vec![Operand::Lit(Literal::Int(5))],
+                CoreType::Int { bits: 128 },
+            ),
+            &oracle,
+        );
+        assert_eq!(host.revert, None);
+        assert_eq!(output, (-5i64).to_le_bytes());
+
+        let (host, output) = run_view(
+            &viewer("even", vec![Operand::Lit(Literal::UInt(4))], CoreType::Bool),
+            &oracle,
+        );
+        assert_eq!(host.revert, None);
+        assert_eq!(output, 1u64.to_le_bytes());
+
+        // A reverting callee, a missing method or a non-bool result for a
+        // bool view revert the caller with VIEW_FAILED.
+        for (method, args, returns) in [
+            ("fail", vec![], uint.clone()),
+            ("missing", vec![], uint.clone()),
+            (
+                "quote",
+                vec![Operand::Lit(Literal::UInt(9))],
+                CoreType::Bool,
+            ),
+        ] {
+            let (host, _) = run_view(&viewer(method, args, returns), &oracle);
+            assert_eq!(host.revert.as_deref(), Some(VIEW_FAILED), "{method}");
+        }
+
+        // Other result types are refused at compile time.
+        let error = compile_core_contract(&viewer("quote", vec![], CoreType::Text)).unwrap_err();
+        assert!(error.contains("ContractView returning"), "{error}");
     }
 
     #[test]
