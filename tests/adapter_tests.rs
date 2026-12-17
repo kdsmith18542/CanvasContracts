@@ -72,13 +72,45 @@ mod adapter_tests {
         let adapter = BaaLSAdapter::new(&config).unwrap();
         let runtime_info = adapter.validate_runtime().unwrap();
         assert_eq!(runtime_info.name, "BaaLS");
-        // In local/mock context, since Node URL is "mock", it should be "healthy" or fallback
-        assert!(runtime_info.status == "healthy" || runtime_info.status == "unreachable");
+        // The in-memory mock talks to no node, so it is never reported healthy.
+        assert_eq!(runtime_info.status, "mock");
 
-        let simulate_res = adapter
+        // Local simulation runs the real sandbox: an empty module is refused.
+        assert!(adapter
             .simulate_contract(&[], serde_json::Value::Null)
+            .is_err());
+
+        // Operations the BaaLS HTTP API lacks fail instead of reporting success.
+        assert!(adapter
+            .query_contract("contract", "balance_of", vec![serde_json::json!("alice")])
+            .is_err());
+        assert!(adapter
+            .subscribe_events(vec!["events".to_string()])
+            .is_err());
+    }
+
+    #[test]
+    fn test_baals_adapter_simulates_compiled_contract() {
+        let mut config = Config::default();
+        config.baals.node_url = "mock".to_string();
+        let adapter = BaaLSAdapter::new(&config).unwrap();
+
+        let graph: canvas_contracts::types::VisualGraph = serde_json::from_str(
+            &std::fs::read_to_string("tests/fixtures/storage_rw.json").unwrap(),
+        )
+        .unwrap();
+        let wasm = canvas_contracts::compiler::Compiler::new(&config)
+            .unwrap()
+            .compile(&graph)
+            .unwrap()
+            .wasm_bytes;
+
+        let result = adapter
+            .simulate_contract(&wasm, serde_json::json!({}))
             .unwrap();
-        assert!(simulate_res["success"].as_bool().unwrap());
+        assert_eq!(result["success"], true);
+        assert_eq!(result["local_simulation"], true);
+        assert!(result["gas_used"].as_u64().unwrap() > 0);
     }
 
     #[test]

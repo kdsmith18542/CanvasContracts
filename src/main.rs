@@ -1,6 +1,6 @@
 //! Canvas Contracts - Main Application Entry Point
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use log::{error, info, warn};
 use std::path::Path;
 
@@ -165,7 +165,7 @@ enum Commands {
         trusted_signers: Option<String>,
     },
 
-    /// Start the visual editor
+    /// Not available in the CLI: prints how to start the desktop editor and exits with an error
     Editor {
         /// Port for the editor server
         #[arg(short, long, default_value = "3000")]
@@ -1066,7 +1066,7 @@ fn main() -> CanvasResult<()> {
             &config_manager,
         )?,
 
-        Some(Commands::Editor { port, host }) => start_editor(*port, host, &config_manager)?,
+        Some(Commands::Editor { port, host }) => start_editor(*port, host)?,
 
         Some(Commands::Info) => show_info()?,
 
@@ -1434,8 +1434,10 @@ fn main() -> CanvasResult<()> {
         },
 
         None => {
-            // Default: start the visual editor
-            start_editor(3000, "localhost", &config_manager)?
+            // No subcommand: show usage rather than pretending to start an
+            // editor server.
+            Cli::command().print_help()?;
+            println!();
         }
     }
 
@@ -3958,22 +3960,16 @@ fn read_private_key_file(path: &str) -> CanvasResult<String> {
     Ok(private_key)
 }
 
-fn start_editor(port: u16, host: &str, config_manager: &ConfigManager) -> CanvasResult<()> {
-    info!("Starting visual editor on {}:{}", host, port);
-
-    // This would start the web-based editor
-    // For now, we'll just print a message
-    info!("Visual editor would start here");
-    info!("Please implement the editor frontend");
-    info!("Config: {:?}", config_manager.config().app);
-
-    // In a real implementation, this would:
-    // 1. Start a web server
-    // 2. Serve the React frontend
-    // 3. Handle WebSocket connections for real-time updates
-    // 4. Provide API endpoints for compilation and simulation
-
-    Ok(())
+/// The CLI has no editor server: the visual editor is the Tauri desktop app in
+/// `frontend/`. Refuse instead of reporting success for a server that never
+/// starts.
+fn start_editor(port: u16, host: &str) -> CanvasResult<()> {
+    Err(CanvasError::Config(format!(
+        "`canvas-contracts editor` cannot serve the editor on {}:{}: the CLI has no \
+         editor server. Run the desktop app instead: `cd frontend && npm install && \
+         npm run tauri dev` (or `npm run dev` for browser-only UI work).",
+        host, port
+    )))
 }
 
 fn show_info() -> CanvasResult<()> {

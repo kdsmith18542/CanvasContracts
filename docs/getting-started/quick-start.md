@@ -73,8 +73,8 @@ Use the **Registry** toolbar button to reach the Projects/Templates/Node Packs
 pages. For browser-only UI development run `npm run dev` in `frontend/` (Tauri
 commands such as deploy/compile will not be available there).
 
-> `canvas-contracts editor` is currently a placeholder that only logs a message;
-> use the frontend dev/Tauri commands above.
+> The CLI has no editor server: `canvas-contracts editor` exits with an error
+> that points to the frontend dev/Tauri commands above.
 
 ## Your First Contract
 

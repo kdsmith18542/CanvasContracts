@@ -3,6 +3,7 @@
 use crate::baals::{create_client, BaalsClient, DeploymentResult, TransactionResult};
 use crate::config::Config;
 use crate::error::{CanvasError, CanvasResult};
+use crate::wasm::WasmRuntime;
 
 /// Information about the connected ledger runtime
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -49,20 +50,40 @@ pub trait LedgerAdapter: Send + Sync {
 }
 
 /// BaaLS blockchain adapter
+///
+/// Deploy, call and state queries go to the BaaLS node; `simulate_contract`
+/// runs locally in the sandboxed `baals-wasm-v1` runtime. Operations the BaaLS
+/// HTTP API does not offer (read-only view calls, event subscriptions) return
+/// errors rather than reporting success.
 pub struct BaaLSAdapter {
     client: Box<dyn BaalsClient>,
+    runtime: WasmRuntime,
+    gas_limit: u64,
 }
 
 impl BaaLSAdapter {
     /// Create a new BaaLS blockchain adapter
     pub fn new(config: &Config) -> CanvasResult<Self> {
         let client = create_client(config)?;
-        Ok(Self { client })
+        let runtime = WasmRuntime::new(config)?;
+        Ok(Self {
+            client,
+            runtime,
+            gas_limit: config.compiler.max_gas_limit,
+        })
     }
 }
 
 impl LedgerAdapter for BaaLSAdapter {
     fn validate_runtime(&self) -> CanvasResult<RuntimeInfo> {
+        if self.client.is_mock() {
+            // The in-memory mock talks to no node; never report it as healthy.
+            return Ok(RuntimeInfo {
+                name: "BaaLS".to_string(),
+                version: "0.1.0".to_string(),
+                status: "mock".to_string(),
+            });
+        }
         match self.client.get_block_info(0) {
             Ok(_) => Ok(RuntimeInfo {
                 name: "BaaLS".to_string(),
@@ -79,13 +100,18 @@ impl LedgerAdapter for BaaLSAdapter {
 
     fn simulate_contract(
         &self,
-        _wasm: &[u8],
-        _input: serde_json::Value,
+        wasm: &[u8],
+        input: serde_json::Value,
     ) -> CanvasResult<serde_json::Value> {
+        // Validates the module against the BaaLS profile and runs `main` under
+        // fuel metering; invalid modules, traps and reverts are errors.
+        let result = self.runtime.simulate(wasm, input, self.gas_limit)?;
         Ok(serde_json::json!({
             "success": true,
-            "gas_used": 1000,
-            "output": {}
+            "gas_used": result.gas_used,
+            "output": result.output,
+            "events": result.events,
+            "local_simulation": true,
         }))
     }
 
@@ -112,15 +138,29 @@ impl LedgerAdapter for BaaLSAdapter {
     fn query_contract(
         &self,
         contract_address: &str,
-        _function_name: &str,
-        _arguments: Vec<serde_json::Value>,
+        function_name: &str,
+        arguments: Vec<serde_json::Value>,
     ) -> CanvasResult<serde_json::Value> {
+        // The BaaLS HTTP API only exposes whole-contract state; it has no
+        // read-only view call. Refuse a named query instead of answering it
+        // with unrelated storage.
+        if !function_name.is_empty() || !arguments.is_empty() {
+            return Err(CanvasError::Baals(format!(
+                "read-only view call '{}' is not supported by the BaaLS HTTP API; \
+                 pass an empty function name and no arguments to read the full contract storage",
+                function_name
+            )));
+        }
         let state = self.client.get_contract_state(contract_address)?;
-        Ok(serde_json::to_value(state.storage).unwrap_or(serde_json::json!({})))
+        Ok(serde_json::to_value(state.storage)?)
     }
 
-    fn subscribe_events(&self, _channels: Vec<String>) -> CanvasResult<()> {
-        Ok(())
+    fn subscribe_events(&self, channels: Vec<String>) -> CanvasResult<()> {
+        Err(CanvasError::Baals(format!(
+            "event subscriptions are not implemented for BaaLS (requested channels: {}); \
+             the node's WebSocket event stream is not wired yet",
+            channels.join(", ")
+        )))
     }
 }
 

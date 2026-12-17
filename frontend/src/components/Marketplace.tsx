@@ -58,7 +58,9 @@ export const Marketplace: React.FC = () => {
 
     const [showFilters, setShowFilters] = useState(false)
 
-    // Mock data for demonstration
+    // Built-in sample listings: no marketplace backend is wired. The header
+    // banner labels them as SAMPLE DATA so they are never mistaken for real,
+    // verified packages.
     useEffect(() => {
         const mockItems: MarketplaceItem[] = [
             {
@@ -204,6 +206,9 @@ export const Marketplace: React.FC = () => {
         try {
             if (item.downloadUrl) {
                 const response = await fetch(item.downloadUrl)
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status} from ${item.downloadUrl}`)
+                }
                 const blob = await response.blob()
                 const url = URL.createObjectURL(blob)
                 const link = document.createElement('a')
@@ -303,6 +308,15 @@ export const Marketplace: React.FC = () => {
                             <List className="w-5 h-5" />
                         </button>
                     </div>
+                </div>
+
+                <div
+                    role="status"
+                    className="mb-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+                >
+                    <span className="font-semibold">SAMPLE DATA.</span> No marketplace backend is
+                    connected: these listings, ratings and download counts are built-in examples,
+                    not published or verified packages.
                 </div>
 
                 {/* Search and Filters */}
