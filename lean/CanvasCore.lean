@@ -6,3 +6,4 @@ import CanvasCore.Differential
 import CanvasCore.Examples
 import CanvasCore.Proofs
 import CanvasCore.Conservation
+import CanvasCore.ConservationHandler

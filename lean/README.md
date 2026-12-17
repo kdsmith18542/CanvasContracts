@@ -27,6 +27,16 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   storage-map put/take delta lemmas, linear-value consumption/removal lemmas,
   and an executable `HandlerAssetClean` static check for tracked linear asset
   flows (send arguments included).
+- `CanvasCore/ConservationHandler.lean` — the whole-handler asset
+  conservation theorem. `handler_conserves_assets` and
+  `runHandlerBody_conserves_assets`: a handler accepted by
+  `handlerAssetCheck`, run from storage with unique keys per map in a contract
+  with unique storage field names, ends with, for every asset,
+  storage + queued send amounts + burned = starting storage + minted, where
+  minted/burned are the `assetMint`/`assetBurn` records of that run. Built
+  from per-expression (`evalExpr_exprOk`), per-statement (`execStmt_ok`),
+  body (`execStatements_ok`) and send (`execSends_ok`) steps; no `sorry`,
+  only Lean's standard axioms.
 - `CanvasCore/Examples.lean` — the design document's `Token` and `Escrow`
   contracts as CoreIR values; `#guard` checks run the scenarios at compile
   time (mint/transfer conservation, insufficient balance, role checks, actor

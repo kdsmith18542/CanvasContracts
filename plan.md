@@ -3573,6 +3573,21 @@ still open), the rest of the language core and items 8–10.
       agree across GraphExecutor, the interpreter and compiled WASM, and the
       Lean checker accepts them.
 
+126. **Roles, mint/burn, send arguments and asset conservation** - done (2026-12-17):
+    - CoreIR WASM: `by role`/`by actor` guards with a deployer-admin `init`
+      and admin-only `grant_role`/`revoke_role`; capability-gated
+      `AssetMint`/`AssetBurn`; typed send arguments encoded as the callee's
+      handler parameters. The BaaLS deploy client always sends an init
+      payload for modules that export `init`. Live baalsd test covers admin,
+      grants, mint and revoke.
+    - Send arguments across CCL, EVM and Lean (`a6a415d`).
+    - Lean `CanvasCore/ConservationHandler.lean` proves whole-handler asset
+      conservation (`handler_conserves_assets`,
+      `runHandlerBody_conserves_assets`) for `handlerAssetCheck`-clean
+      handlers. Still outside the theorem by design: `if` statements, asset
+      created through `StorageGet` of an asset map, raw-amount asset sends and
+      `payment` deposits (the asset check refuses them).
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.
