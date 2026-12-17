@@ -3708,6 +3708,13 @@ fn deploy_contract(
 
     if let Some(manifest_path) = manifest_path {
         let mut contract_manifest = ContractManifest::read_from_path(&manifest_path)?;
+        // Record where the contract actually went, not the build-time label.
+        contract_manifest.deployment.network = config_manager
+            .config()
+            .baals
+            .node_url
+            .trim_end_matches('/')
+            .to_string();
         contract_manifest.deployment.contract_id = Some(deployment_result.contract_address.clone());
         contract_manifest.deployment.transaction_hash =
             Some(deployment_result.transaction_hash.clone()).filter(|h| !h.is_empty());

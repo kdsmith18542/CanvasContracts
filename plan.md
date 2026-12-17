@@ -94,9 +94,8 @@ inline `role="alert"` message.
 
 Phase 1 ("Finish the base", gate: DormancyOracle deploys to a local BaaLS node)
 of the [CanvasContracts plan](docs/plan/CANVASCONTRACTS_PLAN.md) is complete:
-items 1–5 below are done. Phase 2 has started with item 7; remaining next steps
-are item 6 (local deploy/invoke smoke done; live testnet deploy/archive receipt
-still open), the rest of the language core and items 8–10.
+items 1–6 below are done. Phase 2 has started with item 7; remaining next steps
+are the rest of the language core and items 8–10.
 
 1. ✅ **DormancyOracle on BaaLS** — `VerifySignature` lowers to
    `env.baals_verify_signature` through an in-module helper that unpacks byte
@@ -121,13 +120,24 @@ still open), the rest of the language core and items 8–10.
    (plus `devCsp` for Vite HMR) is set. Keys never enter frontend state.
 5. ✅ **ChronoNode API key support** — `archive submit` sends `X-API-Key` from
    `CHRONONODE_API_KEY` when set; mock-server tests cover both cases.
-6. **Live BaaLS deploy test** — passes against a real `baalsd`
+6. ✅ **Live BaaLS deploy test** — passes against a real `baalsd`
    (`tests/baals_local_node.rs`): deploy, a signed contract-call transaction
    whose storage write persists and is read back by a view call, a
    contract-to-contract send, and a WebSocket block event (see item 122).
-   Recording a signed testnet
-   deploy/archive receipt against `baals.resurge.cc`/`chrono.resurge.cc` remains
-   open (needs operator deploy key/API key).
+   ✅ Signed testnet deploy receipt recorded (2026-12-17): DormancyOracle,
+   signed Ed25519 + ML-DSA-65 and deployed with `--trusted-signers` to
+   `https://baals.resurge.cc` as contract
+   `bbf57da0388ce7180d85957c2d48913c0d0ef533f1573fa08622b8e7fbad861c`, tx
+   `e7e70757…db55`, block 2; the on-chain WASM hash matches the manifest's
+   `wasm_hash` (`sha256:a728b8d9…1fdf`). The manifest and public trust list are
+   in `docs/receipts/testnet/2026-12-17-dormancy-oracle/`. The deploy key was
+   a fresh key funded on the node by its operator key, which never left the
+   server. The packed bundle (`sha256:ffa4d911…b97f`) was archived to
+   `https://chrono.resurge.cc` with `archive submit` and the node's API key
+   (read into the process environment only); the manifest's `archive` section
+   records pointer `local_fs:ffa4d911…`, the public `GET /v1/artifacts/<hash>`
+   resolves it, and the stored file hashes to the bundle. `checkpoint_id` is
+   still null: the archive is not yet anchored in a ChronoNode checkpoint.
 7. 🚧 **Language core kickoff (Phase 2)** — CoreIR v1 landed in `src/core/`
    (see [`docs/reference/core-ir.md`](docs/reference/core-ir.md)): typed
    contract/handler model in A-normal form, deterministic CBOR (RFC 8949 core
@@ -3615,6 +3625,15 @@ still open), the rest of the language core and items 8–10.
       `dormancy_oracle` were regenerated for this intentional change.
     - Limit: synchronous calls that change the callee's state remain
       unsupported by design (sends run after the body).
+
+128. **Testnet deploy receipt; config overrides** - done (2026-12-17):
+    - `CANVAS_*` environment variables (such as `CANVAS_BAALS_NODE_URL`) were
+      only read when no `config.toml` existed, so with a config file a deploy
+      silently went to the file's node. They now override the file on every
+      load and are never written back into it.
+    - `deploy --manifest` records the node URL it used as
+      `deployment.network` instead of the build-time `baals-local` label.
+    - First signed testnet deploy and archive receipts recorded (see item 6).
 
 ## Working Agreements
 

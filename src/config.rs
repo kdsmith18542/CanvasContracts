@@ -236,8 +236,14 @@ impl Config {
     /// Load configuration from environment variables
     pub fn from_env() -> CanvasResult<Self> {
         let mut config = Config::default();
+        config.apply_env_overrides();
+        Ok(config)
+    }
 
-        // Override with environment variables
+    /// Applies the `CANVAS_*` environment overrides (node URLs, auth token,
+    /// log level, compiler limits) on top of this configuration.
+    pub fn apply_env_overrides(&mut self) {
+        let config = self;
         if let Ok(log_level) = std::env::var("CANVAS_LOG_LEVEL") {
             config.app.log_level = log_level;
         }
@@ -269,8 +275,6 @@ impl Config {
                 config.compiler.max_gas_limit = limit;
             }
         }
-
-        Ok(config)
     }
 
     /// Get configuration value by key path
@@ -469,13 +473,16 @@ pub struct ConfigManager {
 impl ConfigManager {
     /// Create a new configuration manager
     pub fn new(config_path: PathBuf) -> CanvasResult<Self> {
-        let config = if config_path.exists() {
+        // Environment variables override the file but are never written
+        // back into it.
+        let mut config = if config_path.exists() {
             Config::from_file(&config_path)?
         } else {
-            let config = Config::from_env()?;
+            let config = Config::default();
             config.save_to_file(&config_path)?;
             config
         };
+        config.apply_env_overrides();
 
         config.validate()?;
 
@@ -498,6 +505,7 @@ impl ConfigManager {
     /// Reload configuration from file
     pub fn reload(&mut self) -> CanvasResult<()> {
         self.config = Config::from_file(&self.config_path)?;
+        self.config.apply_env_overrides();
         self.config.validate()?;
         Ok(())
     }
@@ -522,6 +530,22 @@ impl ConfigManager {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn env_overrides_apply_over_an_existing_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::default().save_to_file(&path).unwrap();
+        // The only test in this crate that sets this variable.
+        std::env::set_var("CANVAS_BAALS_NODE_URL", "https://node.example");
+        let manager = ConfigManager::new(path.clone());
+        std::env::remove_var("CANVAS_BAALS_NODE_URL");
+        let manager = manager.unwrap();
+        assert_eq!(manager.config().baals.node_url, "https://node.example");
+        // The override is not written into the file.
+        let saved = Config::from_file(&path).unwrap();
+        assert_eq!(saved.baals.node_url, "http://localhost:18080");
+    }
 
     #[test]
     fn test_config_default() {

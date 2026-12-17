@@ -133,7 +133,11 @@ The deploy goes to `baals.node_url` (default `http://localhost:18080`, override
 with `CANVAS_BAALS_NODE_URL`; live testnet: `https://baals.resurge.cc`). The in-memory mock is used only when
 `baals.node_url = "mock"` or `development.mock_baals = true`; a mock deploy
 says so and never writes a receipt into the manifest. Node errors (non-2xx
-responses, a missing contract id) fail the command.
+responses, a missing contract id) fail the command. A real deploy writes the
+receipt into the manifest's `deployment` section: `network` is the node URL
+the contract went to, plus `contract_id`, `transaction_hash` and
+`block_height`. `CANVAS_*` environment variables override `config.toml` for
+the run and are never written into it.
 
 **Example:**
 ```bash

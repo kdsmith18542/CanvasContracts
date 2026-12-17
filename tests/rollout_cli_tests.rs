@@ -528,6 +528,72 @@ fn serve_held_first_deploy(
 }
 
 #[test]
+fn deploy_records_the_node_it_used_even_with_a_config_file() {
+    let contract_id = "7".repeat(64);
+    let (node_url, server) = serve_mock_deploys(vec![contract_id.clone()]);
+    let temp = tempfile::tempdir().unwrap();
+    // An existing config file pointing elsewhere: the environment wins.
+    let config = temp.path().join("config.toml");
+    let mut file = canvas_contracts::config::Config::default();
+    file.baals.node_url = "http://127.0.0.1:1".to_string();
+    file.save_to_file(&config).unwrap();
+
+    let out = temp.path().join("bundle");
+    let build = run_cli(
+        temp.path(),
+        &config,
+        &[
+            "artifact",
+            "build",
+            "--input",
+            fixture_path("storage_rw.json").to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert_success(&build, "artifact build");
+    let manifest = out.join("canvas.contract.json");
+    let key = temp.path().join("deployer.key");
+    std::fs::write(&key, TEST_PRIVATE_KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let deploy = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
+        .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", format!("{node_url}/"))
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "deploy",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--key",
+            key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&deploy, "deploy --manifest");
+    server.join().unwrap();
+
+    let receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(receipt["deployment"]["network"], node_url);
+    assert_eq!(receipt["deployment"]["contract_id"], contract_id);
+    assert_eq!(
+        receipt["deployment"]["transaction_hash"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    // The override was not written into the config file.
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(!saved.contains(&node_url), "{saved}");
+}
+
+#[test]
 fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     let first_id = "1".repeat(64);
     let second_id = "2".repeat(64);
@@ -570,6 +636,7 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
 
     let deploy_blue = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
         .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
         .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
         .arg("--config")
         .arg(&config)
@@ -631,6 +698,7 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
 
     let deploy_green = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
         .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
         .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
         .arg("--config")
         .arg(&config)
@@ -797,6 +865,7 @@ fn rollout_cli_serializes_concurrent_deploys_and_preserves_both_receipts() {
 
     let blue = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
         .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
         .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
         .arg("--config")
         .arg(&config)
@@ -830,6 +899,7 @@ fn rollout_cli_serializes_concurrent_deploys_and_preserves_both_receipts() {
 
     let mut green = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
         .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", &node_url)
         .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
         .arg("--config")
         .arg(&config)
@@ -940,6 +1010,7 @@ fn rollout_cli_refuses_mock_deploy_and_leaves_the_state_file_unchanged() {
 
     let deploy = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
         .current_dir(temp.path())
+        .env("CANVAS_BAALS_NODE_URL", "mock")
         .env(DEPLOY_KEY_ENV, TEST_PRIVATE_KEY)
         .arg("--config")
         .arg(&config)
