@@ -2,9 +2,10 @@
 
 Welcome to the Canvas Contracts documentation!
 
-> **Current release state (2026-12-14):** Core graph/runtime/compiler pipeline,
+> **Current release state (2026-12-15):** Core graph/runtime/compiler pipeline,
 > verifiable artifact generation + hybrid signing, WIT tooling, node-pack
-> registry, ChronoNode archive submission, and BaaLS deployment are active. See
+> registry, ChronoNode archive submission, ChronoNode API/proof verification,
+> real Resurgence node simulation, and BaaLS deployment are active. See
 > [plan.md](../plan.md) for milestone tracking.
 
 ## Table of Contents
@@ -23,6 +24,7 @@ Welcome to the Canvas Contracts documentation!
 - [CLI Commands](reference/cli.md) — Available `canvas-contracts` commands
 - [Node Packs](reference/node-packs.md) — Node-pack manifests, registry validation and lock files
 - [Ecosystem Endpoints & Live Testnet](reference/ecosystem-endpoints.md) — `resurge.cc`, `baals.resurge.cc`, `chrono.resurge.cc`, local defaults
+- [ChronoNode Proofs & Dormancy Evidence](reference/chrononode-proofs.md) — proof envelopes, Merkle verification, DormancyProof signing, SP1 public values
 
 ### Development
 - [API Reference](api/README.md) — Library API documentation
@@ -52,7 +54,7 @@ Canvas Contracts is a visual smart contract development platform. Users compose 
 | Artifact signing | ✅ Hybrid Ed25519 + ML-DSA-65 manifests with `--trusted-signers` |
 | Frontend | ✅ Toolbar, undo/redo, save/load, deploy, Monitor dashboard (deployment plan, measured compile profile, staged rollout controls, contract-state refresh) |
 | Debugger | ✅ Breakpoints, step-through (library + desktop panel) |
-| Dormancy Oracle | ✅ Template lowers end to end through CoreIR (constant `DecodeProof`, `VerifySignature`, dynamic `If`), builds and migrates; runtime proof JSON and network Resurgence/ChronoNode nodes still need BaaLS host functions |
+| Dormancy Oracle | ✅ Template lowers end to end through CoreIR (constant `DecodeProof`, `VerifySignature`, dynamic `If`), builds, migrates to CCL and deploys to a local BaaLS node; local Resurgence nodes lower/build; ChronoNode/network Resurgence simulation is client-backed/input-driven with local block-proof/DormancyProof/SP1 verification; runtime proof JSON and network/external nodes still need BaaLS host functions |
 | AI assistant | ✅ Library module with tests, serialized `PatternAnalysis`, and Tauri `analyze_patterns` wired to the desktop AI panel (opt-in advisory pre-audit, outside the signed safety report) |
 | Deployment (rollouts, plans, monitoring) | ⚠️ CLI `deployment plan`/`monitor profile` and desktop Monitor dashboard are wired; real `RolloutManager`/`BaalsRolloutBackend` supports staged blue-green/canary BaaLS deployments with real receipts and mock refusal, exposed through persistent CLI `deployment rollout ...` state files, Tauri rollout commands/TS wrappers and Monitor panel **Staged Rollouts** controls (canary split is routing metadata; legacy managers remain in-memory and no generic cloud/IaC apply backend exists) |
 

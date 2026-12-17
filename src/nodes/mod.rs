@@ -20,6 +20,9 @@ pub struct NodeContext {
     pub execution_context: ExecutionContext,
     pub inputs: std::collections::HashMap<PortId, serde_json::Value>,
     pub outputs: std::collections::HashMap<PortId, serde_json::Value>,
+    /// Optional ChronoNode client supplied by the executor for graph nodes
+    /// that query historical blocks, checkpoints or proofs.
+    pub chrononode_client: Option<std::sync::Arc<dyn crate::adapter::ChronoNodeClient>>,
 }
 
 impl NodeContext {
@@ -28,11 +31,17 @@ impl NodeContext {
             execution_context,
             inputs: std::collections::HashMap::new(),
             outputs: std::collections::HashMap::new(),
+            chrononode_client: None,
         }
     }
 
     pub fn get_input(&self, port_id: &PortId) -> Option<&serde_json::Value> {
         self.inputs.get(port_id)
+    }
+
+    /// Returns the configured ChronoNode client, if any.
+    pub fn chrononode_client(&self) -> Option<&dyn crate::adapter::ChronoNodeClient> {
+        self.chrononode_client.as_deref()
     }
 
     pub fn set_output(&mut self, port_id: PortId, value: serde_json::Value) {

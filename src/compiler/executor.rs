@@ -12,12 +12,26 @@ use std::collections::HashMap;
 /// Executor for visual graphs
 pub struct GraphExecutor {
     registry: NodeRegistry,
+    chrononode_client: Option<std::sync::Arc<dyn crate::adapter::ChronoNodeClient>>,
 }
 
 impl GraphExecutor {
     /// Create a new graph executor with a node registry
     pub fn new(registry: NodeRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            chrononode_client: None,
+        }
+    }
+
+    /// Attach a ChronoNode client used by ChronoNode graph nodes
+    /// (`FetchChronoBlock`, `FetchCheckpoint`).
+    pub fn with_chrononode_client(
+        mut self,
+        client: std::sync::Arc<dyn crate::adapter::ChronoNodeClient>,
+    ) -> Self {
+        self.chrononode_client = Some(client);
+        self
     }
 
     /// Execute a visual graph end-to-end
@@ -44,6 +58,7 @@ impl GraphExecutor {
             })?;
 
             let mut node_ctx = NodeContext::new(context.clone());
+            node_ctx.chrononode_client = self.chrononode_client.clone();
 
             // Map inputs from previous node outputs via connections
             let mut has_flow_inputs = false;

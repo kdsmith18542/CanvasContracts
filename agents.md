@@ -13,7 +13,8 @@ src/
   types.rs              VisualGraph, VisualNode, Connection, ExecutionContext, ABI types
   compiler/             graph_ir -> ast -> validator -> wasm_gen (baals-wasm-v1) + executor
   nodes/                39 built-in NodeDefinitions + implementations, custom node registry
-  proof.rs              shared DormancyProof JSON parser (DecodeProof node + compiler)
+  proof.rs              DormancyProof JSON parser (DecodeProof), full ChronoNode
+                        DormancyProof/block-proof verification, SP1 public values
   release.rs            canvas.release.v1 signed release manifests + verify/trust
   fuzz.rs               cargo-fuzz target bodies (smoke-tested by cargo test)
   node_packs/           canvas.nodepack.v1 manifests, registry validation, lock resolver
@@ -176,11 +177,31 @@ signatures never satisfy `--trusted-signers`.
   `--chrononode-url` > `CANVAS_CHRONONODE_URL` > `[chrononode] api_url`
   (`resolve_archive_chrononode_url`), erroring when absent and rejecting
   `"mock"`; it never falls back to `baals.node_url`. The library
-  `ChronoNodeClient` takes an explicit API key for `get_dormancy_proof`;
-  `HttpChronoNodeClient` reports non-2xx responses as errors and posts
-  `/v1/proofs/verify` as `{ "proof_json": <proof> }`. `create_chrononode_client`
-  uses `[chrononode] api_url` / `CANVAS_CHRONONODE_URL` when set, falling back
-  to `baals.node_url` for legacy configs; `"mock"` is explicit.
+  `ChronoNodeClient` takes an explicit API key for protected calls
+  (`get_dormancy_proof`, `submit_attestation`, `get_sp1_proof`,
+  `verify_sp1_proof`); `HttpChronoNodeClient` reports non-2xx errors,
+  URL-encodes path/query segments, unwraps `{ "proof": ... }` envelopes, and
+  covers chains, blocks by hash, checkpoint anchors, attestations, SP1 proofs/
+  verification and dormancy/evidence endpoints (`list_attestations` needs
+  `chain_id`).
+  `create_chrononode_client` uses `[chrononode] api_url` /
+  `CANVAS_CHRONONODE_URL` when set, falling back to `baals.node_url` for legacy
+  configs; `"mock"` is explicit.
+- **ChronoNode/Resurgence graph nodes**: fetch nodes (`FetchChronoBlock`,
+  `FetchCheckpoint`) require a ChronoNode client (`GraphExecutor::
+  with_chrononode_client`; CLI `simulate --graph` attaches one for an explicit
+  non-mock URL) and fail closed otherwise. `VerifyChronoProof`/
+  `VerifyArchiveRange` verify proofs locally with `proof.rs` (leaf hash, Merkle
+  path, optional checkpoint ed25519 signature over the root; `data` must match
+  the block hash). Network/external Resurgence nodes are input-driven (missing
+  inputs/invalid ranges error); local Resurgence nodes keep CoreIR-compatible
+  defaults (80/70/60 with fixed 4/3/3; default `raw_score` 50; token `0x0`,
+  empty `DormancyOracleResult`).
+- **BaaLS env host parity**: the local `WasmRuntime` links
+  `env.baals_get_input_data` (CLI `--input`: strings as UTF-8, other JSON as
+  compact JSON, `null` as empty), `env.baals_memory_grow`, and fail-closed
+  `env.baals_call_contract`/`env.baals_read_call_result` stubs alongside the
+  storage/context/signature/hash/event/revert host functions.
 - **BaaLS HTTP client**: `get_contract_state`, `read_storage`,
   `get_transaction_status` and `get_block_info` all go through
   `read_json_response` (non-2xx becomes `CanvasError::Baals` with the node's
@@ -700,11 +721,9 @@ signatures never satisfy `--trusted-signers`.
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
   sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
-  Live WebView2 CDP smoke test: generated `CanvasMyContract` (509 bytes),
-  prefilled `Downloads/CanvasMyContract.evm`, packaged 4 files, auto-verified
-  "7 checks passed | graph input" with CoreIR hash; after appending 36 bytes to
-  `contract.sol`, Verify manifest showed `contract.sol size mismatch: manifest
-  509 != actual 545` and removed the verified card; test folder cleaned.
+  Live CDP runs verified packaging/tamper (509 B source; 7 checks), build/verify
+  (8 files, solc 0.8.30, 10 checks; ABI size tamper) and the local dry-run
+  below; each surfaced its expected error and cleaned the Downloads folder.
   Desktop bytecode build/verification: Tauri `evm_build_graph` (shared helper +
   `build_evm_artifact` + `EvmSolcCompiler::resolve(None)`; returns manifest/
   files, same 8 files as CLI), `evm_verify_build_command` (`verify_evm_build`
@@ -717,17 +736,13 @@ signatures never satisfy `--trusted-signers`.
   **Verify build**, role=alert errors and graph reset. Requires local Node +
   frontend `node_modules` pinned solc 0.8.30/OZ; not bundled into distributed
   desktop; no deployment. Tauri build test (skips if Node/solc unavailable)
-  covers build→verify round-trip and ABI tamper rejection. Second live CDP run:
-  prefilled `Downloads/CanvasMyContract.build`, built 8 files (129 B ABI, 132 B
-  creation, 106 B runtime), solc 0.8.30, verified 10 checks; appended 1 byte
-  to `contract.abi.json`, Verify build showed size mismatch 129 vs 130 and
-  removed the verified card; folder cleaned.
+  covers build→verify round-trip and ABI tamper rejection.
   Desktop deployment dry-run: Tauri `evm_plan_command(manifest, deployer?)`
   calls `plan_evm_deployment`; panel optional **Deployer address** +
   **Dry-run local deployment** shows dry-run-only/local address/gas/
   runtime-match/`broadcast: false`; invalid deployer alert clears result.
-  Tauri tests 6 add plan default/custom/invalid deployer + parity; third live
-  CDP run showed 21,273 gas, 106 B runtime match and invalid-deployer alert.
+  Tauri tests 6 add plan default/custom/invalid deployer + parity; live CDP
+  run showed 21,273 gas, 106 B runtime match and invalid-deployer alert.
   No signing/broadcast/receipt.
   Local deployment dry-run: `evm plan --manifest <build>/canvas.evm-build.json
   [--deployer <ADDR>] [--solc-script FILE] [--harness-script FILE] [--json]`
@@ -766,17 +781,11 @@ signatures never satisfy `--trusted-signers`.
   dispatch to an auxiliary `notify()` target (selector, nested events, EOA
   recipient, CoreIR send parity). See `docs/reference/evm-backend.md` for the
   detailed scenario inventory.
-  The harness decodes ABI bool words properly, sign-extends negative int128
-  arguments to 256-bit ABI words, accepts an optional `block` request header
-  built with `@ethereumjs/block`, loads recursive OpenZeppelin imports, supports
-  bytes32 ABI args, indexed event topics and uint8 unit words (`"0"`), accepts
-  per-call `value` with funded callers, hashes string/bytes mapping slot keys
-  as raw key bytes plus slot (fixed from double-hash), and returns optional
-  `balanceReads`/`balances` plus `contractBalance`, deploys one optional
-  `auxSource` contract from a separate funded account with `$aux` placeholders
-  in args/balanceReads (`auxDeployed`) and merged ABI for nested callback
-  events, and is a test oracle only. It also accepts prebuilt `bytecode`+`abi`
-  instead of `source` and reports additive `deployGasUsed`/`deployedCode`.
+  The test-only harness handles ABI bool/int128/bytes32/unit words and indexed
+  topics, optional block headers, recursive OZ imports, per-call value, raw
+  string/bytes map slots, `balanceReads`/`balances`/`contractBalance`, optional
+  `auxSource` (`$aux`, `auxDeployed`), prebuilt `bytecode`+`abi`, and additive
+  `deployGasUsed`/`deployedCode`.
   `tests/evm_cli_tests.rs` (9 tests) covers `evm compile` graph/CCL reports and
   refusal, `evm package` graph+CCL artifact manifests/reports and verification,
   non-empty output refusal, tamper rejection for source, `core.json`,
@@ -851,7 +860,9 @@ PowerShell (`System.Drawing`). The Registry is reachable from the editor's
 
 - ChronoNode nodes, network/external Resurgence nodes and dynamic `DecodeProof`
   inputs still lack BaaLS host functions, so graphs using them are
-  simulation-only. Local Resurgence nodes (`CalculateDormancyScore`,
+  simulation-only. ChronoNode fetch/verify and Resurgence simulation nodes are
+  client-backed/input-driven and verify block/dormancy proofs locally via
+  `src/proof.rs`; local Resurgence nodes (`CalculateDormancyScore`,
   constant/default `NormalizeDeadCoinRisk`, `EmitDormancyOracleResult`) lower
   and build through the CoreIR back end; connected/dynamic `raw_score` is
   refused.

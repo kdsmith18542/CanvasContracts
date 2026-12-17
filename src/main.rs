@@ -3112,7 +3112,7 @@ fn simulate_graph(
     graph_path: &str,
     _input: Option<&str>,
     gas_limit: u64,
-    _config_manager: &ConfigManager,
+    config_manager: &ConfigManager,
 ) -> CanvasResult<()> {
     info!("Simulating graph: {}", graph_path);
 
@@ -3127,8 +3127,22 @@ fn simulate_graph(
         registry.register_node(def);
     }
 
-    // Create executor and execution context
-    let executor = GraphExecutor::new(registry);
+    // Create executor and execution context. Attach a ChronoNode client when
+    // an explicit non-mock endpoint is configured so ChronoNode fetch nodes
+    // query real history instead of failing closed.
+    let config = config_manager.config();
+    let mut executor = GraphExecutor::new(registry);
+    if let Some(url) = config
+        .chrononode
+        .api_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && !url.eq_ignore_ascii_case("mock"))
+    {
+        executor = executor.with_chrononode_client(std::sync::Arc::new(
+            canvas_contracts::adapter::HttpChronoNodeClient::new(url.to_string()),
+        ));
+    }
     let context = ExecutionContext::new(gas_limit);
 
     // Execute the graph
