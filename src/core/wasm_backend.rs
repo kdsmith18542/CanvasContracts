@@ -78,7 +78,6 @@ use super::{
     CallerSpec, ChronoOp, CoreContract, CoreType, ExprKind, Handler, Literal, Operand, SendMessage,
     Stmt, ValueId,
 };
-use crate::core::graph_lowering::RESULT_EVENT;
 use std::collections::{BTreeMap, BTreeSet};
 
 const HOST_OUT: u32 = 0x100;
@@ -102,12 +101,7 @@ const WIDE_RESULT_TAIL: &str = "    i64.store\n    global.get $result_wide\n    
 /// The operand a handler returns: the last top-level `GraphResult` emit with
 /// one value (what CCL `return` lowers to).
 fn handler_result_operand(handler: &Handler) -> Option<Operand> {
-    handler.body.iter().rev().find_map(|stmt| match stmt {
-        Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
-            Some(data[0].clone())
-        }
-        _ => None,
-    })
+    handler.result_operand().cloned()
 }
 
 /// Whether a send is a plain native payment to a wallet.
@@ -4580,6 +4574,7 @@ fn wat_helpers(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::core::graph_lowering::RESULT_EVENT;
     use crate::core::{
         AssetDecl, AssetKind, AssetTransfer, BinaryOp, CallerSpec, CompareOp, CoreContract,
         CoreType, ExprKind, Handler, Literal, Operand, Param, SendMessage, Stmt, StorageField,

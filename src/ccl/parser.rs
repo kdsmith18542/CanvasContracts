@@ -855,6 +855,62 @@ impl Parser {
                             public_key: Box::new(args.next().unwrap()),
                         });
                     }
+                    if chrono_op_for_builtin(&name, String::new()).is_some() {
+                        self.bump();
+                        let mut args = self.parse_args()?;
+                        let literal_last = name.starts_with("json_");
+                        let takes_literal =
+                            name.starts_with("json_") || name.starts_with("chrono_verify_");
+                        let literal = if !takes_literal {
+                            String::new()
+                        } else {
+                            let index = if literal_last {
+                                args.len().checked_sub(1)
+                            } else if args.is_empty() {
+                                None
+                            } else {
+                                Some(0)
+                            };
+                            match index.map(|i| args.remove(i)) {
+                                Some(Expr::Text(text)) => text,
+                                _ => {
+                                    let what = if literal_last {
+                                        "the document and then the field name as a text literal"
+                                    } else {
+                                        "the trusted checkpoint signer (32-byte hex key) as a text literal first, then its operands"
+                                    };
+                                    return Err(CclError::new(
+                                        token.line,
+                                        token.col,
+                                        format!("`{name}` expects {what}"),
+                                    ));
+                                }
+                            }
+                        };
+                        let op =
+                            chrono_op_for_builtin(&name, literal).expect("known chrono builtin");
+                        if takes_literal && !literal_last && op.signer_bytes().is_none() {
+                            return Err(CclError::new(
+                                token.line,
+                                token.col,
+                                format!(
+                                    "`{name}`: the signer must be a 32-byte ed25519 key in hex"
+                                ),
+                            ));
+                        }
+                        if args.len() != op.arity() {
+                            return Err(CclError::new(
+                                token.line,
+                                token.col,
+                                format!(
+                                    "`{name}` expects {} operand(s), got {}",
+                                    op.arity(),
+                                    args.len()
+                                ),
+                            ));
+                        }
+                        return Ok(Expr::Chrono { op, args });
+                    }
                     if let Some(returns) = ViewReturn::from_builtin(&name) {
                         self.bump();
                         let args = self.parse_args()?;

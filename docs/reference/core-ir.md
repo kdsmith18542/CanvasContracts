@@ -171,6 +171,8 @@ rules that the Lean semantics will define:
   callee with storage writes, nested calls and value refused and its side
   effects discarded, so a view cannot reenter the caller's state. The view
   reads the callee's result: 8 bytes, or 16 for a uint/int beyond 64 bits.
+  The EVM back end compiles it to a checked `staticcall` of
+  `method(<arg types>)` (see [EVM back end](evm-backend.md)).
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge, burn). Reusing it aborts
   with `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.

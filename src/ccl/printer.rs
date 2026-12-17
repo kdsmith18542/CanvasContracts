@@ -6,6 +6,7 @@
 //! same AST, so `text_hash()` is stable across formatting passes.
 
 use super::ast::*;
+use crate::core::ChronoOp;
 use std::fmt::Write;
 
 /// Prints the contract in canonical CCL style.
@@ -255,6 +256,19 @@ pub fn format_expr(expr: &Expr, context: u8) -> String {
             let mut parts = vec![format_expr(contract, 0), format_string(method)];
             parts.extend(args.iter().map(|arg| format_expr(arg, 0)));
             format!("{}({})", returns.builtin(), parts.join(", "))
+        }
+        Expr::Chrono { op, args } => {
+            let mut parts: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
+            match op {
+                ChronoOp::VerifyProof { signer } | ChronoOp::VerifyRange { signer } => {
+                    parts.insert(0, format_string(signer))
+                }
+                ChronoOp::StringField { field } | ChronoOp::U64Field { field } => {
+                    parts.push(format_string(field))
+                }
+                ChronoOp::FindEvent | ChronoOp::TxBySender | ChronoOp::TxByRecipient => {}
+            }
+            format!("{}({})", chrono_builtin(op), parts.join(", "))
         }
     };
     if precedence < context {

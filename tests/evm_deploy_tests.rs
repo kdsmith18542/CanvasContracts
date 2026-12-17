@@ -10,6 +10,21 @@ const DEPLOYER: &str = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
 const CONTRACT_ADDRESS: &str = "0xae519fc2ba8e6ffe6473195c092bf1bae986ff90";
 const TEST_PRIVATE_KEY: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
+/// Writes a key file with owner-only permissions; the CLI refuses key files
+/// that others can read.
+fn write_key_file(
+    path: impl AsRef<std::path::Path>,
+    contents: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    std::fs::write(path.as_ref(), contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path.as_ref(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn cli_exe() -> &'static str {
     env!("CARGO_BIN_EXE_canvas-contracts")
 }
@@ -286,8 +301,8 @@ fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
     let ed_file = root.join("deploy-signer.ed25519.key");
     let pq_file = root.join("deploy-signer.ml-dsa-65.key");
     let trust_file = root.join("trusted-signers.json");
-    std::fs::write(&ed_file, &signer.ed25519_seed_hex).unwrap();
-    std::fs::write(&pq_file, &signer.ml_dsa_65_seed_hex).unwrap();
+    write_key_file(&ed_file, &signer.ed25519_seed_hex).unwrap();
+    write_key_file(&pq_file, &signer.ml_dsa_65_seed_hex).unwrap();
     std::fs::write(
         &trust_file,
         serde_json::to_string_pretty(&json!({ "signers": [signer.trusted] })).unwrap(),
@@ -311,7 +326,7 @@ fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
     );
 
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
     let capture_path = root.join("capture.json");
     let config_path = write_mock_config(
         &root,
@@ -489,7 +504,7 @@ fn evm_cli_deploy_refuses_wrong_chain_reverted_code_mismatch_and_existing_receip
     let manifest_arg = path_string(&manifest_path);
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
     let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
 
     // Wrong --chain-id: fail before signing/broadcasting and write no receipt.
@@ -638,7 +653,7 @@ fn evm_cli_deploy_waits_for_confirmations_and_finalized_block() {
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
     let finalized_hash = format!("0x{}", "cd".repeat(32));
     let capture_path = root.join("capture-finality.json");
     let config_path = write_mock_config(
@@ -754,7 +769,7 @@ fn evm_cli_deploy_finality_failures_write_no_receipt() {
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
 
     // Insufficient confirmations with a zero timeout: one head poll, no receipt.
     let (output, capture) = run_deploy_against_mock(
@@ -872,7 +887,7 @@ fn evm_cli_verify_receipt_offline_binds_verified_build_and_rejects_tampering() {
     let manifest_arg = path_string(&manifest_path);
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
     let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
     let receipt_arg = path_string(&receipt_path);
     let (deploy_output, _) = run_deploy_against_mock(
@@ -991,7 +1006,7 @@ fn evm_cli_verify_receipt_rpc_rechecks_receipt_and_canonicality() {
         serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let key_path = root.join("deploy.key");
-    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&key_path, TEST_PRIVATE_KEY).unwrap();
     let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
     let finalized_hash = format!("0x{}", "cd".repeat(32));
     let capture_path = root.join("capture-rpc-verify.json");
@@ -1232,7 +1247,7 @@ fn evm_cli_sign_receipt_hybrid_sidecar_trust_policy_and_tamper_rejection() {
     let manifest_arg = path_string(&manifest_path);
     let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
     let deploy_key = root.join("deploy.key");
-    std::fs::write(&deploy_key, TEST_PRIVATE_KEY).unwrap();
+    write_key_file(&deploy_key, TEST_PRIVATE_KEY).unwrap();
     let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
     let receipt_arg = path_string(&receipt_path);
     let sidecar_path = bundle.join("canvas.evm-deployment-receipt.sig.json");
@@ -1259,8 +1274,8 @@ fn evm_cli_sign_receipt_hybrid_sidecar_trust_policy_and_tamper_rejection() {
     let publisher = canvas_contracts::artifact::generate_signer("release-publisher");
     let ed_key_path = root.join("publisher-ed.key");
     let pq_key_path = root.join("publisher-pq.key");
-    std::fs::write(&ed_key_path, format!("{}\n", publisher.ed25519_seed_hex)).unwrap();
-    std::fs::write(&pq_key_path, format!("{}\n", publisher.ml_dsa_65_seed_hex)).unwrap();
+    write_key_file(&ed_key_path, format!("{}\n", publisher.ed25519_seed_hex)).unwrap();
+    write_key_file(&pq_key_path, format!("{}\n", publisher.ml_dsa_65_seed_hex)).unwrap();
     let policy_path = root.join("publisher-policy.json");
     let policy = json!({
         "signers": [{

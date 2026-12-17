@@ -7,8 +7,9 @@ use canvas_contracts::ccl::{
 };
 use canvas_contracts::core::{
     lean_checker::run_lean_checker, AbortReason, AssetDecl, AssetKind, AssetTransfer, BinaryOp,
-    Caller, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Interpreter,
-    Literal, Operand, OutgoingMessage, Param, SendMessage, Stmt, StorageField, Value, ValueId,
+    Caller, CallerSpec, ChronoOp, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler,
+    Interpreter, Literal, Operand, OutgoingMessage, Param, SendMessage, Stmt, StorageField, Value,
+    ValueId,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -4186,6 +4187,131 @@ fn send_source_rules_refuse_undeclared_assets_missing_effects_and_malformed_synt
     let missing_amount_paren = MESSAGING_CCL.replace("asset Native(amount)", "asset Native amount");
     let error = compile_text(&missing_amount_paren).unwrap_err().to_string();
     assert!(error.contains("expected `(`"), "{error}");
+}
+
+#[test]
+fn chrono_builtins_lower_roundtrip_check_and_compile() {
+    let source = r#"
+contract Archive {
+  storage {
+    heights: Map<text, u128>
+    seen: Map<text, bool>
+  }
+
+  handler record(proof: bytes, block: bytes, proofs: bytes, chain: text, from: u128, to: u128)
+    by anyone
+    uses write(heights), write(seen)
+  {
+    let ok = chrono_verify_proof("SIGNER", proof, block)
+    let range_ok = chrono_verify_range("SIGNER", proofs, chain, from, to)
+    let height = json_u64(block, "height")
+    let hash = json_text(block, "hash")
+    let event = chrono_find_event(block, "Transfer")
+    let sent = chrono_tx_by_sender(block, "addr")
+    let received = chrono_tx_by_recipient(block, "addr")
+    heights.put(hash, height)
+    seen.put("ok", ok)
+  }
+
+  handler height_of(doc: text)
+    by anyone
+    uses write(heights)
+  {
+    heights.put("last", json_u64(doc, "height"))
+  }
+}
+"#
+    .replace("SIGNER", &"ab".repeat(32));
+    let signer = "ab".repeat(32);
+    let tree = parse_contract(&source).unwrap();
+    let canonical = tree.canonical_text();
+    assert!(
+        canonical.contains(&format!(
+            "    let ok = chrono_verify_proof(\"{signer}\", proof, block)\n"
+        )),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("json_u64(block, \"height\")"),
+        "{canonical}"
+    );
+    let core = tree.to_core().unwrap();
+    assert_eq!(parse_contract(&canonical).unwrap().to_core().unwrap(), core);
+    let handler = core.handler("record").unwrap();
+    assert_eq!(
+        handler.body[0],
+        bind(
+            0,
+            false,
+            ExprKind::ChronoQuery {
+                op: ChronoOp::VerifyProof {
+                    signer: signer.clone()
+                },
+                inputs: vec![param_op(0), param_op(1)],
+            }
+        )
+    );
+    let printed = core_to_text(&core).unwrap();
+    assert!(
+        printed.contains("chrono_tx_by_recipient(block, \"addr\")"),
+        "{printed}"
+    );
+    assert!(printed.contains("json_text(block, \"hash\")"), "{printed}");
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("chrono_query", &core);
+    let module = canvas_contracts::core::wasm_backend::compile_core_contract(&core).unwrap();
+    for import in ["env.baals_chrono_verify_proof", "env.baals_json_query"] {
+        assert!(
+            module.imports.contains(&import.to_string()),
+            "{import}: {:?}",
+            module.imports
+        );
+    }
+
+    // The interpreter reads caller-supplied JSON deterministically.
+    let mut interpreter = Interpreter::new(core.clone());
+    interpreter
+        .call(
+            "height_of",
+            &[Value::Text(r#"{"height":42}"#.to_string())],
+            &Caller::anyone(),
+        )
+        .unwrap();
+    assert_eq!(
+        interpreter.storage_value("heights", &Value::Text("last".to_string())),
+        Ok(Value::UInt(42))
+    );
+    // A missing field reverts instead of inventing a value.
+    let mut interpreter = Interpreter::new(core);
+    assert!(interpreter
+        .call(
+            "height_of",
+            &[Value::Text(r#"{"other":1}"#.to_string())],
+            &Caller::anyone(),
+        )
+        .is_err());
+}
+
+#[test]
+fn chrono_builtins_refuse_non_literal_or_bad_signers() {
+    let wrap = |expr: &str| {
+        format!(
+            "contract C {{\n  storage {{\n    seen: Map<text, bool>\n  }}\n\n  handler h(p: bytes, d: bytes, s: text)\n    by anyone\n    uses write(seen)\n  {{\n    seen.put(\"x\", {expr})\n  }}\n}}\n"
+        )
+    };
+    for (expr, needle) in [
+        ("chrono_verify_proof(s, p, d)", "signer"),
+        ("chrono_verify_proof(\"abcd\", p, d)", "32-byte"),
+        ("json_u64(d, s) == 1", "field name"),
+        (
+            "chrono_verify_proof(\"__SIGNER__\", p)",
+            "expects 2 operand",
+        ),
+    ] {
+        let source = wrap(expr).replace("__SIGNER__", &"ab".repeat(32));
+        let err = parse_contract(&source).unwrap_err().to_string();
+        assert!(err.contains(needle), "{expr}: {err}");
+    }
 }
 
 #[test]

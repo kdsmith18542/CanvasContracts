@@ -54,6 +54,7 @@ fn first_identifier(expr: &Expr) -> Option<&str> {
         Expr::View { contract, args, .. } => {
             first_identifier(contract).or_else(|| args.iter().find_map(first_identifier))
         }
+        Expr::Chrono { args, .. } => args.iter().find_map(first_identifier),
         Expr::UInt(_)
         | Expr::Int(_)
         | Expr::Unit
@@ -82,6 +83,7 @@ fn contains_old(expr: &Expr) -> bool {
             signature,
             public_key,
         } => contains_old(message) || contains_old(signature) || contains_old(public_key),
+        Expr::Chrono { args, .. } => args.iter().any(contains_old),
         _ => false,
     }
 }
@@ -136,6 +138,13 @@ fn rewrite_old(expr: &Expr, old_exprs: &mut Vec<Expr>) -> Result<Expr, CclError>
             message: Box::new(rewrite_old(message, old_exprs)?),
             signature: Box::new(rewrite_old(signature, old_exprs)?),
             public_key: Box::new(rewrite_old(public_key, old_exprs)?),
+        }),
+        Expr::Chrono { op, args } => Ok(Expr::Chrono {
+            op: op.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_old(arg, old_exprs))
+                .collect::<Result<Vec<_>, _>>()?,
         }),
         other => Ok(other.clone()),
     }
@@ -1171,6 +1180,31 @@ impl LowerCtx<'_> {
                         method: method.clone(),
                         args: lowered,
                         returns,
+                    },
+                );
+                Ok(Operand::Var(id))
+            }
+            Expr::Chrono { op, args } => {
+                if args.len() != op.arity() {
+                    return self.error(format!(
+                        "handler `{}`: `{}` expects {} operand(s), got {}",
+                        self.handler.name,
+                        chrono_builtin(op),
+                        op.arity(),
+                        args.len()
+                    ));
+                }
+                let mut inputs = Vec::with_capacity(args.len());
+                for arg in args {
+                    let arg = self.lower_expr(arg)?;
+                    self.consume(&arg)?;
+                    inputs.push(arg);
+                }
+                let id = self.bind(
+                    false,
+                    ExprKind::ChronoQuery {
+                        op: op.clone(),
+                        inputs,
                     },
                 );
                 Ok(Operand::Var(id))

@@ -170,9 +170,18 @@ local EVM execution harness and mock JSON-RPC server are test oracles only.
   low-level call whose calldata is the four-byte EVM selector for
   `route()`. Both contracts must agree on that no-argument EVM selector
   convention; a receiver failure reverts `"call failed"`. These calls share
-  the same write-handler reentrancy lock as native sends. Custom routes with a
-  value, text-typed recipients, invalid route names and typed cross-contract
-  arguments/return values are refused;
+  the same write-handler reentrancy lock as native sends. A route call with
+  arguments ABI-encodes them under the selector `route(<types>)` (for example
+  `route(uint128,bool)`) through `_canvasCallRouteWithArgs`. Custom routes
+  with a value, text-typed recipients and invalid route names are refused;
+- read-only views (`ExprKind::ContractView`, CCL `view_uint`/`view_int`/
+  `view_bool`) run the callee's `method(<types>)` through `staticcall` with
+  ABI-encoded arguments. The target must be `Address`-typed. The result must
+  be exactly one 32-byte word inside the declared `uint128`/`int128`/`bool`
+  range; a failed call, missing method, wrong size or out-of-range value
+  reverts `"VIEW_FAILED"`, like the CoreIR interpreter. `staticcall` makes
+  the EVM refuse any state change or log in the callee, so a view of a
+  state-changing handler fails;
 - `ExprKind::HashSha256` for `text` (UTF-8 bytes via `abi.encodePacked`) or
   `bytes` operands: generated code calls the helper `_canvasSha256(bytes
   memory)` which runs the EVM `sha256` precompile and returns a 32-byte
@@ -184,15 +193,21 @@ local EVM execution harness and mock JSON-RPC server are test oracles only.
   Events are declared even when the emit is inside a branch;
 - handlers become `external` functions named after the CoreIR handler, with
   parameters named `p0`, `p1`, ... and locals `v0`, `v1`, ...;
-- `GraphResult` events emitted by graph lowering become ordinary Solidity
-  events; the generated functions do not return a value in this prototype.
+- a handler's `uint`/`int`/`bool` result (its last top-level one-datum
+  `GraphResult` emit, which CCL `return` lowers to) is the function's
+  `returns (uint128|int128|bool)` value. A handler that is otherwise
+  read-only (no storage or typestate writes, other logs, sends, payment,
+  take, mint or burn) becomes a Solidity `view` function (unless the contract
+  is payable) and returns the result without logging it, so other contracts
+  can read it through a view. Other handlers return the result and also emit
+  the `GraphResult` event.
 
 ## Refused with a reason
 
 - value-bearing non-`native` routes (including `CallContract` with asset
   value), value-less native messages, non-`Native` asset sends, text-typed
-  native/route recipients, invalid route names and typed cross-contract
-  arguments/return values;
+  native/route recipients, invalid route names, views returning anything
+  but `uint128`/`int128`/`bool`, and text-typed view targets;
 - non-map storage, unsupported numeric widths or composite types (`Decimal`,
   `Vault`, `Option`, `Result`, `BoundedVec`);
 - `VerifySignature` (no Ed25519 EVM precompile);
@@ -1002,15 +1017,21 @@ plain trusted output, signed-manifest tamper rejection and classical-only
 trust refusal. Build tests skip with a message when pinned solc/Node are
 unavailable.
 
-`tests/evm_execution_tests.rs` (16 tests) is the execution-parity gate. It
+`tests/evm_execution_tests.rs` (18 tests) is the execution-parity gate. It
 compiles generated Solidity with `solc` configured for the Cancun EVM target,
 deploys the bytecode on `@ethereumjs/evm` (Mainnet rules, Cancun hardfork) via
 `frontend/scripts/evm_harness.cjs`, ABI-encodes calls with explicit callers,
 decodes Solidity logs and revert reasons, and reads state slots. It compares
 the same call sequences with the CoreIR reference `Interpreter`:
 
-- lowered `simple_arithmetic` and `storage_rw` fixtures emit matching events
-  (`GraphResult` values);
+- lowered `simple_arithmetic` and `storage_rw` fixtures return the
+  interpreter's result as their ABI return word; `storage_rw` also emits the
+  matching `GraphResult` event, while the read-only `simple_arithmetic`
+  handler is a `view` and logs nothing;
+- a CCL consumer views a CCL oracle deployed beside it (`uint128` up to
+  2^106, `bool`, negative `int128`, a state-changing caller), and a missing
+  method or a state-changing callee reverts `"VIEW_FAILED"` as in the
+  interpreter;
 - a token contract with `fund`, `transfer` (CallerAddress + `StorageTake` +
   amount-map `PutStorage`) and `balance_of` matches events, final balances and
   storage slots; an overdraw reverts with `"insufficient balance"` atomically
@@ -1141,7 +1162,7 @@ callback events decode.
 
 Remaining EVM work is substantial: automatic retry/replacement transactions
 and deeper reorg/finality monitoring beyond node-reported confirmation checks,
-typed cross-contract arguments/return values and interface imports, automatic
+interface imports, automatic
 deploy-key-to-receipt/trust linkage beyond explicit optional receipt signing,
 signature
 parity (`VerifySignature` is still refused; no trusted Solidity Ed25519

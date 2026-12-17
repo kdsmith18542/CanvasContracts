@@ -446,9 +446,21 @@ impl HandlerConverter<'_> {
                     None,
                 ))
             }
-            ExprKind::ChronoQuery { .. } => self.error(
-                "ChronoQuery (ChronoNode proofs and JSON reads) has no CCL syntax yet; keep the graph or CoreIR form",
-            ),
+            ExprKind::ChronoQuery { op, inputs } => {
+                let mut args = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    args.push(self.operand_expr(input)?);
+                    self.consume_operand(input, "ChronoNode query operand")?;
+                }
+                Ok((
+                    Expr::Chrono {
+                        op: op.clone(),
+                        args,
+                    },
+                    false,
+                    None,
+                ))
+            }
             ExprKind::StorageGet { map, key } => {
                 ensure_expr_identifier("storage map", map)?;
                 if !self.storage_types.contains_key(map) {

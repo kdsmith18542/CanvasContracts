@@ -104,8 +104,32 @@ fn lowered_arithmetic_and_storage_fixtures_compile_to_solidity() {
         assert!(compiled
             .source
             .contains(&format!("contract {}", compiled.contract_name)));
-        assert!(compiled.source.contains("function main() external"));
-        assert!(compiled.source.contains("event GraphResult(uint128 arg0);"));
+        // The handler's result is its return value. The read-only
+        // arithmetic handler is a `view` and does not log it; the storage
+        // handler writes state, so it also emits the result event.
+        if fixture == "simple_arithmetic" {
+            assert!(
+                compiled
+                    .source
+                    .contains("function main() external view returns (uint128)"),
+                "{}",
+                compiled.source
+            );
+            assert!(
+                !compiled.source.contains("GraphResult"),
+                "{}",
+                compiled.source
+            );
+        } else {
+            assert!(
+                compiled
+                    .source
+                    .contains("function main() external returns (uint128)"),
+                "{}",
+                compiled.source
+            );
+            assert!(compiled.source.contains("event GraphResult(uint128 arg0);"));
+        }
         assert_solc_compiles(fixture, &compiled.source);
     }
 }

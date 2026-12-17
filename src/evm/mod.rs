@@ -11,8 +11,9 @@ use crate::artifact::hash::canonical_graph_hash;
 use crate::compiler::Compiler;
 use crate::config::Config;
 use crate::core::{
-    graph_lowering::lower_graph, BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, Effect,
-    ExprKind, Handler, Literal, Operand, Stmt, ValueId,
+    graph_lowering::{lower_graph, RESULT_EVENT},
+    BinaryOp, CallerSpec, CompareOp, CoreContract, CoreType, Effect, ExprKind, Handler, Literal,
+    Operand, Stmt, ValueId,
 };
 use crate::error::{CanvasError, CanvasResult};
 use crate::types::VisualGraph;
@@ -474,12 +475,15 @@ fn compare_symbol(op: CompareOp) -> &'static str {
 
 struct Generator {
     events: BTreeMap<String, Vec<SolType>>,
+    /// Result types read through `ContractView` (selects the helpers).
+    views: BTreeSet<SolType>,
 }
 
 impl Generator {
     fn new() -> Self {
         Self {
             events: BTreeMap::new(),
+            views: BTreeSet::new(),
         }
     }
 
@@ -593,9 +597,46 @@ impl Generator {
             ExprKind::ChronoQuery { .. } => reject(
                 "ExprKind::ChronoQuery (ChronoNode proofs and JSON reads) needs the BaaLS host functions; the EVM has no equivalent",
             ),
-            ExprKind::ContractView { .. } => reject(
-                "ExprKind::ContractView (read-only contract calls) is not supported on the EVM yet; it compiles to the BaaLS back end",
-            ),
+            ExprKind::ContractView {
+                contract,
+                method,
+                args,
+                returns,
+            } => {
+                let returns = view_return_type(returns)?;
+                let (target, target_ty) = ctx.operand(contract)?;
+                if target_ty != SolType::Address {
+                    return reject(format!(
+                        "ContractView target must be address-typed, found {}",
+                        target_ty.base()
+                    ));
+                }
+                check_identifier(method, "view method")?;
+                let mut codes = Vec::with_capacity(args.len());
+                let mut types = Vec::with_capacity(args.len());
+                for arg in args {
+                    let (code, ty) = ctx.operand(arg)?;
+                    if ty == SolType::Unit {
+                        return reject("ContractView arguments cannot be unit");
+                    }
+                    codes.push(code);
+                    types.push(ty.base());
+                }
+                let selector = format!(
+                    "bytes4(keccak256({}))",
+                    sol_string_literal(&format!("{method}({})", types.join(",")))
+                );
+                let call_data = if codes.is_empty() {
+                    format!("abi.encodeWithSelector({selector})")
+                } else {
+                    format!("abi.encodeWithSelector({selector}, {})", codes.join(", "))
+                };
+                self.views.insert(returns);
+                Ok((
+                    format!("{}({target}, {call_data})", view_helper(returns)),
+                    returns,
+                ))
+            }
             ExprKind::StorageGet { map, key } => {
                 let info = ctx.maps.get(map).ok_or_else(|| {
                     CanvasError::Validation(format!(
@@ -886,9 +927,7 @@ fn infer_expr_type(
         ExprKind::ChronoQuery { .. } => {
             reject("ExprKind::ChronoQuery needs the BaaLS host functions")
         }
-        ExprKind::ContractView { .. } => {
-            reject("ExprKind::ContractView is not supported on the EVM yet")
-        }
+        ExprKind::ContractView { returns, .. } => view_return_type(returns),
         ExprKind::CheckedBinOp { left, right, .. } | ExprKind::AssetMerge { left, right, .. } => {
             let left = infer_operand_type(ctx, left)?;
             let right = infer_operand_type(ctx, right)?;
@@ -984,8 +1023,34 @@ fn emit_handler(
         declared_assets,
     };
     record_bind_types(&mut ctx, &handler.body, maps)?;
+    // A uint/int/bool result (CCL `return`) is the function's return value.
+    // A handler that is otherwise read-only becomes a Solidity `view`
+    // function and returns the result without logging it, so other
+    // contracts can read it through `staticcall`; other handlers also emit
+    // the result event.
+    let result_index = handler.body.iter().rposition(|stmt| {
+        matches!(stmt, Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1)
+    });
+    let result = match handler.result_operand() {
+        Some(operand) => {
+            let (code, ty) = ctx.operand(operand)?;
+            matches!(ty, SolType::Uint128 | SolType::Int128 | SolType::Bool).then_some((code, ty))
+        }
+        None => None,
+    };
+    let read_only = result.is_some()
+        && handler.sends.is_empty()
+        && handler.next_state.is_none()
+        && handler
+            .body
+            .iter()
+            .enumerate()
+            .all(|(index, stmt)| Some(index) == result_index || stmt_is_read_only(stmt));
     let mut body = prologue;
-    for stmt in &handler.body {
+    for (index, stmt) in handler.body.iter().enumerate() {
+        if read_only && Some(index) == result_index {
+            continue;
+        }
         generator.emit_statement(&ctx, stmt, 8, &mut body)?;
     }
     if let Some(next) = next_state {
@@ -1074,14 +1139,25 @@ fn emit_handler(
             }
         }
     }
-    let payable = if payable_contract { " payable" } else { "" };
+    let mut returns = String::new();
+    if let Some((code, ty)) = &result {
+        body.push_str(&format!("        return {code};\n"));
+        returns = format!(" returns ({})", ty.base());
+    }
+    let payable = if payable_contract {
+        " payable"
+    } else if read_only {
+        " view"
+    } else {
+        ""
+    };
     let lock = if uses_sends && handler_needs_reentrancy_lock(handler) {
         " _canvasNonReentrant"
     } else {
         ""
     };
     Ok(format!(
-        "    function {}({}) external{payable}{access_modifier}{lock} {{\n{body}    }}\n",
+        "    function {}({}) external{payable}{access_modifier}{lock}{returns} {{\n{body}    }}\n",
         handler.name,
         params.join(", ")
     ))
@@ -1118,6 +1194,68 @@ fn stmt_writes_state(stmt: &Stmt) -> bool {
             ..
         } => then_body.iter().any(stmt_writes_state) || else_body.iter().any(stmt_writes_state),
         _ => false,
+    }
+}
+
+/// Result type of a `ContractView` on the EVM: the callee's 32-byte ABI word.
+fn view_return_type(ty: &CoreType) -> CanvasResult<SolType> {
+    match solidity_type(ty)? {
+        ty @ (SolType::Uint128 | SolType::Int128 | SolType::Bool) => Ok(ty),
+        other => reject(format!(
+            "ContractView must return uint128, int128 or bool, not {}",
+            other.base()
+        )),
+    }
+}
+
+fn view_helper(ty: SolType) -> &'static str {
+    match ty {
+        SolType::Uint128 => "_canvasViewU128",
+        SolType::Int128 => "_canvasViewI128",
+        _ => "_canvasViewBool",
+    }
+}
+
+/// `staticcall` helpers for `ContractView`. A failed call, a result that is
+/// not one 32-byte word, or a value outside the declared type reverts with
+/// `VIEW_FAILED`, like the reference interpreter.
+fn view_helpers_source(views: &BTreeSet<SolType>) -> String {
+    if views.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n    function _canvasViewWord(address target, bytes memory callData) internal view returns (uint256) {\n        (bool ok, bytes memory out) = target.staticcall(callData);\n        require(ok && out.length == 32, \"VIEW_FAILED\");\n        return abi.decode(out, (uint256));\n    }\n",
+    );
+    if views.contains(&SolType::Uint128) {
+        out.push_str("\n    function _canvasViewU128(address target, bytes memory callData) internal view returns (uint128) {\n        uint256 word = _canvasViewWord(target, callData);\n        require(word <= type(uint128).max, \"VIEW_FAILED\");\n        return uint128(word);\n    }\n");
+    }
+    if views.contains(&SolType::Int128) {
+        out.push_str("\n    function _canvasViewI128(address target, bytes memory callData) internal view returns (int128) {\n        int256 word = int256(_canvasViewWord(target, callData));\n        require(word >= type(int128).min && word <= type(int128).max, \"VIEW_FAILED\");\n        return int128(word);\n    }\n");
+    }
+    if views.contains(&SolType::Bool) {
+        out.push_str("\n    function _canvasViewBool(address target, bytes memory callData) internal view returns (bool) {\n        uint256 word = _canvasViewWord(target, callData);\n        require(word <= 1, \"VIEW_FAILED\");\n        return word == 1;\n    }\n");
+    }
+    out
+}
+
+/// Whether a statement leaves contract state, logs and value untouched.
+fn stmt_is_read_only(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Bind { expr, .. } => !matches!(
+            expr,
+            ExprKind::Payment
+                | ExprKind::StorageTake { .. }
+                | ExprKind::AssetMint { .. }
+                | ExprKind::AssetBurn { .. }
+        ),
+        Stmt::Emit { .. } => false,
+        Stmt::PutStorage { .. } | Stmt::SetState { .. } => false,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().chain(else_body).all(stmt_is_read_only),
+        _ => true,
     }
 }
 
@@ -1311,6 +1449,7 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
             "\n    function _canvasCallRoute(address recipient, bytes4 selector) internal {\n        (bool ok, ) = recipient.call(abi.encodePacked(selector));\n        require(ok, \"call failed\");\n    }\n",
         );
     }
+    source.push_str(&view_helpers_source(&generator.views));
     if uses_route_call_args {
         source.push_str(
             "\n    function _canvasCallRouteWithArgs(address recipient, bytes memory callData) internal {\n        (bool ok, ) = recipient.call(callData);\n        require(ok, \"call failed\");\n    }\n",

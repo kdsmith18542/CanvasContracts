@@ -215,6 +215,48 @@ pub enum Expr {
         method: String,
         args: Vec<Expr>,
     },
+    /// Built-in ChronoNode proof check or JSON read, such as
+    /// `chrono_verify_proof("<signer hex>", proof, data)` or
+    /// `json_u64(document, "height")` (see [`chrono_builtin`]). `args` are the
+    /// operands only; the signer or field lives in `op`.
+    Chrono {
+        op: crate::core::ChronoOp,
+        args: Vec<Expr>,
+    },
+}
+
+/// ChronoNode proof check or JSON read (pure, no effects; see
+/// [`crate::core::ChronoOp`]). Written as a built-in call whose pinned
+/// parameter is a text literal: the trusted checkpoint signer first
+/// (`chrono_verify_proof("<hex key>", proof, data)`), or the field name last
+/// (`json_u64(document, "height")`).
+pub fn chrono_builtin(op: &crate::core::ChronoOp) -> &'static str {
+    use crate::core::ChronoOp;
+    match op {
+        ChronoOp::VerifyProof { .. } => "chrono_verify_proof",
+        ChronoOp::VerifyRange { .. } => "chrono_verify_range",
+        ChronoOp::FindEvent => "chrono_find_event",
+        ChronoOp::TxBySender => "chrono_tx_by_sender",
+        ChronoOp::TxByRecipient => "chrono_tx_by_recipient",
+        ChronoOp::StringField { .. } => "json_text",
+        ChronoOp::U64Field { .. } => "json_u64",
+    }
+}
+
+/// The [`crate::core::ChronoOp`] a built-in name stands for, with its text
+/// literal parameter (signer or field) still to be filled in.
+pub fn chrono_op_for_builtin(name: &str, literal: String) -> Option<crate::core::ChronoOp> {
+    use crate::core::ChronoOp;
+    Some(match name {
+        "chrono_verify_proof" => ChronoOp::VerifyProof { signer: literal },
+        "chrono_verify_range" => ChronoOp::VerifyRange { signer: literal },
+        "chrono_find_event" => ChronoOp::FindEvent,
+        "chrono_tx_by_sender" => ChronoOp::TxBySender,
+        "chrono_tx_by_recipient" => ChronoOp::TxByRecipient,
+        "json_text" => ChronoOp::StringField { field: literal },
+        "json_u64" => ChronoOp::U64Field { field: literal },
+        _ => return None,
+    })
 }
 
 /// Result type of [`Expr::View`].

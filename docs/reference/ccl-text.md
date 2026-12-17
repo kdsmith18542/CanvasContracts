@@ -238,9 +238,27 @@ contract <Name> {
     and the arguments are encoded like `send` arguments. The callee cannot
     write storage, send messages or move value, so it cannot reenter state.
     A failing callee, a missing method or a result of another type reverts
-    with `VIEW_FAILED`. It compiles to `env.baals_view_contract` and is
-    refused by the EVM back end for now. Full `u128`/`i128` values cross a
+    with `VIEW_FAILED`. It compiles to `env.baals_view_contract` on BaaLS
+    and to a checked `staticcall` on the EVM, where the callee handler must
+    be read-only. Full `u128`/`i128` values cross a
     view intact (see `return`);
+  - ChronoNode built-ins (`ExprKind::ChronoQuery`; pure, no `uses` clause),
+    checking or reading caller-supplied ChronoNode data:
+    - `chrono_verify_proof("<signer>", proof, data)` and
+      `chrono_verify_range("<signer>", proofs, chain_id, from, to)` return
+      `bool`. The trusted checkpoint signer must be a 32-byte ed25519 key
+      written as a hex string literal, so the caller cannot choose who vouches
+      for the data. A range covers at most 1000 heights.
+    - `chrono_find_event(block, event_type)`, `chrono_tx_by_sender(block,
+      address)` and `chrono_tx_by_recipient(block, address)` return compact
+      JSON `bytes`.
+    - `json_text(document, "field")` and `json_u64(document, "field")` read
+      a top-level field as `text` or `u128` (the value must fit u64); the
+      field name must be a string literal.
+    The reads revert with `CHRONO_QUERY_FAILED` when nothing matches or the
+    input is not valid JSON. They compile to `env.baals_chrono_verify_proof`,
+    `env.baals_chrono_verify_range` and `env.baals_json_query`; the EVM back
+    end refuses them;
   - `old(expr)` — pre-handler snapshot expression, valid only inside
     `ensures` postconditions (see Specs above).
 - **Payment**: `payment` is the incoming native coin sent with the call

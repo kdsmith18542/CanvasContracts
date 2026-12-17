@@ -799,6 +799,7 @@ impl<'a> SpecAnalyzer<'a> {
             | Expr::Sha256(_)
             | Expr::VerifySignature { .. }
             | Expr::View { .. }
+            | Expr::Chrono { .. }
             | Expr::Call { .. } => SymValue::Unknown,
         }
     }
@@ -1344,6 +1345,11 @@ fn collect_old(expr: &Expr, out: &mut Vec<Expr>) {
             collect_old(message, out);
             collect_old(signature, out);
             collect_old(public_key, out);
+        }
+        Expr::Chrono { args, .. } => {
+            for arg in args {
+                collect_old(arg, out);
+            }
         }
         _ => {}
     }

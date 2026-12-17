@@ -226,7 +226,33 @@ fn lowered_fixture_events_match_between_coreir_and_evm() {
         );
         let Some(evm) = evm else { return };
         assert_eq!(evm["calls"][0]["ok"], true, "{fixture}: {evm}");
-        assert_same_events(&evm["calls"][0], &outcome.events, fixture);
+        // The handler's result comes back as its ABI return word.
+        let result = outcome
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.event == "GraphResult")
+            .and_then(|event| match event.data.as_slice() {
+                [Value::UInt(value)] => Some(*value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{fixture}: no uint result"));
+        assert_eq!(
+            evm["calls"][0]["returnValue"],
+            format!("0x{result:064x}"),
+            "{fixture}"
+        );
+        // A read-only handler is a `view` and returns the result instead of
+        // logging it; every other event still matches.
+        let read_only = compiled.source.contains("function main() external view");
+        let expected: Vec<EmittedEvent> = outcome
+            .events
+            .iter()
+            .filter(|event| !(read_only && event.event == "GraphResult"))
+            .cloned()
+            .collect();
+        assert_eq!(read_only, fixture == "simple_arithmetic", "{fixture}");
+        assert_same_events(&evm["calls"][0], &expected, fixture);
     }
 }
 
@@ -2936,4 +2962,255 @@ contract ArgTarget {
         .expect("coreir relay must succeed");
     assert_eq!(outcome.sends[0].args.len(), 5);
     assert_eq!(outcome.sends[0].args[0], Value::UInt(42));
+}
+
+const VIEW_ORACLE_CCL: &str = r#"
+contract Oracle {
+  storage {
+    hits: Map<text, u128>
+  }
+
+  handler quote(amount: u128, premium: bool)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return amount * 100
+  }
+
+  handler is_open()
+    by anyone
+    uses emit(GraphResult)
+  {
+    return true
+  }
+
+  handler skew(amount: u128)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return -7
+  }
+
+  handler counted(amount: u128)
+    by anyone
+    uses write(hits)
+  {
+    hits.put("n", amount)
+    return amount
+  }
+}
+"#;
+
+const VIEW_CONSUMER_CCL: &str = r#"
+contract Consumer {
+  storage {
+    quotes: Map<text, u128>
+  }
+
+  handler price(oracle: Address, amount: u128)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return view_uint(oracle, "quote", amount, true)
+  }
+
+  handler open(oracle: Address)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return view_bool(oracle, "is_open")
+  }
+
+  handler skew(oracle: Address, amount: u128)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return view_int(oracle, "skew", amount)
+  }
+
+  handler record(oracle: Address, amount: u128)
+    by anyone
+    uses write(quotes)
+  {
+    let quoted = view_uint(oracle, "quote", amount, true)
+    quotes.put("last", quoted)
+    return quoted
+  }
+
+  handler missing(oracle: Address)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return view_uint(oracle, "absent")
+  }
+
+  handler writer(oracle: Address)
+    by anyone
+    uses emit(GraphResult)
+  {
+    return view_uint(oracle, "counted", 3)
+  }
+}
+"#;
+
+/// The 32-byte ABI word a `uint128`/`int128`/`bool` return encodes to.
+fn abi_word(value: &Value) -> String {
+    match value {
+        Value::UInt(value) => format!("0x{value:064x}"),
+        Value::Int(value) => {
+            let extension = if *value < 0 { "f" } else { "0" };
+            format!("0x{}{:032x}", extension.repeat(32), *value as u128)
+        }
+        Value::Bool(value) => format!("0x{:064x}", u8::from(*value)),
+        other => panic!("no ABI word for {other:?}"),
+    }
+}
+
+#[test]
+fn ccl_contract_views_staticcall_another_contract_and_match_coreir() {
+    let (_, oracle) = canvas_contracts::ccl::compile_text(VIEW_ORACLE_CCL).unwrap();
+    let (_, consumer) = canvas_contracts::ccl::compile_text(VIEW_CONSUMER_CCL).unwrap();
+    let oracle_sol = compile_core_to_solidity(&oracle).unwrap();
+    let consumer_sol = compile_core_to_solidity(&consumer).unwrap();
+    // Read-only handlers are views returning their result without a log;
+    // the state-changing one also returns it but keeps the result event.
+    assert!(
+        oracle_sol
+            .source
+            .contains("function quote(uint128 p0, bool p1) external view returns (uint128)"),
+        "{}",
+        oracle_sol.source
+    );
+    assert!(oracle_sol
+        .source
+        .contains("function counted(uint128 p0) external returns (uint128)"));
+    assert!(
+        consumer_sol.source.contains("staticcall"),
+        "{}",
+        consumer_sol.source
+    );
+
+    let big = 1u128 << 100;
+    let calls = json!([
+        {"name": "price", "args": ["$aux", big.to_string()]},
+        {"name": "open", "args": ["$aux"]},
+        {"name": "skew", "args": ["$aux", "5"]},
+        {"name": "record", "args": ["$aux", "4"]},
+        {"name": "missing", "args": ["$aux"]},
+        {"name": "writer", "args": ["$aux"]},
+    ]);
+    let request = json!({
+        "source": consumer_sol.source,
+        "deployCaller": DEPLOYER,
+        "calls": calls,
+        "storageReads": [],
+        "auxSource": oracle_sol.source,
+    });
+    let Some(evm) = run_evm_request(&request) else {
+        return;
+    };
+    let aux = evm["auxDeployed"].as_str().unwrap().to_string();
+    let oracle_value = Value::Text(aux.clone());
+
+    // The interpreter takes each view's answer from the host: the oracle's
+    // own interpreter result for answered views, `None` for failures.
+    let answer = |method: &str, args: Vec<Value>| {
+        let mut oracle_run = Interpreter::new(oracle.clone());
+        let result = oracle_run
+            .call(method, &args, &Caller::anyone())
+            .ok()
+            .and_then(|outcome| {
+                outcome
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|event| event.event == "GraphResult")
+                    .map(|event| event.data[0].clone())
+            });
+        canvas_contracts::core::ViewResult {
+            contract: oracle_value.clone(),
+            method: method.to_string(),
+            args,
+            result,
+        }
+    };
+    let cases: Vec<(&str, Vec<Value>, Vec<canvas_contracts::core::ViewResult>)> = vec![
+        (
+            "price",
+            vec![oracle_value.clone(), Value::UInt(big)],
+            vec![answer("quote", vec![Value::UInt(big), Value::Bool(true)])],
+        ),
+        (
+            "open",
+            vec![oracle_value.clone()],
+            vec![answer("is_open", vec![])],
+        ),
+        (
+            "skew",
+            vec![oracle_value.clone(), Value::UInt(5)],
+            vec![answer("skew", vec![Value::UInt(5)])],
+        ),
+        (
+            "record",
+            vec![oracle_value.clone(), Value::UInt(4)],
+            vec![answer("quote", vec![Value::UInt(4), Value::Bool(true)])],
+        ),
+        (
+            "missing",
+            vec![oracle_value.clone()],
+            vec![canvas_contracts::core::ViewResult {
+                contract: oracle_value.clone(),
+                method: "absent".to_string(),
+                args: vec![],
+                result: None,
+            }],
+        ),
+        (
+            // A handler that writes state cannot answer a read-only call.
+            "writer",
+            vec![oracle_value.clone()],
+            vec![canvas_contracts::core::ViewResult {
+                contract: oracle_value.clone(),
+                method: "counted".to_string(),
+                args: vec![Value::UInt(3)],
+                result: None,
+            }],
+        ),
+    ];
+    for (index, (name, args, views)) in cases.into_iter().enumerate() {
+        let mut caller = Caller::anyone();
+        caller.views = views;
+        let mut interpreter = Interpreter::new(consumer.clone());
+        let evm_call = &evm["calls"][index];
+        match interpreter.call(name, &args, &caller) {
+            Ok(outcome) => {
+                assert_eq!(evm_call["ok"], true, "{name}: {evm_call}");
+                let result = outcome
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|event| event.event == "GraphResult")
+                    .map(|event| event.data[0].clone())
+                    .unwrap();
+                assert_eq!(evm_call["returnValue"], abi_word(&result), "{name}");
+            }
+            Err(abort) => {
+                assert_eq!(evm_call["ok"], false, "{name}: {evm_call}");
+                assert_eq!(
+                    evm_call["revertReason"].as_str(),
+                    expected_revert_reason(&abort).as_deref(),
+                    "{name}"
+                );
+                assert_eq!(
+                    expected_revert_reason(&abort).as_deref(),
+                    Some("VIEW_FAILED"),
+                    "{name}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        evm["calls"][0]["returnValue"],
+        format!("0x{:064x}", big * 100)
+    );
 }

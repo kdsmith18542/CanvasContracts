@@ -403,6 +403,19 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// The handler's result: the datum of its last top-level one-datum
+    /// `GraphResult` emit (what CCL `return <expr>` lowers to), if any.
+    pub fn result_operand(&self) -> Option<&Operand> {
+        self.body.iter().rev().find_map(|stmt| match stmt {
+            Stmt::Emit { event, data }
+                if event == graph_lowering::RESULT_EVENT && data.len() == 1 =>
+            {
+                Some(&data[0])
+            }
+            _ => None,
+        })
+    }
+
     pub fn to_cbor(&self) -> Cbor {
         let mut entries = vec![
             ("name", Cbor::Text(self.name.clone())),

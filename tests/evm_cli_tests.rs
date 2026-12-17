@@ -1011,6 +1011,12 @@ fn evm_cli_sign_build_and_verify_with_trusted_hybrid_signature() {
     let trust_file = dir.join("trusted-signers.json");
     std::fs::write(&ed_file, &signer.ed25519_seed_hex).unwrap();
     std::fs::write(&pq_file, &signer.ml_dsa_65_seed_hex).unwrap();
+    // The CLI refuses key files that others can read.
+    #[cfg(unix)]
+    for key in [&ed_file, &pq_file] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     std::fs::write(
         &trust_file,
         serde_json::to_string_pretty(&serde_json::json!({ "signers": [signer.trusted] })).unwrap(),
