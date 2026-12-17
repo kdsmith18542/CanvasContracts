@@ -721,9 +721,6 @@ signatures never satisfy `--trusted-signers`.
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
   sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
-  Live CDP runs verified packaging/tamper (509 B source; 7 checks), build/verify
-  (8 files, solc 0.8.30, 10 checks; ABI size tamper) and the local dry-run
-  below; each surfaced its expected error and cleaned the Downloads folder.
   Desktop bytecode build/verification: Tauri `evm_build_graph` (shared helper +
   `build_evm_artifact` + `EvmSolcCompiler::resolve(None)`; returns manifest/
   files, same 8 files as CLI), `evm_verify_build_command` (`verify_evm_build`
@@ -737,31 +734,35 @@ signatures never satisfy `--trusted-signers`.
   frontend `node_modules` pinned solc 0.8.30/OZ; not bundled into distributed
   desktop; no deployment. Tauri build test (skips if Node/solc unavailable)
   covers build→verify round-trip and ABI tamper rejection.
-  Desktop deployment dry-run: Tauri `evm_plan_command(manifest, deployer?)`
-  calls `plan_evm_deployment`; panel optional **Deployer address** +
-  **Dry-run local deployment** shows dry-run-only/local address/gas/
-  runtime-match/`broadcast: false`; invalid deployer alert clears result.
-  Tauri tests 6 add plan default/custom/invalid deployer + parity; live CDP
-  run showed 21,273 gas, 106 B runtime match and invalid-deployer alert.
-  No signing/broadcast/receipt.
+  Desktop dry-run: Tauri `evm_plan_command(manifest, deployer?)` + panel
+  optional **Deployer address**/**Dry-run local deployment** show local
+  address/gas/runtime match/`broadcast: false`; invalid deployer alerts and
+  clears result. Tauri tests 6 include plan parity; live CDP showed 21,273 gas,
+  106 B match.
   Local deployment dry-run: `evm plan --manifest <build>/canvas.evm-build.json
   [--deployer <ADDR>] [--solc-script FILE] [--harness-script FILE] [--json]`
-  runs verify-build, then deploys recorded bytecode via the local ethereumjs
-  harness (new prebuilt `bytecode`+`abi` mode) on an ephemeral Cancun EVM,
-  requires deployed runtime == `contract.runtime.hex`, and emits
-  `canvas.evm-deployment-plan.v1` with `network: local-ethereumjs`,
-  `hardfork: cancun`, `broadcast: false`, deployer/local address/gas,
-  hashes/lengths and limitation notes. No transaction signed/broadcast/stored
-  and no receipt; requires Node/ethereumjs/solc/OZ. Added `src/evm/plan.rs`
-  (`plan_evm_deployment`, `EvmDeploymentPlan`, `EVM_PLAN_*`,
-  `default_evm_harness_script`) and CLI `evm plan`.
-  Desktop network deployment/broadcast UI and a production EVM deployment path
-  or receipt remain unimplemented (`evm plan`/desktop dry-run are local only);
-  value-bearing non-native routes, typed cross-contract
-  arguments/return values, composite types and `VerifySignature` are refused
-  with reasons.
+  runs verify-build, deploys recorded bytecode via prebuilt-mode ethereumjs
+  harness on ephemeral Cancun EVM, requires runtime == `contract.runtime.hex`,
+  emits `canvas.evm-deployment-plan.v1` (`network: local-ethereumjs`,
+  `hardfork: cancun`, `broadcast: false`, local address/gas/hashes, notes).
+  No signing/broadcast/receipt; needs Node/ethereumjs/solc/OZ; `src/evm/plan.rs`
+  and CLI `evm plan`.
+  RPC deploy: `evm deploy` runs verify-build (optional `--trusted-signers`),
+  signs an EIP-1559 creation tx locally (`frontend/scripts/evm_tx.cjs`,
+  `@ethereumjs/tx`), broadcasts over JSON-RPC (`--rpc-url`/`CANVAS_EVM_RPC_URL`),
+  derives chain/nonce/fee/estimate unless overridden, waits for a receipt,
+  requires status 1 + expected sender+nonce contractAddress + `eth_getCode` ==
+  runtime, then writes `canvas.evm-deployment-receipt.v1` (report
+  `canvas.evm-deploy-report.v1` via `--json`). No key/raw tx/RPC URL persisted;
+  failures write no receipt; existing receipts refused pre-RPC. 2 tests in
+  `tests/evm_deploy_tests.rs` use test-only `evm_mock_rpc.cjs`; Rust API
+  `src/evm/deploy.rs` (`deploy_evm_artifact`, `EvmDeployOptions`).
+  Desktop network deployment/broadcast UI and richer retry/replacement/
+  finality handling remain unimplemented (CLI `evm deploy` is the real RPC
+  path); value-bearing non-native routes, typed cross-contract arguments/
+  return values, composite types and `VerifySignature` are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
-  `@ethereumjs/{evm,common,statemanager,util,block}@10.1.3`,
+  `@ethereumjs/{evm,common,statemanager,tx,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;
   `tests/evm_backend_tests.rs` (11 tests) compiles fixtures, typed token,
   two-state typestate and bounded-map contracts with solc when installed;

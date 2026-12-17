@@ -39,11 +39,12 @@ use canvas_contracts::{
     error::{CanvasError, CanvasResult},
     evm::{
         build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
-        package_evm_artifact, plan_evm_deployment, sign_evm_build, verify_evm_artifact,
-        verify_evm_build_with_trust, EvmArtifactInput, EvmCompilation, EvmSolcCompiler,
-        EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE,
-        EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA,
-        EVM_BUILD_SCHEMA, EVM_BUILD_SIG_FILE, SOLIDITY_PRAGMA,
+        deploy_evm_artifact, package_evm_artifact, parse_wei_amount, plan_evm_deployment,
+        sign_evm_build, verify_evm_artifact, verify_evm_build_with_trust, EvmArtifactInput,
+        EvmCompilation, EvmDeployOptions, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
+        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA,
+        EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA,
+        EVM_BUILD_SIG_FILE, SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -339,6 +340,54 @@ enum EvmCommands {
         /// Ed25519-only signature (never satisfies --trusted-signers)
         #[arg(long, default_value_t = false)]
         classical_only: bool,
+    },
+    /// Deploy a built EVM artifact over JSON-RPC (EIP-1559), verify its receipt and write a receipt
+    Deploy {
+        /// Path to canvas.evm-build.json inside the build directory
+        #[arg(short, long)]
+        manifest: String,
+        /// JSON-RPC endpoint URL (defaults to CANVAS_EVM_RPC_URL)
+        #[arg(long)]
+        rpc_url: Option<String>,
+        /// Expected chain id; if set, it must match eth_chainId before signing or broadcasting
+        #[arg(long)]
+        chain_id: Option<u64>,
+        /// Environment variable holding the secp256k1 private key (avoid passing keys in argv)
+        #[arg(long)]
+        private_key_env: Option<String>,
+        /// File holding the secp256k1 private key (0x-prefixed 32-byte hex)
+        #[arg(long)]
+        private_key_file: Option<String>,
+        /// Nonce override (default: eth_getTransactionCount at "pending")
+        #[arg(long)]
+        nonce: Option<u64>,
+        /// Gas limit override (default: eth_estimateGas for the creation bytecode)
+        #[arg(long)]
+        gas_limit: Option<u64>,
+        /// EIP-1559 max fee per gas in decimal wei or 0x hex (give with --max-priority-fee-per-gas)
+        #[arg(long)]
+        max_fee_per_gas: Option<String>,
+        /// EIP-1559 max priority fee per gas in decimal wei or 0x hex
+        #[arg(long)]
+        max_priority_fee_per_gas: Option<String>,
+        /// Seconds to wait for a transaction receipt (default: 120)
+        #[arg(long = "receipt-timeout-seconds")]
+        receipt_timeout_secs: Option<u64>,
+        /// Receipt file path (default: canvas.evm-deployment-receipt.json in the build directory)
+        #[arg(long)]
+        receipt_out: Option<String>,
+        /// Trusted signers policy JSON; require a valid hybrid build signature before deploying
+        #[arg(long)]
+        trusted_signers: Option<String>,
+        /// Node solc helper script (defaults to CANVAS_EVM_SOLC_SCRIPT or frontend/scripts/evm_solc.cjs)
+        #[arg(long)]
+        solc_script: Option<String>,
+        /// Node EIP-1559 transaction helper (defaults to CANVAS_EVM_TX_SCRIPT or frontend/scripts/evm_tx.cjs)
+        #[arg(long)]
+        tx_script: Option<String>,
+        /// Emit a `canvas.evm-deploy-report.v1` JSON report on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Dry-run deploying a built EVM artifact on the local ethereumjs EVM (no broadcast)
     Plan {
@@ -1139,6 +1188,51 @@ fn main() -> CanvasResult<()> {
                 },
                 *classical_only,
             )?,
+            EvmCommands::Deploy {
+                manifest,
+                rpc_url,
+                chain_id,
+                private_key_env,
+                private_key_file,
+                nonce,
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                receipt_timeout_secs,
+                receipt_out,
+                trusted_signers,
+                solc_script,
+                tx_script,
+                json,
+            } => {
+                let max_fee_per_gas = max_fee_per_gas
+                    .as_deref()
+                    .map(parse_wei_amount)
+                    .transpose()?;
+                let max_priority_fee_per_gas = max_priority_fee_per_gas
+                    .as_deref()
+                    .map(parse_wei_amount)
+                    .transpose()?;
+                evm_deploy(
+                    manifest,
+                    EvmDeployOptions {
+                        rpc_url: rpc_url.clone(),
+                        chain_id: *chain_id,
+                        private_key_env: private_key_env.clone(),
+                        private_key_file: private_key_file.clone(),
+                        nonce: *nonce,
+                        gas_limit: *gas_limit,
+                        max_fee_per_gas,
+                        max_priority_fee_per_gas,
+                        receipt_timeout_secs: *receipt_timeout_secs,
+                        receipt_out: receipt_out.as_deref().map(std::path::PathBuf::from),
+                        solc_script: solc_script.clone(),
+                        tx_script: tx_script.clone(),
+                    },
+                    trusted_signers.as_deref(),
+                    *json,
+                )?
+            }
             EvmCommands::Plan {
                 manifest,
                 deployer,
@@ -1742,6 +1836,42 @@ fn evm_sign_build(
         "Signed build manifest -> {} ({})",
         EVM_BUILD_SIG_FILE, entry.algorithm
     );
+    Ok(())
+}
+
+fn evm_deploy(
+    manifest: &str,
+    options: EvmDeployOptions,
+    trusted_signers: Option<&str>,
+    json: bool,
+) -> CanvasResult<()> {
+    let trust = load_trusted_signers(trusted_signers)?;
+    let report = deploy_evm_artifact(Path::new(manifest), &options, trust.as_ref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let receipt = &report.receipt;
+        info!(
+            "Deployed '{}' ({}) on chain {}",
+            receipt.contract_name, receipt.contract, receipt.chain_id
+        );
+        info!("Deployer: {} | nonce: {}", receipt.deployer, receipt.nonce);
+        info!("Contract address: {}", receipt.contract_address);
+        info!("Transaction: {} (EIP-1559)", receipt.transaction_hash);
+        info!("Block: {} ({})", receipt.block_number, receipt.block_hash);
+        info!(
+            "Gas used: {} / limit {}",
+            receipt.gas_used, receipt.gas_limit
+        );
+        if let Some(price) = &receipt.effective_gas_price_wei {
+            info!("Effective gas price: {price} wei");
+        }
+        info!(
+            "On-chain runtime code: {} bytes, matches contract.runtime.hex ({})",
+            receipt.deployed_runtime_bytes, receipt.deployed_runtime_sha256
+        );
+        info!("Deployment receipt written: {}", report.receipt_path);
+    }
     Ok(())
 }
 

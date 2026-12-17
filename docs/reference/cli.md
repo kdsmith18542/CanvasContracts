@@ -796,6 +796,59 @@ canvas-contracts evm verify-build --manifest dist/StorageRW.build/canvas.evm-bui
 | `--pq-key-env <VAR>` | Environment variable holding the ML-DSA-65 seed |
 | `--classical-only` | Ed25519-only signature; never satisfies `--trusted-signers` |
 
+### `evm deploy`
+
+Deploy a built EVM artifact as a real EIP-1559 contract-creation transaction
+over JSON-RPC. The command verifies the build first (optionally requiring a
+trusted hybrid signature with `--trusted-signers`), signs locally with a
+secp256k1 key from an environment variable or file, broadcasts via
+`eth_sendRawTransaction`, waits for a `eth_getTransactionReceipt` success, and
+requires the receipt's `contractAddress` and `eth_getCode` runtime bytes to
+match the build. Only then is `canvas.evm-deployment-receipt.v1` written;
+`--json` prints `canvas.evm-deploy-report.v1` (`receipt_path` + `receipt`).
+Failed, reverted, mismatched or timed-out deployments write no receipt. The
+receipt omits the private key, raw signed transaction and RPC URL.
+
+The endpoint comes from `--rpc-url` or `CANVAS_EVM_RPC_URL`; the key from
+`--private-key-env`/`--private-key-file` (or `CANVAS_EVM_DEPLOY_PRIVATE_KEY` if
+neither is given); keys are never accepted on argv. Without fee flags the
+command reads `eth_maxPriorityFeePerGas` and the latest block `baseFeePerGas`
+(max fee = `2 * baseFee + priority`); without `--gas-limit` it uses
+`eth_estimateGas`; without `--nonce` it uses the pending transaction count.
+Only EIP-1559 (London+) chains are supported, value is fixed to zero, and each
+invocation broadcasts one transaction with no automatic retry/replacement.
+Requires local Node, pinned solc, `@ethereumjs/tx@10.1.3` and
+resolvable OpenZeppelin imports for verification.
+
+```bash
+CANVAS_EVM_DEPLOY_PRIVATE_KEY=0x... \
+  canvas-contracts evm deploy --manifest dist/StorageRW.build/canvas.evm-build.json \
+  --rpc-url https://rpc.example --chain-id 31337 --trusted-signers keys/signer.json \
+  --receipt-out dist/StorageRW.build/deployment-receipt.json --json
+canvas-contracts evm deploy --manifest dist/StorageRW.build/canvas.evm-build.json \
+  --rpc-url http://127.0.0.1:8545 --private-key-file keys/deployer.key \
+  --nonce 7 --gas-limit 300000 --max-fee-per-gas 4000000000 \
+  --max-priority-fee-per-gas 2000000000 --receipt-timeout-seconds 60
+```
+
+| Option | Description |
+|--------|-------------|
+| `-m, --manifest <FILE>` | Build manifest (`canvas.evm-build.json`) path |
+| `--rpc-url <URL>` | JSON-RPC endpoint (or `CANVAS_EVM_RPC_URL`) |
+| `--chain-id <N>` | Expected chain id; must match `eth_chainId` before signing/broadcasting |
+| `--private-key-env <VAR>` | Environment variable holding the secp256k1 private key |
+| `--private-key-file <FILE>` | File holding the 0x-prefixed 32-byte secp256k1 private key |
+| `--nonce <N>` | Nonce override (default: `eth_getTransactionCount` at `"pending"`) |
+| `--gas-limit <N>` | Gas limit override (default: `eth_estimateGas`) |
+| `--max-fee-per-gas <WEI>` | EIP-1559 max fee per gas in decimal wei or 0x hex (give with priority fee) |
+| `--max-priority-fee-per-gas <WEI>` | EIP-1559 max priority fee per gas |
+| `--receipt-timeout-seconds <N>` | Receipt wait timeout (default: 120) |
+| `--receipt-out <FILE>` | Receipt path (default: `canvas.evm-deployment-receipt.json` in the build directory; existing files are never overwritten) |
+| `--trusted-signers <FILE>` | Trusted signers policy JSON (or `CANVAS_TRUSTED_SIGNERS`); require a trusted hybrid build signature before deploying |
+| `--solc-script <FILE>` | Node solc helper script for build verification |
+| `--tx-script <FILE>` | Node transaction helper script (default `CANVAS_EVM_TX_SCRIPT` or `frontend/scripts/evm_tx.cjs`) |
+| `--json` | Emit a `canvas.evm-deploy-report.v1` JSON report on stdout |
+
 ### `evm plan`
 
 Run a local deployment dry-run/preflight for a built EVM artifact. First

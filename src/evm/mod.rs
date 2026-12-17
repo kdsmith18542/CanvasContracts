@@ -47,6 +47,15 @@ pub use plan::{
     EVM_PLAN_SCHEMA,
 };
 
+mod deploy;
+pub use deploy::{
+    default_evm_tx_script, deploy_evm_artifact, parse_wei_amount, EvmDeployOptions,
+    EvmDeploymentReceipt, EvmDeploymentReport, EVM_DEPLOY_DEFAULT_TIMEOUT_SECS,
+    EVM_DEPLOY_MAX_CHAIN_ID, EVM_DEPLOY_NOTES, EVM_DEPLOY_PRIVATE_KEY_ENV, EVM_DEPLOY_RECEIPT_FILE,
+    EVM_DEPLOY_RECEIPT_POLL_MS, EVM_DEPLOY_RECEIPT_SCHEMA, EVM_DEPLOY_REPORT_SCHEMA,
+    EVM_DEPLOY_RPC_URL_ENV, EVM_DEPLOY_TX_SCRIPT_ENV,
+};
+
 /// Schema identifier recorded by callers that emit EVM backend results.
 pub const EVM_BACKEND_SCHEMA: &str = "canvas.evm-solidity.v1";
 /// Pinned Solidity language/compiler compatibility for generated source.

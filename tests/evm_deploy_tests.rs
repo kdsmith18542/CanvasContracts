@@ -1,0 +1,556 @@
+use canvas_contracts::evm::evm_build_manifest_sha256;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+const DEPLOYER: &str = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
+const CONTRACT_ADDRESS: &str = "0xae519fc2ba8e6ffe6473195c092bf1bae986ff90";
+const TEST_PRIVATE_KEY: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+fn cli_exe() -> &'static str {
+    env!("CARGO_BIN_EXE_canvas-contracts")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("canvas-evm-deploy-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn toolchain_ready() -> bool {
+    let frontend = repo_root().join("frontend");
+    for script in ["evm_solc.cjs", "evm_tx.cjs", "evm_mock_rpc.cjs"] {
+        if !frontend.join("scripts").join(script).is_file() {
+            return false;
+        }
+    }
+    if !frontend.join("node_modules/solc").exists() {
+        return false;
+    }
+    Command::new("node")
+        .arg("-e")
+        .arg(
+            "require.resolve('solc'); require.resolve('@ethereumjs/tx'); require.resolve('@ethereumjs/common'); require.resolve('@ethereumjs/util')",
+        )
+        .current_dir(&frontend)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn run_evm(subcommand: &str, args: &[&str]) -> Output {
+    Command::new(cli_exe())
+        .current_dir(repo_root())
+        .arg("evm")
+        .arg(subcommand)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run canvas-contracts evm {subcommand}: {error}"))
+}
+
+fn parse_json(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "command failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("requested JSON report must be valid JSON")
+}
+
+fn assert_failure_contains(output: &Output, needle: &str) {
+    assert!(
+        !output.status.success(),
+        "command should fail; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(needle),
+        "stderr should contain {needle:?}; got:\n{stderr}"
+    );
+}
+
+fn read_trimmed(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .trim()
+        .to_string()
+}
+
+fn build_simple_fixture(root: &Path) -> PathBuf {
+    let bundle = root.join("build");
+    let fixture = repo_root().join("tests/fixtures/simple_arithmetic.json");
+    let output = run_evm(
+        "build",
+        &[
+            "--input",
+            &path_string(&fixture),
+            "--out",
+            &path_string(&bundle),
+            "--json",
+        ],
+    );
+    let _ = parse_json(&output);
+    bundle
+}
+
+fn write_mock_config(
+    root: &Path,
+    name: &str,
+    capture_path: &Path,
+    runtime_code: &str,
+    overrides: Value,
+) -> PathBuf {
+    let mut config = json!({
+        "chainId": 31337,
+        "nonce": 0,
+        "maxPriorityFeePerGas": "1000000000",
+        "baseFeePerGas": "1000000000",
+        "gasEstimate": 250000,
+        "gasUsed": 210000,
+        "runtimeCode": runtime_code,
+        "captureFile": path_string(capture_path),
+    });
+    if let Some(overrides) = overrides.as_object() {
+        let object = config.as_object_mut().expect("mock config object");
+        for (key, value) in overrides {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    let path = root.join(name);
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    path
+}
+
+struct MockRpc {
+    child: Child,
+    url: String,
+}
+
+impl MockRpc {
+    fn start(config_path: &Path) -> Self {
+        let mut child = Command::new("node")
+            .arg(repo_root().join("frontend/scripts/evm_mock_rpc.cjs"))
+            .arg(config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mock JSON-RPC server");
+        let stdout = child.stdout.take().expect("mock stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read mock URL");
+        if read == 0 || line.trim().is_empty() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            let _ = child.kill();
+            panic!("mock JSON-RPC server did not start: {stderr}");
+        }
+        let value: Value = serde_json::from_str(line.trim())
+            .unwrap_or_else(|error| panic!("mock URL line is not JSON: {error}: {line}"));
+        let url = value["url"]
+            .as_str()
+            .expect("mock startup JSON must contain url")
+            .to_string();
+        Self { child, url }
+    }
+}
+
+impl Drop for MockRpc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_capture(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read capture {}: {error}", path.display()));
+    serde_json::from_str(&text).expect("capture file must be valid JSON")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deploy_against_mock(
+    root: &Path,
+    label: &str,
+    manifest: &Path,
+    key_path: &Path,
+    runtime_code: &str,
+    overrides: Value,
+    chain_id: Option<&str>,
+    extra_args: &[&str],
+) -> (Output, Value) {
+    let capture_path = root.join(format!("capture-{label}.json"));
+    let config_path = write_mock_config(
+        root,
+        &format!("mock-{label}.json"),
+        &capture_path,
+        runtime_code,
+        overrides,
+    );
+    let mock = MockRpc::start(&config_path);
+    let mut args: Vec<String> = vec![
+        "--manifest".to_string(),
+        path_string(manifest),
+        "--rpc-url".to_string(),
+        mock.url.clone(),
+        "--private-key-file".to_string(),
+        path_string(key_path),
+        "--receipt-timeout-seconds".to_string(),
+        "5".to_string(),
+        "--json".to_string(),
+    ];
+    if let Some(chain_id) = chain_id {
+        args.push("--chain-id".to_string());
+        args.push(chain_id.to_string());
+    }
+    for extra in extra_args {
+        args.push((*extra).to_string());
+    }
+    let output = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .arg("evm")
+        .arg("deploy")
+        .args(&args)
+        .output()
+        .expect("run canvas-contracts evm deploy");
+    let capture = read_capture(&capture_path);
+    (output, capture)
+}
+
+fn calls(capture: &Value) -> Vec<String> {
+    capture["calls"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn evm_cli_deploy_broadcasts_eip1559_verifies_receipt_and_writes_receipt() {
+    if !toolchain_ready() {
+        eprintln!("skipping EVM deploy test: Node/solc/@ethereumjs dependencies unavailable");
+        return;
+    }
+    let root = temp_dir("ok");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let manifest = canvas_contracts::evm::read_evm_build_manifest(&manifest_path).unwrap();
+    let manifest_value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let bytecode = read_trimmed(&bundle.join("contract.bytecode.hex"));
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+
+    // Sign the build and require that trusted signature during deployment.
+    let signer = canvas_contracts::artifact::generate_signer("deploy-signer");
+    let ed_file = root.join("deploy-signer.ed25519.key");
+    let pq_file = root.join("deploy-signer.ml-dsa-65.key");
+    let trust_file = root.join("trusted-signers.json");
+    std::fs::write(&ed_file, &signer.ed25519_seed_hex).unwrap();
+    std::fs::write(&pq_file, &signer.ml_dsa_65_seed_hex).unwrap();
+    std::fs::write(
+        &trust_file,
+        serde_json::to_string_pretty(&json!({ "signers": [signer.trusted] })).unwrap(),
+    )
+    .unwrap();
+    let signed = run_evm(
+        "sign-build",
+        &[
+            "--manifest",
+            &manifest_arg,
+            "--key-file",
+            &path_string(&ed_file),
+            "--pq-key-file",
+            &path_string(&pq_file),
+        ],
+    );
+    assert!(
+        signed.status.success(),
+        "evm sign-build failed: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    let capture_path = root.join("capture.json");
+    let config_path = write_mock_config(
+        &root,
+        "mock-ok.json",
+        &capture_path,
+        &runtime_code,
+        json!({ "pendingReceiptCalls": 1 }),
+    );
+    let mock = MockRpc::start(&config_path);
+    let trust_arg = path_string(&trust_file);
+    let output = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--rpc-url",
+            &mock.url,
+            "--chain-id",
+            "31337",
+            "--private-key-file",
+            &path_string(&key_path),
+            "--trusted-signers",
+            &trust_arg,
+            "--receipt-timeout-seconds",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("run canvas-contracts evm deploy");
+    let report = parse_json(&output);
+    let capture = read_capture(&capture_path);
+    let url = mock.url.clone();
+    drop(mock);
+
+    assert_eq!(report["schema"], "canvas.evm-deploy-report.v1");
+    let expected_receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
+    assert_eq!(report["receipt_path"], path_string(&expected_receipt_path));
+    assert!(expected_receipt_path.is_file());
+    let receipt_text = std::fs::read_to_string(&expected_receipt_path).unwrap();
+    let receipt_file: Value = serde_json::from_str(&receipt_text).unwrap();
+    assert_eq!(receipt_file, report["receipt"]);
+    let receipt = &report["receipt"];
+    assert_eq!(receipt["schema"], "canvas.evm-deployment-receipt.v1");
+    assert_eq!(receipt["backend_schema"], "canvas.evm-solidity.v1");
+    assert_eq!(receipt["build_schema"], "canvas.evm-build.v1");
+    assert_eq!(receipt["contract_name"], "CanvasSimple_Arithmetic");
+    assert_eq!(receipt["chain_id"], 31337);
+    assert_eq!(receipt["transaction_type"], "eip-1559");
+    assert_eq!(receipt["deployer"], DEPLOYER);
+    assert_eq!(receipt["nonce"], 0);
+    assert_eq!(receipt["contract_address"], CONTRACT_ADDRESS);
+    let tx_hash = receipt["transaction_hash"].as_str().unwrap();
+    assert_eq!(tx_hash.len(), 66);
+    assert!(tx_hash.starts_with("0x"));
+    assert_eq!(receipt["block_number"], 17);
+    assert_eq!(receipt["block_hash"], format!("0x{}", "ab".repeat(32)));
+    assert_eq!(receipt["gas_used"], 210000);
+    assert_eq!(receipt["gas_limit"], 250000);
+    assert_eq!(receipt["effective_gas_price_wei"], "2000000000");
+    assert_eq!(receipt["max_fee_per_gas_wei"], "3000000000");
+    assert_eq!(receipt["max_priority_fee_per_gas_wei"], "1000000000");
+    assert_eq!(receipt["value_wei"], "0");
+    assert_eq!(receipt["confirmed"], true);
+    assert_eq!(receipt["on_chain_code_verified"], true);
+    assert_eq!(receipt["source_sha256"], manifest_value["source_sha256"]);
+    assert_eq!(
+        receipt["bytecode_sha256"],
+        manifest_value["bytecode_sha256"]
+    );
+    assert_eq!(receipt["bytecode_bytes"], manifest_value["bytecode_bytes"]);
+    assert_eq!(
+        receipt["runtime_bytecode_sha256"],
+        manifest_value["runtime_bytecode_sha256"]
+    );
+    assert_eq!(
+        receipt["deployed_runtime_bytes"],
+        manifest_value["runtime_bytecode_bytes"]
+    );
+    assert_eq!(
+        receipt["deployed_runtime_sha256"],
+        manifest_value["runtime_bytecode_sha256"]
+    );
+    assert_eq!(receipt["runtime_matches_build"], true);
+    assert_eq!(
+        receipt["build_manifest_sha256"],
+        evm_build_manifest_sha256(&manifest).unwrap()
+    );
+    assert_eq!(receipt["notes"].as_array().map(Vec::len), Some(4));
+    assert!(receipt_text.contains("written only after"));
+    // Secrets/endpoints/raw transactions are not persisted.
+    assert!(!receipt_text.contains(TEST_PRIVATE_KEY));
+    assert!(!receipt_text.contains(&format!("0x{}", "11".repeat(32))));
+    assert!(!receipt_text.contains("127.0.0.1"));
+    assert!(!receipt_text.contains(&url));
+    assert!(!receipt_text.contains("rawTransaction"));
+
+    assert_eq!(
+        calls(&capture),
+        vec![
+            "eth_chainId",
+            "eth_getTransactionCount",
+            "eth_maxPriorityFeePerGas",
+            "eth_getBlockByNumber",
+            "eth_estimateGas",
+            "eth_sendRawTransaction",
+            "eth_getTransactionReceipt",
+            "eth_getTransactionReceipt",
+            "eth_getCode",
+        ]
+    );
+    assert_eq!(capture["receiptPolls"], 2);
+    assert_eq!(capture["codeFor"], CONTRACT_ADDRESS);
+    let tx = &capture["tx"];
+    assert_eq!(tx["sender"], DEPLOYER);
+    assert_eq!(tx["chainId"], "31337");
+    assert_eq!(tx["nonce"], "0");
+    assert_eq!(tx["gasLimit"], "250000");
+    assert_eq!(tx["maxFeePerGas"], "3000000000");
+    assert_eq!(tx["maxPriorityFeePerGas"], "1000000000");
+    assert_eq!(tx["value"], "0");
+    assert_eq!(tx["data"], bytecode.to_ascii_lowercase());
+    assert_eq!(tx["computedContractAddress"], CONTRACT_ADDRESS);
+    assert_eq!(tx["computedHash"], tx_hash);
+    assert!(tx["raw"].as_str().unwrap().starts_with("0x02"));
+    assert!(!receipt_text.contains(tx["raw"].as_str().unwrap()));
+    assert_eq!(capture["sent"]["transactionHash"], tx_hash);
+    assert_eq!(capture["sent"]["contractAddress"], CONTRACT_ADDRESS);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evm_cli_deploy_refuses_wrong_chain_reverted_code_mismatch_and_existing_receipt() {
+    if !toolchain_ready() {
+        eprintln!(
+            "skipping EVM deploy failure test: Node/solc/@ethereumjs dependencies unavailable"
+        );
+        return;
+    }
+    let root = temp_dir("fail");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let key_path = root.join("deploy.key");
+    std::fs::write(&key_path, TEST_PRIVATE_KEY).unwrap();
+    let expected_receipt = bundle.join("canvas.evm-deployment-receipt.json");
+
+    // Wrong --chain-id: fail before signing/broadcasting and write no receipt.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "chain-mismatch",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({}),
+        Some("1"),
+        &[],
+    );
+    assert_failure_contains(&output, "chain id mismatch");
+    assert_failure_contains(&output, "RPC reports 31337");
+    assert!(!expected_receipt.exists());
+    assert_eq!(calls(&capture), vec!["eth_chainId"]);
+    assert!(capture["tx"].is_null());
+
+    // Reverted receipt: no receipt file, and the error identifies the revert.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "reverted",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({ "receiptStatus": "0x0" }),
+        Some("31337"),
+        &[],
+    );
+    assert_failure_contains(&output, "was reverted");
+    assert_failure_contains(&output, "receipt status 0");
+    assert!(!expected_receipt.exists());
+    assert!(calls(&capture).contains(&"eth_sendRawTransaction".to_string()));
+    assert!(calls(&capture).contains(&"eth_getTransactionReceipt".to_string()));
+
+    // On-chain code mismatch: fail closed and write no receipt.
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "code-mismatch",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({ "codeOverride": "0x60006000" }),
+        Some("31337"),
+        &[],
+    );
+    assert_failure_contains(
+        &output,
+        "on-chain runtime code does not match contract.runtime.hex",
+    );
+    assert!(!expected_receipt.exists());
+    assert_eq!(capture["codeFor"], CONTRACT_ADDRESS);
+    assert!(calls(&capture).contains(&"eth_sendRawTransaction".to_string()));
+
+    // An existing receipt path is refused before any RPC call is made.
+    std::fs::write(&expected_receipt, "{}\n").unwrap();
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "existing-receipt",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({}),
+        Some("31337"),
+        &[],
+    );
+    assert_failure_contains(&output, "deployment receipt already exists");
+    assert_failure_contains(&output, "refusing to overwrite");
+    assert!(calls(&capture).is_empty());
+    assert_eq!(std::fs::read_to_string(&expected_receipt).unwrap(), "{}\n");
+    std::fs::remove_file(&expected_receipt).unwrap();
+
+    // A trust policy on an unsigned build fails before any broadcast.
+    let signer = canvas_contracts::artifact::generate_signer("missing-signer");
+    let trust_file = root.join("trusted-signers.json");
+    std::fs::write(
+        &trust_file,
+        serde_json::to_string_pretty(&json!({ "signers": [signer.trusted] })).unwrap(),
+    )
+    .unwrap();
+    let trust_arg = path_string(&trust_file);
+    let (output, capture) = run_deploy_against_mock(
+        &root,
+        "unsigned-trust",
+        &manifest_path,
+        &key_path,
+        &runtime_code,
+        json!({}),
+        Some("31337"),
+        &["--trusted-signers", trust_arg.as_str()],
+    );
+    assert_failure_contains(&output, "not signed");
+    assert!(calls(&capture).is_empty());
+    assert!(!expected_receipt.exists());
+
+    // Invalid fee flag text is rejected before any RPC call; values are not deployable.
+    let bad_fee = Command::new(cli_exe())
+        .current_dir(repo_root())
+        .args([
+            "evm",
+            "deploy",
+            "--manifest",
+            &manifest_arg,
+            "--private-key-file",
+            &path_string(&key_path),
+            "--max-fee-per-gas",
+            "not-a-number",
+        ])
+        .output()
+        .expect("run invalid-fee deploy");
+    assert_failure_contains(&bad_fee, "invalid wei amount");
+    let _ = std::fs::remove_dir_all(root);
+}

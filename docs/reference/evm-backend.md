@@ -33,19 +33,23 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 `AccessControl` role guards; compiling role-guarded output requires the
 `@openzeppelin/contracts/access/AccessControl.sol` import to be available.
 
-This is a prototype, not yet a production deployment target. It is available
-through the library API and the `evm compile`/`evm package`/`evm verify`/
-`evm build`/`evm verify-build`/`evm sign-build`/`evm plan` CLI commands. `evm package` emits a verifiable
+This is a prototype backend for a narrow CoreIR subset, not a full production
+EVM toolchain; the CLI now includes a real EIP-1559 JSON-RPC deployment path
+(`evm deploy`) with verified receipts. It is available through the library API
+and the `evm compile`/`evm package`/`evm verify`/`evm build`/`evm verify-build`/
+`evm sign-build`/`evm deploy`/`evm plan` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
 (see below). The desktop editor includes a Solidity preview, source artifact
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
 `evm_verify_artifact`) and, when local Node + pinned solc are available, ABI/
 creation/runtime bytecode build and `evm verify-build` recompilation
-(`evm_build_graph`, `evm_verify_build_command`) plus local deployment dry-run.
-There is no network deployment/broadcast UI or path and no deployment receipt
-(`evm plan` is only a local dry-run),
-OpenZeppelin/ERC-7201 layout, proxy/UUPS wrapper or production EVM node. The
-local EVM execution harness is a test oracle only.
+(`evm_build_graph`, `evm_verify_build_command`) plus local deployment dry-run
+(`evm_plan_command`). The desktop has no network deployment/broadcast UI;
+`evm plan` is local-only while the CLI `evm deploy` broadcasts a verified build
+and writes a verified deployment receipt. There is still no OpenZeppelin/
+ERC-7201 storage layout, proxy/UUPS wrapper, automatic retry/replacement or
+production EVM node integration. The
+local EVM execution harness and mock JSON-RPC server are test oracles only.
 
 ## Supported CoreIR subset
 
@@ -510,6 +514,86 @@ Rust API: `evm::{plan_evm_deployment, EvmDeploymentPlan,
 default_evm_harness_script}` with `EVM_PLAN_*` and `EVM_HARNESS_SCRIPT_ENV`
 constants.
 
+## RPC deployment (`evm deploy`)
+
+`evm deploy --manifest <DIR>/canvas.evm-build.json --rpc-url <URL>
+[--chain-id <N>] (--private-key-env <VAR> | --private-key-file <FILE>)
+[--trusted-signers <FILE>] [--nonce <N>] [--gas-limit <N>]
+[--max-fee-per-gas <WEI> --max-priority-fee-per-gas <WEI>]
+[--receipt-timeout-seconds <N>] [--receipt-out <FILE>] [--solc-script <FILE>]
+[--tx-script <FILE>] [--json]` performs a real EIP-1559 contract-creation
+deployment:
+
+1. It resolves the JSON-RPC URL (`--rpc-url` > `CANVAS_EVM_RPC_URL`) and a
+   secp256k1 private key (`--private-key-env` or `--private-key-file`; if
+   neither, `CANVAS_EVM_DEPLOY_PRIVATE_KEY`). Keys are never accepted on argv
+   and are not logged; the Node helper receives one on stdin.
+2. It runs full `verify_evm_build_with_trust` (source + 10-check recompilation),
+   optionally requiring a trusted hybrid build signature with
+   `--trusted-signers`/`CANVAS_TRUSTED_SIGNERS`. An unsigned or untrusted build
+   fails before any RPC call when a trust policy is given.
+3. It refuses an existing receipt path (default
+   `<build>/canvas.evm-deployment-receipt.json`; override with `--receipt-out`)
+   before touching the network.
+4. `frontend/scripts/evm_tx.cjs` (Node, `@ethereumjs/tx@10.1.3` +
+   `@ethereumjs/common`/`util`) derives the sender address from the key and
+   later signs the creation transaction locally. The helper verifies its own
+   signature, re-decodes the serialized transaction and checks sender, chain
+   id, nonce, fees, gas limit, value and data. It performs no network I/O.
+5. RPC flow: `eth_chainId` (must match `--chain-id` when supplied; supported
+   chain-id range 1..=2^53-1), `eth_getTransactionCount(deployer, "pending")`
+   unless `--nonce` is given, `eth_maxPriorityFeePerGas` plus latest block
+   `baseFeePerGas` unless explicit fee flags are given (both or neither; default
+   max fee = `2 * baseFee + priority`), and `eth_estimateGas({from, data})`
+   unless `--gas-limit` is given. A latest block without `baseFeePerGas` is
+   refused: only EIP-1559 (London+) chains are supported.
+6. It signs an EIP-1559 transaction (type `0x02`, no `to`, value 0, creation
+   bytecode data), broadcasts it with `eth_sendRawTransaction`, requires the
+   returned hash to equal the locally computed signed hash, then polls
+   `eth_getTransactionReceipt` until non-null or timeout (default 120 s).
+7. The receipt must have matching `transactionHash`, `status == 0x1`,
+   `contractAddress` equal to the locally expected sender+nonce address,
+   matching `from`, null/absent `to`, and present `blockNumber`, `blockHash` and
+   `gasUsed`. Then `eth_getCode(contractAddress, "latest")` must equal
+   `contract.runtime.hex` byte-for-byte.
+8. Only then is `canvas.evm-deployment-receipt.v1` written (pretty JSON,
+   default path or `--receipt-out`), and `--json` prints
+   `canvas.evm-deploy-report.v1` as `{schema, receipt_path, receipt}`. Failed,
+   reverted, mismatched or timed-out deployments write no receipt; if a
+   broadcast later fails to write its receipt, the error names the transaction
+   hash.
+
+`canvas.evm-deployment-receipt.v1` records backend/build/contract metadata,
+chain id, EIP-1559 transaction type, deployer, nonce, contract address,
+transaction hash, block number/hash, gas used/limit, effective/max/priority
+fees and value, `confirmed: true`, `on_chain_code_verified: true`, source/
+bytecode/runtime hashes and lengths, deployed runtime code length/hash,
+`runtime_matches_build: true`, canonical `build_manifest_sha256`, and four
+limitation notes. It intentionally contains no private key, signed raw
+transaction, or RPC URL (so endpoint credentials are not persisted).
+
+`evm deploy` broadcasts exactly one transaction per invocation and has no
+automatic retry, replacement transaction, EIP-4844/blob, legacy-transaction or
+finality/reorg handling beyond the returned receipt. Value is fixed to zero and
+the generated constructors take no arguments. It never overwrites a receipt.
+The CLI has this RPC broadcast path and receipt; the desktop editor still has
+no network deployment UI. `frontend/scripts/evm_mock_rpc.cjs` is a test-only
+mock JSON-RPC server that decodes submitted EIP-1559 transactions with
+`@ethereumjs/tx` and can simulate delayed/reverted receipts or mismatched
+code; it is never used by the deploy command itself.
+
+Rust API: `evm::{deploy_evm_artifact, EvmDeployOptions,
+EvmDeploymentReceipt, EvmDeploymentReport, default_evm_tx_script,
+parse_wei_amount}` with `EVM_DEPLOY_*` constants. `tests/evm_deploy_tests.rs`
+(2 tests) covers the signed-build trusted deployment happy path (helper
+transaction fields, fee/gas/nonce RPC calls, two receipt polls, receipt file,
+code/hash/address parity, no secret/URL/raw-tx persistence) and fail-closed
+guards for wrong chain id, reverted receipt, on-chain code mismatch, existing
+receipt refusal before RPC, unsigned build under a trust policy, and invalid
+fee flag text; tests skip if Node/solc/`@ethereumjs` dependencies are missing.
+The manual pre-test smoke run with explicit `--nonce`/`--gas-limit`/fee flags
+and `--receipt-out` also produced a verified receipt.
+
 ## Verification
 
 `tests/evm_backend_tests.rs` (11 tests) generates Solidity for the lowered
@@ -706,11 +790,12 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: desktop network deployment/broadcast UI and
-a production deployment path/receipts (the local `evm plan` dry-run and its
-desktop preview are not network deployments), typed cross-contract
-arguments/return values and interface imports, signature parity, broader
+Remaining EVM work is substantial: a desktop network deployment/broadcast UI,
+richer deployment lifecycle handling (retries, replacement transactions and
+finality beyond the returned receipt), typed cross-contract arguments/return
+values and interface imports, signature parity (`VerifySignature` is still
+refused; no trusted Solidity Ed25519 verifier is integrated), broader
 edge-case execution vectors (including richer unit usage),
-OpenZeppelin and upgradeable storage layout, and
+OpenZeppelin/upgradeable storage layout, and
 audit/native-tool integration (solc plus the local EVM harness are only the
 first gates).
