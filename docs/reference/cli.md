@@ -809,6 +809,11 @@ match the build. Only then is `canvas.evm-deployment-receipt.v1` written;
 Failed, reverted, mismatched or timed-out deployments write no receipt. The
 receipt omits the private key, raw signed transaction and RPC URL.
 
+The desktop **Solidity** panel's **Network deployment (JSON-RPC)** section
+mirrors this command using the **Build manifest path**; keys are supplied only
+as an environment-variable name or key-file path (never raw key material), and
+the panel shows the verified receipt card or a `role="alert"` error.
+
 The endpoint comes from `--rpc-url` or `CANVAS_EVM_RPC_URL`; the key from
 `--private-key-env`/`--private-key-file` (or `CANVAS_EVM_DEPLOY_PRIVATE_KEY` if
 neither is given); keys are never accepted on argv. Without fee flags the

@@ -34,8 +34,8 @@ dependencies. `@openzeppelin/contracts@5.6.1` is pinned for generated
 `@openzeppelin/contracts/access/AccessControl.sol` import to be available.
 
 This is a prototype backend for a narrow CoreIR subset, not a full production
-EVM toolchain; the CLI now includes a real EIP-1559 JSON-RPC deployment path
-(`evm deploy`) with verified receipts. It is available through the library API
+EVM toolchain; the CLI and desktop now include a real EIP-1559 JSON-RPC
+deployment path with verified receipts. It is available through the library API
 and the `evm compile`/`evm package`/`evm verify`/`evm build`/`evm verify-build`/
 `evm sign-build`/`evm deploy`/`evm plan` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
@@ -43,10 +43,10 @@ source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
 `evm_verify_artifact`) and, when local Node + pinned solc are available, ABI/
 creation/runtime bytecode build and `evm verify-build` recompilation
-(`evm_build_graph`, `evm_verify_build_command`) plus local deployment dry-run
-(`evm_plan_command`). The desktop has no network deployment/broadcast UI;
-`evm plan` is local-only while the CLI `evm deploy` broadcasts a verified build
-and writes a verified deployment receipt. There is still no OpenZeppelin/
+(`evm_build_graph`, `evm_verify_build_command`), local deployment dry-run
+(`evm_plan_command`) and a network deployment form (`evm_deploy_command`).
+`evm plan` is local-only while CLI and desktop `evm deploy` broadcast a verified
+build and write a verified deployment receipt. There is still no OpenZeppelin/
 ERC-7201 storage layout, proxy/UUPS wrapper, automatic retry/replacement or
 production EVM node integration. The
 local EVM execution harness and mock JSON-RPC server are test oracles only.
@@ -267,8 +267,8 @@ The panel also offers a **Bytecode build (pinned solc)** section:
 This desktop build path is a local dev-checkout feature: it requires Node, the
 frontend `node_modules` (`solc@0.8.30`, `@openzeppelin/contracts@5.6.1`) and
 the helper script to be available. It does not bundle solc/Node into a
-distributed desktop application and does not deploy to a network or broadcast.
-Desktop integration remains local-only.
+distributed desktop application; the build path itself does not deploy or
+broadcast (the separate network deployment form below does).
 
 The panel also exposes the local deployment dry-run through
 `evm_plan_command(manifest, deployer)`:
@@ -284,8 +284,42 @@ The panel also exposes the local deployment dry-run through
   verification/harness failures appear in `role="alert"` and clear stale plan
   results; regenerating/changing the graph resets plan state.
 - no transaction is signed, broadcast or stored and no receipt is written.
-  This remains local-only and requires Node/ethereumjs/solc/OZ; there is no
-  desktop network deployment flow.
+  This dry-run remains local-only and requires Node/ethereumjs/solc/OZ; the
+  separate network deployment form below is the real broadcast path.
+
+The panel also exposes real network deployment through `evm_deploy_command`,
+which calls the same `deploy_evm_artifact` library function as the CLI:
+
+- `EvmDeployRequest` (camelCase JSON) carries the build manifest path, RPC URL,
+  optional chain id, nonce, gas limit, EIP-1559 max/priority fee strings,
+  receipt timeout/output path, trusted-signers path, solc/tx helper overrides,
+  and **either a private-key environment-variable name or a key-file path**.
+  Raw key material never crosses the Tauri IPC boundary and is never held in
+  frontend state. Empty optional strings become `None`; fee strings are parsed
+  with `parse_wei_amount`, and a trusted-signers path is loaded before calling
+  `deploy_evm_artifact`.
+- The Tauri command is asynchronous and runs the blocking deploy implementation
+  on `tauri::async_runtime::spawn_blocking`: the deploy code uses
+  `reqwest::blocking::Client`, and constructing that blocking runtime directly
+  inside an async command could panic/hang. The Tauri unit test exercises this
+  async wrapper through `block_on`, not only the sync helper.
+- The panel section **Network deployment (JSON-RPC)** sits below the local
+  dry-run and reuses the **Build manifest path**. Basic fields are JSON-RPC URL,
+  chain id (optional), receipt timeout seconds, private-key environment
+  variable, private-key file path and trusted-signers file; a collapsed
+  **Advanced deployment options** group has nonce, gas limit, max fee per gas,
+  priority fee per gas and receipt output path. If both key fields are blank,
+  the backend falls back to `CANVAS_EVM_DEPLOY_PRIVATE_KEY`. The button is
+  clearly labelled **Deploy over JSON-RPC (broadcasts transaction)**.
+- Success shows a receipt card (**Receipt written**, contract address,
+  transaction hash, deployer/nonce, chain/block, gas used/limit, runtime match,
+  `confirmed: true`, receipt path). Failures such as wrong chain id, revert,
+  timeout, code mismatch or existing receipt appear in `role="alert"` and clear
+  the previous receipt card. Inputs and result reset when the graph changes or a
+  new build starts; the RPC URL and key-source paths are not persisted.
+- `TauriService.evmDeploy(request)` and `EvmDeployRequest` /
+  `EvmDeployReportResult` / `EvmDeploymentReceiptResult` types wrap the
+  request/report, and the generated receipt is identical to the CLI's.
 
 Tauri command unit tests in `frontend/src-tauri/src/main.rs` cover successful
 source/hash generation and the `dormancy_oracle` backend refusal, source
@@ -293,9 +327,11 @@ packaging → verify round-trip, non-empty output preservation, tampered-source
 rejection, default-folder name sanitization, and local pinned-solc build/verify
 with ABI tamper rejection, plus `evm_plan_command` local dry-run
 (schema/`broadcast: false`/gas/address/runtime parity, custom and invalid
-deployer)
-(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 6 tests; the
-build/plan tests skip if Node/solc/ethereumjs are unavailable). A live
+deployer) and `evm_deploy_command` through its async wrapper (wrong-chain
+refusal, then a mock-RPC broadcast with delayed receipt, receipt/capture/privacy
+assertions and `spawn_blocking` runtime safety)
+(`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 7 tests; the
+build/plan/deploy tests skip if Node/solc/ethereumjs are unavailable). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
 graph, generated `CanvasMyContract` (509 bytes), saw the prefilled
 `Downloads/CanvasMyContract.evm` folder, clicked **Package & verify** (four
@@ -322,6 +358,27 @@ local address `0xcb5e6c71453ca7b77d1bdce5d5bbac1c3ef28730`, gas used `21273`,
 again showed `deployer must be a 0x-prefixed 20-byte hex address, found
 not-an-address` and removed the plan card. The build folder was cleaned
 afterward.
+
+A fourth live CDP run exercised the network deployment form after the same
+build/verify flow against `evm_mock_rpc.cjs`: entering the mock RPC URL, a key
+file path and chain id `1` produced the `role="alert"` message `chain id
+mismatch: --chain-id 1, but RPC reports 31337; refusing to sign or broadcast`
+and no receipt card. Correcting the chain id to `31337` produced **Receipt
+written | CanvasMyContract** with contract
+`0xae519fc2ba8e6ffe6473195c092bf1bae986ff90`, transaction
+`0x8d12753eb3abaefbeaca6e270088f77eff6e27f90c51b215ec0e208e1e4b1a38`,
+deployer `0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a`, nonce 0, chain 31337,
+block 17, gas `210000/250000`, `runtime matches build: true (106 B)`,
+`confirmed: true`, and the receipt path. The mock capture showed the two
+`eth_chainId` checks, nonce/fee/block/estimate lookups, one
+`eth_sendRawTransaction`, two receipt polls, and `eth_getCode`; the decoded
+transaction was 132 bytes of creation data with the expected sender, chain id,
+fee fields, contract address and hash, and receipt polling count 2. The receipt
+file omitted the private key, mock URL and raw transaction. The build folder and
+temporary files were cleaned afterward. This run also caught a live-only hang:
+the blocking HTTP client had initially been invoked directly inside the async
+Tauri command; moving the deploy body to `spawn_blocking` (and exercising that
+async wrapper in the Tauri test) resolved it.
 
 ## Artifact packaging and verification
 
@@ -576,8 +633,8 @@ transaction, or RPC URL (so endpoint credentials are not persisted).
 automatic retry, replacement transaction, EIP-4844/blob, legacy-transaction or
 finality/reorg handling beyond the returned receipt. Value is fixed to zero and
 the generated constructors take no arguments. It never overwrites a receipt.
-The CLI has this RPC broadcast path and receipt; the desktop editor still has
-no network deployment UI. `frontend/scripts/evm_mock_rpc.cjs` is a test-only
+Both the CLI and the desktop editor expose this RPC broadcast path and receipt
+(the desktop form accepts keys only as env/file references). `frontend/scripts/evm_mock_rpc.cjs` is a test-only
 mock JSON-RPC server that decodes submitted EIP-1559 transactions with
 `@ethereumjs/tx` and can simulate delayed/reverted receipts or mismatched
 code; it is never used by the deploy command itself.
@@ -790,8 +847,8 @@ funded account; `"$aux"` in call address arguments or `balanceReads` resolves
 to that address (reported as `auxDeployed`), and its ABI is merged so nested
 callback events decode.
 
-Remaining EVM work is substantial: a desktop network deployment/broadcast UI,
-richer deployment lifecycle handling (retries, replacement transactions and
+Remaining EVM work is substantial: richer deployment lifecycle handling
+(retries, replacement transactions and
 finality beyond the returned receipt), typed cross-contract arguments/return
 values and interface imports, signature parity (`VerifySignature` is still
 refused; no trusted Solidity Ed25519 verifier is integrated), broader

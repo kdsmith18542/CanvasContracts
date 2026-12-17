@@ -717,50 +717,50 @@ signatures never satisfy `--trusted-signers`.
   back panel **Artifact folder** (prefilled, editable; no native dialog),
   **Package & verify** (auto-verifies and shows contract/manifest/files/core
   hash card; failures role=alert) and **Manifest path** + **Verify manifest**
-  controls; graph change resets artifact state. Tauri unit tests (6) cover
+  controls; graph change resets artifact state. Tauri unit tests (7) cover
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
   non-empty output preservation, tampered-source rejection and default-folder
-  sanitization (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`).
-  Desktop bytecode build/verification: Tauri `evm_build_graph` (shared helper +
-  `build_evm_artifact` + `EvmSolcCompiler::resolve(None)`; returns manifest/
-  files, same 8 files as CLI), `evm_verify_build_command` (`verify_evm_build`
-  ten-check report) and `evm_default_build_dir`
-  (Downloads/`<sanitized>.build`) are registered.
-  `TauriService.{evmBuildGraph, evmVerifyBuild, evmDefaultBuildDir}` back panel
-  **Bytecode build (pinned solc)**: prefilled/editable **Build folder**,
-  **Build ABI & bytecode & verify** (auto-verifies, shows compiler version,
-  ABI/creation/runtime sizes and 10-check card), **Build manifest path** +
-  **Verify build**, role=alert errors and graph reset. Requires local Node +
-  frontend `node_modules` pinned solc 0.8.30/OZ; not bundled into distributed
-  desktop; no deployment. Tauri build test (skips if Node/solc unavailable)
+  sanitization, dry-run and async mock-RPC deploy (deploy test uses `block_on`).
+  Desktop build: Tauri `evm_build_graph` (shared helper + `build_evm_artifact` +
+  `EvmSolcCompiler::resolve(None)`; same 8 files as CLI),
+  `evm_verify_build_command` (10-check report), `evm_default_build_dir`
+  (Downloads/`<sanitized>.build`) + `TauriService.{evmBuildGraph,
+  evmVerifyBuild, evmDefaultBuildDir}` back panel **Bytecode build (pinned
+  solc)** (Build folder, Build ABI & bytecode & verify, Build manifest path,
+  Verify build; role=alert errors/graph reset). Needs local Node + frontend
+  pinned solc 0.8.30/OZ; not bundled. Tauri build test (skips if Node/solc
+  unavailable)
   covers build→verify round-trip and ABI tamper rejection.
   Desktop dry-run: Tauri `evm_plan_command(manifest, deployer?)` + panel
   optional **Deployer address**/**Dry-run local deployment** show local
-  address/gas/runtime match/`broadcast: false`; invalid deployer alerts and
-  clears result. Tauri tests 6 include plan parity; live CDP showed 21,273 gas,
-  106 B match.
-  Local deployment dry-run: `evm plan --manifest <build>/canvas.evm-build.json
+  address/gas/runtime match/`broadcast: false`; invalid deployer alerts/clears.
+  Local dry-run: `evm plan --manifest <build>/canvas.evm-build.json
   [--deployer <ADDR>] [--solc-script FILE] [--harness-script FILE] [--json]`
   runs verify-build, deploys recorded bytecode via prebuilt-mode ethereumjs
   harness on ephemeral Cancun EVM, requires runtime == `contract.runtime.hex`,
-  emits `canvas.evm-deployment-plan.v1` (`network: local-ethereumjs`,
-  `hardfork: cancun`, `broadcast: false`, local address/gas/hashes, notes).
-  No signing/broadcast/receipt; needs Node/ethereumjs/solc/OZ; `src/evm/plan.rs`
-  and CLI `evm plan`.
-  RPC deploy: `evm deploy` runs verify-build (optional `--trusted-signers`),
-  signs an EIP-1559 creation tx locally (`frontend/scripts/evm_tx.cjs`,
-  `@ethereumjs/tx`), broadcasts over JSON-RPC (`--rpc-url`/`CANVAS_EVM_RPC_URL`),
-  derives chain/nonce/fee/estimate unless overridden, waits for a receipt,
-  requires status 1 + expected sender+nonce contractAddress + `eth_getCode` ==
-  runtime, then writes `canvas.evm-deployment-receipt.v1` (report
-  `canvas.evm-deploy-report.v1` via `--json`). No key/raw tx/RPC URL persisted;
-  failures write no receipt; existing receipts refused pre-RPC. 2 tests in
-  `tests/evm_deploy_tests.rs` use test-only `evm_mock_rpc.cjs`; Rust API
-  `src/evm/deploy.rs` (`deploy_evm_artifact`, `EvmDeployOptions`).
-  Desktop network deployment/broadcast UI and richer retry/replacement/
-  finality handling remain unimplemented (CLI `evm deploy` is the real RPC
-  path); value-bearing non-native routes, typed cross-contract arguments/
-  return values, composite types and `VerifySignature` are refused with reasons.
+  emits `canvas.evm-deployment-plan.v1` (local network/hardfork,
+  `broadcast: false`, address/gas/hashes, notes); no signing/broadcast/receipt.
+  `src/evm/plan.rs`, CLI `evm plan`.
+  RPC deploy: `evm deploy` runs verify-build (+`--trusted-signers`), signs an
+  EIP-1559 creation tx locally (`frontend/scripts/evm_tx.cjs`,
+  `@ethereumjs/tx`), broadcasts over JSON-RPC, derives chain/nonce/fee/estimate
+  unless overridden, polls the receipt, requires status 1 + expected sender+
+  nonce contractAddress + `eth_getCode` == runtime, then writes
+  `canvas.evm-deployment-receipt.v1` (report `canvas.evm-deploy-report.v1` for
+  `--json`). No key/raw tx/RPC URL stored; failures write no receipt; existing
+  receipts refused pre-RPC. 2 tests in `tests/evm_deploy_tests.rs` use
+  `evm_mock_rpc.cjs`; `src/evm/deploy.rs`.
+  Desktop deploy: Tauri `evm_deploy_command(EvmDeployRequest)` runs the blocking
+  deploy body on `spawn_blocking` (camelCase request; key only env-var name/file
+  path; `parse_wei_amount`, `TrustedSigners::load`) + `TauriService.evmDeploy` +
+  panel **Network deployment (JSON-RPC)** (RPC URL, optional chain id/timeout,
+  key env/file, trusted signers; advanced nonce/gas/fees/receipt-out) with
+  receipt card and role=alert errors, reset on graph/build. Live CDP verified
+  wrong-chain alert + receipt card/capture; Vite watcher ignores `src-tauri/**`.
+  Richer retry/replacement/finality handling remains unimplemented (CLI/desktop
+  `evm deploy` are the real RPC paths); value-bearing non-native routes, typed
+  cross-contract arguments/return values, composite types and `VerifySignature`
+  are refused with reasons.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,tx,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;

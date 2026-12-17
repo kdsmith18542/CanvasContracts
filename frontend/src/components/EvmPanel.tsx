@@ -5,6 +5,7 @@ import {
     EvmBuildResult,
     EvmBuildVerifyResult,
     EvmCompileResult,
+    EvmDeployReportResult,
     EvmDeploymentPlanResult,
     EvmPackageResult,
     TauriService,
@@ -14,6 +15,19 @@ import { VisualGraph } from '../types'
 interface EvmPanelProps {
     graph: VisualGraph
     onClose: () => void
+}
+
+function parseOptionalUnsigned(value: string, label: string): number | null {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    if (!/^\d+$/.test(trimmed)) {
+        throw new Error(`${label} must be a non-negative integer.`)
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed)) {
+        throw new Error(`${label} is too large.`)
+    }
+    return parsed
 }
 
 export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
@@ -39,6 +53,20 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [planning, setPlanning] = useState(false)
     const [planResult, setPlanResult] = useState<EvmDeploymentPlanResult | null>(null)
     const [planError, setPlanError] = useState<string | null>(null)
+    const [deployRpcUrl, setDeployRpcUrl] = useState('')
+    const [deployChainId, setDeployChainId] = useState('')
+    const [deployKeyEnv, setDeployKeyEnv] = useState('')
+    const [deployKeyFile, setDeployKeyFile] = useState('')
+    const [deployNonce, setDeployNonce] = useState('')
+    const [deployGasLimit, setDeployGasLimit] = useState('')
+    const [deployMaxFee, setDeployMaxFee] = useState('')
+    const [deployPriorityFee, setDeployPriorityFee] = useState('')
+    const [deployTimeoutSeconds, setDeployTimeoutSeconds] = useState('')
+    const [deployReceiptOut, setDeployReceiptOut] = useState('')
+    const [deployTrustedSigners, setDeployTrustedSigners] = useState('')
+    const [deploying, setDeploying] = useState(false)
+    const [deployResult, setDeployResult] = useState<EvmDeployReportResult | null>(null)
+    const [deployError, setDeployError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
@@ -57,6 +85,19 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setPlanDeployer('')
         setPlanResult(null)
         setPlanError(null)
+        setDeployRpcUrl('')
+        setDeployChainId('')
+        setDeployKeyEnv('')
+        setDeployKeyFile('')
+        setDeployNonce('')
+        setDeployGasLimit('')
+        setDeployMaxFee('')
+        setDeployPriorityFee('')
+        setDeployTimeoutSeconds('')
+        setDeployReceiptOut('')
+        setDeployTrustedSigners('')
+        setDeployResult(null)
+        setDeployError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -80,6 +121,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setPlanDeployer('')
             setPlanResult(null)
             setPlanError(null)
+            setDeployResult(null)
+            setDeployError(null)
             try {
                 setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
             } catch {
@@ -155,6 +198,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setBuildVerifyResult(null)
         setPlanResult(null)
         setPlanError(null)
+        setDeployResult(null)
+        setDeployError(null)
         try {
             const built = await TauriService.evmBuildGraph(graph, outDir)
             setBuildResult(built)
@@ -207,6 +252,56 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         }
     }
 
+    const handleDeploy = async () => {
+        const manifest = buildManifestPath.trim()
+        if (!manifest) {
+            setDeployError('Build and verify an artifact first, or enter a build manifest path.')
+            return
+        }
+        const rpcUrl = deployRpcUrl.trim()
+        if (!rpcUrl) {
+            setDeployError('Enter a JSON-RPC endpoint URL.')
+            return
+        }
+        let chainId: number | null
+        let nonce: number | null
+        let gasLimit: number | null
+        let timeoutSeconds: number | null
+        try {
+            chainId = parseOptionalUnsigned(deployChainId, 'Chain ID')
+            nonce = parseOptionalUnsigned(deployNonce, 'Nonce')
+            gasLimit = parseOptionalUnsigned(deployGasLimit, 'Gas limit')
+            timeoutSeconds = parseOptionalUnsigned(deployTimeoutSeconds, 'Receipt timeout seconds')
+        } catch (err) {
+            setDeployError(err instanceof Error ? err.message : 'Invalid deployment option')
+            return
+        }
+        setDeploying(true)
+        setDeployError(null)
+        setDeployResult(null)
+        try {
+            const response = await TauriService.evmDeploy({
+                manifest,
+                rpcUrl,
+                chainId,
+                privateKeyEnv: deployKeyEnv.trim() || null,
+                privateKeyFile: deployKeyFile.trim() || null,
+                nonce,
+                gasLimit,
+                maxFeePerGas: deployMaxFee.trim() || null,
+                maxPriorityFeePerGas: deployPriorityFee.trim() || null,
+                receiptTimeoutSeconds: timeoutSeconds,
+                receiptOut: deployReceiptOut.trim() || null,
+                trustedSigners: deployTrustedSigners.trim() || null,
+            })
+            setDeployResult(response)
+        } catch (err) {
+            setDeployError(err instanceof Error ? err.message : 'EVM JSON-RPC deployment failed')
+        } finally {
+            setDeploying(false)
+        }
+    }
+
     const handleCopy = async () => {
         if (!result) return
         try {
@@ -252,7 +347,10 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                 <p className="text-xs text-slate-400 leading-relaxed">
                     Generate the conservative EVM Solidity preview for the current graph. This uses the same graph
                     validation, CoreIR lowering and source hashing as <code>canvas-contracts evm compile</code>.
-                    It is a prototype preview only: no ABI/bytecode build or deployment is performed here.
+                    You can also package/verify source artifacts, build and re-verify ABI/creation/runtime bytecode with
+                    pinned solc, dry-run locally, or broadcast a verified EIP-1559 deployment over JSON-RPC. Network
+                    deployment is real: it writes a receipt only after the transaction succeeds and on-chain runtime
+                    code matches.
                 </p>
 
                 <button
@@ -549,6 +647,191 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                         </div>
                                         <div className="text-sky-300/70">
                                             deployer: {planResult.deployer}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="border-t border-slate-800 pt-2 space-y-2">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-500">Network deployment (JSON-RPC)</div>
+                                <p className="text-[10px] text-amber-300/90 leading-relaxed">
+                                    Real EIP-1559 contract-creation broadcast. Uses the Build manifest path above, signs
+                                    locally, and writes a verified receipt only after the transaction succeeds and
+                                    on-chain runtime code matches. There is no automatic retry or replacement transaction.
+                                </p>
+                                <p className="text-[10px] text-slate-400 leading-relaxed">
+                                    Keys never enter the frontend: enter an environment-variable name or a key-file path.
+                                    If both are blank, <code>CANVAS_EVM_DEPLOY_PRIVATE_KEY</code> is used. The RPC URL is
+                                    not persisted in the receipt.
+                                </p>
+                                <label className="block text-[10px] text-slate-400">
+                                    JSON-RPC URL
+                                    <input
+                                        data-testid="evm-deploy-rpc-url"
+                                        value={deployRpcUrl}
+                                        onChange={(event) => setDeployRpcUrl(event.target.value)}
+                                        placeholder="https://... or http://127.0.0.1:8545"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="block text-[10px] text-slate-400">
+                                        Chain ID (optional)
+                                        <input
+                                            data-testid="evm-deploy-chain-id"
+                                            value={deployChainId}
+                                            onChange={(event) => setDeployChainId(event.target.value)}
+                                            placeholder="e.g. 31337"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                    <label className="block text-[10px] text-slate-400">
+                                        Receipt timeout (seconds)
+                                        <input
+                                            data-testid="evm-deploy-timeout-seconds"
+                                            value={deployTimeoutSeconds}
+                                            onChange={(event) => setDeployTimeoutSeconds(event.target.value)}
+                                            placeholder="120"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                </div>
+                                <label className="block text-[10px] text-slate-400">
+                                    Private key environment variable (optional)
+                                    <input
+                                        data-testid="evm-deploy-key-env"
+                                        value={deployKeyEnv}
+                                        onChange={(event) => setDeployKeyEnv(event.target.value)}
+                                        placeholder="CANVAS_EVM_DEPLOY_PRIVATE_KEY"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <label className="block text-[10px] text-slate-400">
+                                    Private key file path (optional)
+                                    <input
+                                        data-testid="evm-deploy-key-file"
+                                        value={deployKeyFile}
+                                        onChange={(event) => setDeployKeyFile(event.target.value)}
+                                        placeholder="Path to 0x-prefixed 32-byte hex key file"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <label className="block text-[10px] text-slate-400">
+                                    Trusted signers file (optional)
+                                    <input
+                                        data-testid="evm-deploy-trusted-signers"
+                                        value={deployTrustedSigners}
+                                        onChange={(event) => setDeployTrustedSigners(event.target.value)}
+                                        placeholder="Require a trusted hybrid build signature before broadcasting"
+                                        spellCheck={false}
+                                        className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                    />
+                                </label>
+                                <details className="bg-slate-950/60 border border-slate-800 rounded px-2 py-1.5">
+                                    <summary className="cursor-pointer text-[10px] text-slate-400">Advanced deployment options</summary>
+                                    <div className="mt-2 space-y-2">
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <label className="block text-[10px] text-slate-400">
+                                                Nonce (optional)
+                                                <input
+                                                    data-testid="evm-deploy-nonce"
+                                                    value={deployNonce}
+                                                    onChange={(event) => setDeployNonce(event.target.value)}
+                                                    placeholder="pending"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                            <label className="block text-[10px] text-slate-400">
+                                                Gas limit (optional)
+                                                <input
+                                                    data-testid="evm-deploy-gas-limit"
+                                                    value={deployGasLimit}
+                                                    onChange={(event) => setDeployGasLimit(event.target.value)}
+                                                    placeholder="estimated"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <label className="block text-[10px] text-slate-400">
+                                                Max fee per gas (wei)
+                                                <input
+                                                    data-testid="evm-deploy-max-fee"
+                                                    value={deployMaxFee}
+                                                    onChange={(event) => setDeployMaxFee(event.target.value)}
+                                                    placeholder="from RPC fee data"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                            <label className="block text-[10px] text-slate-400">
+                                                Priority fee per gas (wei)
+                                                <input
+                                                    data-testid="evm-deploy-priority-fee"
+                                                    value={deployPriorityFee}
+                                                    onChange={(event) => setDeployPriorityFee(event.target.value)}
+                                                    placeholder="from RPC fee data"
+                                                    spellCheck={false}
+                                                    className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                                />
+                                            </label>
+                                        </div>
+                                        <label className="block text-[10px] text-slate-400">
+                                            Receipt output path (optional)
+                                            <input
+                                                data-testid="evm-deploy-receipt-out"
+                                                value={deployReceiptOut}
+                                                onChange={(event) => setDeployReceiptOut(event.target.value)}
+                                                placeholder="canvas.evm-deployment-receipt.json in the build folder"
+                                                spellCheck={false}
+                                                className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                            />
+                                        </label>
+                                    </div>
+                                </details>
+                                <button
+                                    type="button"
+                                    data-testid="evm-deploy-button"
+                                    onClick={handleDeploy}
+                                    disabled={deploying || building || verifyingBuild || planning}
+                                    className="w-full bg-amber-950/50 hover:bg-amber-900/50 disabled:opacity-50 border border-amber-800 text-amber-100 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                                >
+                                    {deploying ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                    {deploying ? 'Deploying & waiting for receipt...' : 'Deploy over JSON-RPC (broadcasts transaction)'}
+                                </button>
+                                {deployError && (
+                                    <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                        <span className="break-words">{deployError}</span>
+                                    </div>
+                                )}
+                                {deployResult && (
+                                    <div data-testid="evm-deploy-result" className="bg-emerald-950/30 border border-emerald-900 rounded p-2 text-[10px] text-emerald-200 space-y-1">
+                                        <div className="font-medium">Receipt written | {deployResult.receipt.contract_name}</div>
+                                        <div className="text-emerald-300/80 break-all">
+                                            contract: {deployResult.receipt.contract_address}
+                                        </div>
+                                        <div className="text-emerald-300/80 break-all">
+                                            transaction: {deployResult.receipt.transaction_hash}
+                                        </div>
+                                        <div className="text-emerald-300/80 break-all">
+                                            deployer: {deployResult.receipt.deployer} | nonce: {deployResult.receipt.nonce}
+                                        </div>
+                                        <div className="text-emerald-300/80">
+                                            chain {deployResult.receipt.chain_id} | block {deployResult.receipt.block_number} | gas {deployResult.receipt.gas_used}/{deployResult.receipt.gas_limit}
+                                        </div>
+                                        <div className="text-emerald-300/80">
+                                            runtime matches build: {String(deployResult.receipt.runtime_matches_build)} ({deployResult.receipt.deployed_runtime_bytes} B) | confirmed: {String(deployResult.receipt.confirmed)}
+                                        </div>
+                                        <div className="text-emerald-300/70 break-all">
+                                            receipt: {deployResult.receipt_path}
                                         </div>
                                     </div>
                                 )}

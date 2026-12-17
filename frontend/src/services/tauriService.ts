@@ -190,6 +190,63 @@ export interface EvmDeploymentPlanResult {
     notes: string[]
 }
 
+export interface EvmDeployRequest {
+    manifest: string
+    rpcUrl: string
+    chainId: number | null
+    privateKeyEnv: string | null
+    privateKeyFile: string | null
+    nonce: number | null
+    gasLimit: number | null
+    maxFeePerGas: string | null
+    maxPriorityFeePerGas: string | null
+    receiptTimeoutSeconds: number | null
+    receiptOut: string | null
+    trustedSigners: string | null
+}
+
+export interface EvmDeploymentReceiptResult {
+    schema: string
+    backend_schema: string
+    build_schema: string
+    contract: string
+    contract_name: string
+    handlers: string[]
+    compiler_version: string
+    chain_id: number
+    transaction_type: string
+    deployer: string
+    nonce: number
+    contract_address: string
+    transaction_hash: string
+    block_number: number
+    block_hash: string
+    gas_used: number
+    gas_limit: number
+    effective_gas_price_wei: string | null
+    max_fee_per_gas_wei: string
+    max_priority_fee_per_gas_wei: string
+    value_wei: string
+    confirmed: boolean
+    on_chain_code_verified: boolean
+    source_sha256: string
+    bytecode_sha256: string
+    bytecode_bytes: number
+    runtime_bytecode_sha256: string
+    runtime_bytecode_bytes: number
+    deployed_runtime_bytes: number
+    deployed_runtime_sha256: string
+    runtime_matches_build: boolean
+    build_manifest_sha256: string
+    notes: string[]
+}
+
+export interface EvmDeployReportResult {
+    schema: string
+    receipt_path: string
+    receipt: EvmDeploymentReceiptResult
+}
+
 export interface ArtifactSummary {
     id: string
     name: string
@@ -531,6 +588,14 @@ export class TauriService {
             })
         } catch (error) {
             throw new Error(`EVM local deployment dry-run failed: ${error}`)
+        }
+    }
+
+    static async evmDeploy(request: EvmDeployRequest): Promise<EvmDeployReportResult> {
+        try {
+            return await invoke<EvmDeployReportResult>('evm_deploy_command', { request })
+        } catch (error) {
+            throw new Error(`EVM JSON-RPC deployment failed: ${error}`)
         }
     }
 
