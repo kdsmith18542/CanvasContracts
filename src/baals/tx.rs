@@ -20,8 +20,134 @@ use sha2::{Digest, Sha256};
 
 /// `Address::Contract` variant index in BaaLS's `Address` enum.
 const ADDRESS_CONTRACT: u32 = 1;
+/// `Address::Wallet` variant index in BaaLS's `Address` enum.
+const ADDRESS_WALLET: u32 = 0;
+/// `TransactionPayload::ContractDeploy` variant index in BaaLS's payload enum.
+const PAYLOAD_CONTRACT_DEPLOY: u32 = 1;
 /// `TransactionPayload::ContractCall` variant index in BaaLS's payload enum.
 const PAYLOAD_CONTRACT_CALL: u32 = 2;
+
+/// Fields every BaaLS transaction carries besides recipient and payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxHeader {
+    pub nonce: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub gas_price: u64,
+    pub priority: u8,
+    pub chain_id: u64,
+}
+
+impl TxHeader {
+    /// `Transaction::calculate_hash`: header fields, then the bincode
+    /// recipient and payload (metadata is always `None`).
+    fn hash(&self, sender: &[u8; 32], recipient: &[u8], payload: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(sender);
+        hasher.update(self.nonce.to_le_bytes());
+        hasher.update(self.timestamp.to_le_bytes());
+        hasher.update(self.gas_limit.to_le_bytes());
+        hasher.update(self.gas_price.to_le_bytes());
+        hasher.update(self.priority.to_le_bytes());
+        hasher.update(self.chain_id.to_le_bytes());
+        hasher.update(recipient);
+        hasher.update(payload);
+        hasher.finalize().into()
+    }
+
+    /// Signs `hash` and renders BaaLS's serde JSON `Transaction`.
+    fn sign(
+        &self,
+        key: &ed25519_dalek::SigningKey,
+        hash: [u8; 32],
+        recipient: serde_json::Value,
+        payload: serde_json::Value,
+    ) -> SignedTx {
+        let sender = key.verifying_key().to_bytes();
+        let signature = key.sign(&hash).to_bytes();
+        let json = serde_json::json!({
+            "hash": hash.to_vec(),
+            "sender": sender.to_vec(),
+            "nonce": self.nonce,
+            "timestamp": self.timestamp,
+            "recipient": recipient,
+            "payload": payload,
+            "signature": signature.to_vec(),
+            "gas_limit": self.gas_limit,
+            "gas_price": self.gas_price,
+            "priority": self.priority,
+            "metadata": serde_json::Value::Null,
+            "chain_id": self.chain_id,
+        });
+        SignedTx { hash, json }
+    }
+}
+
+/// A BaaLS contract-deploy transaction before signing. The node derives the
+/// contract id from sender, nonce, code and init payload, and reports it in
+/// the receipt's `contract_address`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractDeployTx {
+    pub header: TxHeader,
+    pub wasm_bytes: Vec<u8>,
+    pub init_payload: Option<Vec<u8>>,
+}
+
+impl ContractDeployTx {
+    /// bincode 1.x encoding of `TransactionPayload::ContractDeploy`.
+    fn payload_bincode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wasm_bytes.len() + 32);
+        out.extend_from_slice(&PAYLOAD_CONTRACT_DEPLOY.to_le_bytes());
+        put_len(&mut out, self.wasm_bytes.len());
+        out.extend_from_slice(&self.wasm_bytes);
+        match &self.init_payload {
+            None => out.push(0),
+            Some(payload) => {
+                out.push(1);
+                put_len(&mut out, payload.len());
+                out.extend_from_slice(payload);
+            }
+        }
+        out
+    }
+
+    /// The deployer's own wallet is the recipient: bincode
+    /// `Address::Wallet(PublicKey)`, the key serialized as a byte sequence.
+    fn recipient_bincode(sender: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(44);
+        out.extend_from_slice(&ADDRESS_WALLET.to_le_bytes());
+        put_len(&mut out, 32);
+        out.extend_from_slice(sender);
+        out
+    }
+
+    pub fn hash(&self, sender: &[u8; 32]) -> [u8; 32] {
+        self.header.hash(
+            sender,
+            &Self::recipient_bincode(sender),
+            &self.payload_bincode(),
+        )
+    }
+
+    pub fn sign(&self, key: &ed25519_dalek::SigningKey) -> CanvasResult<SignedTx> {
+        if self.wasm_bytes.len() < 8 || self.wasm_bytes[..4] != *b"\0asm" {
+            return Err(CanvasError::Baals(
+                "deploy needs a WASM module (missing magic bytes)".to_string(),
+            ));
+        }
+        let sender = key.verifying_key().to_bytes();
+        let hash = self.hash(&sender);
+        Ok(self.header.sign(
+            key,
+            hash,
+            serde_json::json!({ "Wallet": sender.to_vec() }),
+            serde_json::json!({"ContractDeploy": {
+                "wasm_bytes": self.wasm_bytes,
+                "init_payload": self.init_payload,
+            }}),
+        ))
+    }
+}
 
 /// A BaaLS contract-call transaction before signing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,19 +205,21 @@ impl ContractCallTx {
         out
     }
 
+    fn header(&self) -> TxHeader {
+        TxHeader {
+            nonce: self.nonce,
+            timestamp: self.timestamp,
+            gas_limit: self.gas_limit,
+            gas_price: self.gas_price,
+            priority: self.priority,
+            chain_id: self.chain_id,
+        }
+    }
+
     /// The transaction hash BaaLS recomputes when verifying the signature.
     pub fn hash(&self, sender: &[u8; 32]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(sender);
-        hasher.update(self.nonce.to_le_bytes());
-        hasher.update(self.timestamp.to_le_bytes());
-        hasher.update(self.gas_limit.to_le_bytes());
-        hasher.update(self.gas_price.to_le_bytes());
-        hasher.update(self.priority.to_le_bytes());
-        hasher.update(self.chain_id.to_le_bytes());
-        hasher.update(self.recipient_bincode());
-        hasher.update(self.payload_bincode());
-        hasher.finalize().into()
+        self.header()
+            .hash(sender, &self.recipient_bincode(), &self.payload_bincode())
     }
 
     /// Signs the transaction and renders BaaLS's serde JSON `Transaction`.
@@ -103,26 +231,16 @@ impl ContractCallTx {
         }
         let sender = key.verifying_key().to_bytes();
         let hash = self.hash(&sender);
-        let signature = key.sign(&hash).to_bytes();
-        let json = serde_json::json!({
-            "hash": hash.to_vec(),
-            "sender": sender.to_vec(),
-            "nonce": self.nonce,
-            "timestamp": self.timestamp,
-            "recipient": {"Contract": {"id": self.contract_id.to_vec()}},
-            "payload": {"ContractCall": {
+        Ok(self.header().sign(
+            key,
+            hash,
+            serde_json::json!({"Contract": {"id": self.contract_id.to_vec()}}),
+            serde_json::json!({"ContractCall": {
                 "method": self.method,
                 "args": self.args,
                 "value": self.value,
-            }},
-            "signature": signature.to_vec(),
-            "gas_limit": self.gas_limit,
-            "gas_price": self.gas_price,
-            "priority": self.priority,
-            "metadata": serde_json::Value::Null,
-            "chain_id": self.chain_id,
-        });
-        Ok(SignedTx { hash, json })
+            }}),
+        ))
     }
 }
 

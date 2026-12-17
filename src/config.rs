@@ -99,6 +99,10 @@ pub struct BaalsConfig {
     /// 10,000,000).
     #[serde(default = "default_baals_call_gas_limit")]
     pub call_gas_limit: u64,
+    /// Gas limit of signed contract-deploy transactions (BaaLS allows at most
+    /// 10,000,000).
+    #[serde(default = "default_baals_deploy_gas_limit")]
+    pub deploy_gas_limit: u64,
     /// Seconds to wait for a submitted transaction's receipt.
     #[serde(default = "default_baals_confirmation_timeout")]
     pub confirmation_timeout: u64,
@@ -110,6 +114,10 @@ fn default_baals_chain_id() -> u64 {
 
 fn default_baals_gas_price() -> u64 {
     1
+}
+
+fn default_baals_deploy_gas_limit() -> u64 {
+    5_000_000
 }
 
 fn default_baals_call_gas_limit() -> u64 {
@@ -196,6 +204,7 @@ impl Default for BaalsConfig {
             chain_id: default_baals_chain_id(),
             gas_price: default_baals_gas_price(),
             call_gas_limit: default_baals_call_gas_limit(),
+            deploy_gas_limit: default_baals_deploy_gas_limit(),
             confirmation_timeout: default_baals_confirmation_timeout(),
         }
     }

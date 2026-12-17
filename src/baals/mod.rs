@@ -50,11 +50,6 @@ fn decode_signing_key(private_key_hex: &str) -> CanvasResult<ed25519_dalek::Sign
     Ok(key)
 }
 
-fn public_key_hex(private_key_hex: &str) -> CanvasResult<String> {
-    let signing_key = decode_signing_key(private_key_hex)?;
-    Ok(hex::encode(signing_key.verifying_key().to_bytes()))
-}
-
 pub trait BaalsClient: Send + Sync {
     fn deploy_contract(
         &self,
@@ -532,38 +527,22 @@ impl HttpBaalsClient {
             .map(args::encode_call_arg)
             .collect::<CanvasResult<Vec<_>>>()?;
         let signing_key = decode_signing_key(private_key)?;
-        let sender_hex = hex::encode(signing_key.verifying_key().to_bytes());
-        let headers = self.headers_with_auth(private_key)?;
-
-        let mut call = tx::ContractCallTx {
-            nonce: self.account_nonce(&sender_hex)? + 1,
-            timestamp: unix_now(),
-            contract_id,
-            method: function_name.to_string(),
-            args,
-            value: (value > 0).then_some(value),
-            gas_limit: self.config.baals.call_gas_limit,
-            gas_price: self.config.baals.gas_price,
-            priority: 0,
-            chain_id: self.config.baals.chain_id,
-        };
-        let mut signed = call.sign(&signing_key)?;
-        if let Err(error) = self.submit_transaction(&signed, &headers) {
-            // The mempool may already hold transactions from this sender;
-            // retry once with the nonce the node asks for.
-            match tx::expected_nonce_from_error(&error.to_string()) {
-                Some(expected) if expected > call.nonce => {
-                    call.nonce = expected;
-                    call.timestamp = unix_now();
-                    signed = call.sign(&signing_key)?;
-                    self.submit_transaction(&signed, &headers)?;
-                }
-                _ => return Err(error),
+        let gas_limit = self.config.baals.call_gas_limit;
+        let (tx_hash, receipt) = self.submit_signed(&signing_key, gas_limit, |header| {
+            tx::ContractCallTx {
+                nonce: header.nonce,
+                timestamp: header.timestamp,
+                contract_id,
+                method: function_name.to_string(),
+                args: args.clone(),
+                value: (value > 0).then_some(value),
+                gas_limit: header.gas_limit,
+                gas_price: header.gas_price,
+                priority: header.priority,
+                chain_id: header.chain_id,
             }
-        }
-
-        let tx_hash = hex::encode(signed.hash);
-        let receipt = self.wait_for_receipt(&tx_hash)?;
+            .sign(&signing_key)
+        })?;
         let success = receipt
             .get("success")
             .and_then(|v| v.as_bool())
@@ -612,6 +591,42 @@ impl HttpBaalsClient {
         })
     }
 
+    /// Signs a transaction built by `build` from the next nonce, submits it
+    /// (retrying once with the nonce the node asks for, since the mempool may
+    /// already hold this sender's transactions) and waits for its receipt.
+    /// Returns the hex transaction hash and the receipt JSON.
+    fn submit_signed(
+        &self,
+        signing_key: &ed25519_dalek::SigningKey,
+        gas_limit: u64,
+        build: impl Fn(tx::TxHeader) -> CanvasResult<tx::SignedTx>,
+    ) -> CanvasResult<(String, serde_json::Value)> {
+        let sender_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let mut header = tx::TxHeader {
+            nonce: self.account_nonce(&sender_hex)? + 1,
+            timestamp: unix_now(),
+            gas_limit,
+            gas_price: self.config.baals.gas_price,
+            priority: 0,
+            chain_id: self.config.baals.chain_id,
+        };
+        let mut signed = build(header)?;
+        if let Err(error) = self.submit_transaction(&signed) {
+            match tx::expected_nonce_from_error(&error.to_string()) {
+                Some(expected) if expected > header.nonce => {
+                    header.nonce = expected;
+                    header.timestamp = unix_now();
+                    signed = build(header)?;
+                    self.submit_transaction(&signed)?;
+                }
+                _ => return Err(error),
+            }
+        }
+        let tx_hash = hex::encode(signed.hash);
+        let receipt = self.wait_for_receipt(&tx_hash)?;
+        Ok((tx_hash, receipt))
+    }
+
     /// Current account nonce from `/api/v1/accounts/{pubkey}`; an account the
     /// node has never seen has nonce 0.
     fn account_nonce(&self, pubkey_hex: &str) -> CanvasResult<u64> {
@@ -645,15 +660,12 @@ impl HttpBaalsClient {
             .ok_or_else(|| CanvasError::Baals(format!("Account response had no {field}")))
     }
 
-    fn submit_transaction(
-        &self,
-        signed: &tx::SignedTx,
-        headers: &reqwest::header::HeaderMap,
-    ) -> CanvasResult<()> {
+    /// Posts a signed transaction. BaaLS accepts signed transactions from
+    /// any client and checks them itself, so no admin token is sent.
+    fn submit_transaction(&self, signed: &tx::SignedTx) -> CanvasResult<()> {
         let resp = self
             .client
             .post(self.url("/api/v1/transactions"))
-            .headers(headers.clone())
             .json(&signed.json)
             .send()
             .map_err(|e| CanvasError::Baals(format!("Transaction submit failed: {}", e)))?;
@@ -700,47 +712,63 @@ impl BaalsClient for HttpBaalsClient {
         constructor_args: serde_json::Value,
         private_key: &str,
     ) -> CanvasResult<DeploymentResult> {
-        let headers = self.headers_with_auth(private_key)?;
-        let deployer_pub = public_key_hex(private_key)?;
-        let body = serde_json::json!({
-            "deployer_hex": deployer_pub,
-            "wasm_hex": hex::encode(wasm_bytes),
-            "init_hex": encode_init_payload(&constructor_args)?,
-            "gas_limit": 1_000_000,
-        });
-
-        let resp = self
-            .client
-            .post(self.url("/api/v1/contracts/deploy"))
-            .headers(headers)
-            .json(&body)
-            .send()
-            .map_err(|e| CanvasError::Baals(format!("Deploy request failed: {}", e)))?;
-        let resp = read_json_response(resp, "Deploy")?;
-
-        let contract_id = resp
-            .get("contract_id")
-            .and_then(|c| c.as_str())
-            .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+        if wasm_bytes.len() < 8 || wasm_bytes[..4] != *b"\0asm" {
+            return Err(CanvasError::Baals(
+                "deploy needs a WASM module (missing magic bytes)".to_string(),
+            ));
+        }
+        let signing_key = decode_signing_key(private_key)?;
+        let init_payload = encode_init_payload(&constructor_args)?;
+        let gas_limit = self.config.baals.deploy_gas_limit;
+        let (tx_hash, receipt) = self.submit_signed(&signing_key, gas_limit, |header| {
+            tx::ContractDeployTx {
+                header,
+                wasm_bytes: wasm_bytes.to_vec(),
+                init_payload: init_payload.clone(),
+            }
+            .sign(&signing_key)
+        })?;
+        if receipt.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            let reason = receipt
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no reason given");
+            return Err(CanvasError::Baals(format!(
+                "Deploy transaction {tx_hash} failed: {reason}"
+            )));
+        }
+        let contract_id = receipt
+            .get("contract_address")
+            .and_then(|c| c.get("id"))
+            .and_then(|id| serde_json::from_value::<Vec<u8>>(id.clone()).ok())
+            .filter(|id| id.len() == 32)
+            .map(hex::encode)
             .ok_or_else(|| {
-                CanvasError::Baals(
-                    "Deploy response did not include a valid contract_id".to_string(),
-                )
+                CanvasError::Baals(format!(
+                    "Deploy receipt for {tx_hash} has no contract address"
+                ))
             })?;
+        let gas_used = receipt
+            .get("gas_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let block_number = receipt
+            .get("block_height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
 
         log::info!(
-            "[BaaLS] Deployed contract {} ({} bytes)",
+            "[BaaLS] Deployed contract {} ({} bytes) in block {} (tx {})",
             contract_id,
-            wasm_bytes.len()
+            wasm_bytes.len(),
+            block_number,
+            tx_hash
         );
-
-        // The node's deploy endpoint returns only the contract id; there is no
-        // transaction hash or block height to report.
         Ok(DeploymentResult {
-            contract_address: contract_id.to_string(),
-            transaction_hash: String::new(),
-            gas_used: (wasm_bytes.len() as u64 * 100).max(1000),
-            block_number: 0,
+            contract_address: contract_id,
+            transaction_hash: tx_hash,
+            gas_used,
+            block_number,
         })
     }
 
@@ -1129,13 +1157,14 @@ impl BaalsNodeManager {
 
 /// Init payload for deploy. No constructor arguments means no init call: the
 /// node only runs `init` when the payload is non-empty.
-fn encode_init_payload(constructor_args: &serde_json::Value) -> CanvasResult<String> {
+/// Constructor arguments as the deploy's init payload (JSON bytes), or none.
+fn encode_init_payload(constructor_args: &serde_json::Value) -> CanvasResult<Option<Vec<u8>>> {
     if constructor_args.is_null() {
-        return Ok(String::new());
+        return Ok(None);
     }
-    let payload = serde_json::to_vec(constructor_args)
-        .map_err(|e| CanvasError::Baals(format!("Failed to serialize constructor args: {}", e)))?;
-    Ok(hex::encode(payload))
+    serde_json::to_vec(constructor_args)
+        .map(Some)
+        .map_err(|e| CanvasError::Baals(format!("Failed to serialize constructor args: {}", e)))
 }
 
 pub fn sign_payload(payload: &[u8], private_key_hex: &str) -> CanvasResult<Vec<u8>> {
@@ -1200,21 +1229,20 @@ mod tests {
 
     #[test]
     fn test_init_payload_empty_without_constructor_args() {
-        assert_eq!(encode_init_payload(&serde_json::Value::Null).unwrap(), "");
+        assert_eq!(encode_init_payload(&serde_json::Value::Null).unwrap(), None);
         assert_eq!(
             encode_init_payload(&serde_json::json!({"a": 1})).unwrap(),
-            hex::encode(br#"{"a":1}"#)
+            Some(br#"{"a":1}"#.to_vec())
         );
     }
 
     /// Serves one HTTP response on a local port and returns the base URL.
-    fn one_shot_server(status_line: &'static str, body: &'static str) -> String {
+    /// Serves `replies` to successive requests and returns the base URL.
+    fn reply_server(replies: Vec<(&'static str, &'static str)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            // Auth token request, then the real request.
-            let replies = [("200 OK", r#"{"token":"test-token"}"#), (status_line, body)];
             for (status_line, body) in replies {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut buf = [0u8; 65536];
@@ -1235,25 +1263,32 @@ mod tests {
     #[test]
     fn test_http_deploy_reports_node_errors() {
         let mut config = Config::default();
-        config.baals.node_url = one_shot_server("400 Bad Request", r#"{"error":"bad wasm"}"#);
+        // Account lookup (unknown: nonce 0), then the rejected submission.
+        config.baals.node_url = reply_server(vec![
+            ("404 Not Found", r#"{"error":"not found"}"#),
+            ("400 Bad Request", r#"{"error":"bad wasm"}"#),
+        ]);
         let client = HttpBaalsClient::new(&config).unwrap();
         let key = hex::encode([7u8; 32]);
         let err = client
-            .deploy_contract(b"test", serde_json::Value::Null, &key)
+            .deploy_contract(b"\0asm\x01\0\0\0", serde_json::Value::Null, &key)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad wasm"), "{}", err);
     }
 
     #[test]
-    fn test_http_deploy_requires_contract_id() {
+    fn test_http_deploy_refuses_non_wasm_before_contacting_the_node() {
         let mut config = Config::default();
-        config.baals.node_url = one_shot_server("200 OK", r#"{"ok":true}"#);
+        // Nothing listens here: the refusal must come first.
+        config.baals.node_url = "http://127.0.0.1:9".to_string();
         let client = HttpBaalsClient::new(&config).unwrap();
         let key = hex::encode([7u8; 32]);
-        assert!(client
+        let err = client
             .deploy_contract(b"test", serde_json::Value::Null, &key)
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing magic bytes"), "{}", err);
     }
 
     #[test]

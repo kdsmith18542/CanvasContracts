@@ -3527,6 +3527,23 @@ still open), the rest of the language core and items 8–10.
       `local_node_moves_value_through_contract_sends_and_broadcasts_contract_events`
       test against a rebuilt baalsd.
 
+124. **Signed BaaLS deploys; testnet-ready submission** - done (2026-12-17):
+    - BaaLS (`9e06466`) accepts signed transactions from any client at
+      `POST /api/v1/transactions`; only validator-set changes still need the
+      operator's loopback JWT, and the ledger applies them only from a current
+      validator.
+    - `HttpBaalsClient::deploy_contract` now signs a `ContractDeploy`
+      transaction (`baals::tx::ContractDeployTx`, gas
+      `[baals] deploy_gas_limit`, default 5,000,000) instead of using the
+      loopback admin deploy API, waits for the receipt, fails unless it
+      succeeded, and records the real transaction hash, block and gas. No
+      admin token is sent for deploys or calls, so a remote testnet node works
+      with only a funded key.
+    - Verified: rollout CLI tests against fake nodes check the signed payload
+      (wasm bytes, sender, 64-byte signature, no authorization header); live
+      `baals_local_node` tests deploy and call with signed transactions, the
+      value test with a non-operator key.
+
 ## Working Agreements
 
 - Keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test` green.

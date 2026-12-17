@@ -354,15 +354,61 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
     buffer
 }
 
+fn write_json_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+const SUBMIT: &str = "POST /api/v1/transactions ";
+
+/// Hex hash of a submitted transaction (its JSON `hash` byte array).
+fn submitted_hash(request: &str) -> String {
+    let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+    let json: Value = serde_json::from_str(body).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(json["hash"].clone()).unwrap();
+    hex::encode(bytes)
+}
+
+/// Answers the fake node's reads: unknown accounts (nonce 0) and receipts
+/// of submitted deploys, which carry the contract id assigned to each hash.
+/// Returns `None` for anything else.
+fn fake_node_read(text: &str, ids_by_hash: &[(String, String)]) -> Option<(String, String)> {
+    if text.starts_with("GET /api/v1/accounts/") {
+        return Some(("404 Not Found".into(), r#"{"error":"not found"}"#.into()));
+    }
+    let path = text.strip_prefix("GET /api/v1/transactions/")?;
+    let hash = path.split('/').next()?;
+    let Some((_, id)) = ids_by_hash.iter().find(|(h, _)| h == hash) else {
+        return Some(("404 Not Found".into(), r#"{"error":"pending"}"#.into()));
+    };
+    let receipt = serde_json::json!({
+        "success": true,
+        "gas_used": 1234,
+        "block_height": 7,
+        "contract_address": {"id": hex::decode(id).unwrap()},
+        "error_message": null,
+    });
+    Some(("200 OK".into(), receipt.to_string()))
+}
+
+/// A fake BaaLS node that accepts signed deploy transactions and serves
+/// their receipts, assigning `contract_ids` in submission order. Stops once
+/// every deploy's receipt has been served.
 fn serve_mock_deploys(contract_ids: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        let mut deployed = 0usize;
+        let mut ids_by_hash: Vec<(String, String)> = Vec::new();
+        let mut receipts = 0usize;
         let deadline = Instant::now() + Duration::from_secs(20);
-        while deployed < contract_ids.len() && Instant::now() < deadline {
+        while receipts < contract_ids.len() && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
@@ -371,25 +417,25 @@ fn serve_mock_deploys(contract_ids: Vec<String>) -> (String, thread::JoinHandle<
                         .unwrap();
                     let request = read_http_request(&mut stream);
                     let text = String::from_utf8_lossy(&request).into_owned();
-                    let (status, body) = if text.starts_with("POST /api/v1/auth/token ") {
-                        ("200 OK", r#"{"token":"rollout-test-token"}"#.to_string())
-                    } else if text.starts_with("POST /api/v1/contracts/deploy ") {
-                        let body = format!(r#"{{"contract_id":"{}"}}"#, contract_ids[deployed]);
-                        deployed += 1;
-                        ("200 OK", body)
+                    let (status, body) = if text.starts_with(SUBMIT) {
+                        let hash = submitted_hash(&text);
+                        ids_by_hash.push((hash.clone(), contract_ids[ids_by_hash.len()].clone()));
+                        (
+                            "200 OK".to_string(),
+                            format!(r#"{{"status":"ok","tx_hash":"{hash}"}}"#),
+                        )
+                    } else if let Some((status, body)) = fake_node_read(&text, &ids_by_hash) {
+                        if status.starts_with("200") {
+                            receipts += 1;
+                        }
+                        (status, body)
                     } else {
                         (
-                            "404 Not Found",
+                            "404 Not Found".to_string(),
                             r#"{"error":"unexpected test request"}"#.to_string(),
                         )
                     };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    stream.write_all(response.as_bytes()).unwrap();
-                    stream.flush().unwrap();
+                    write_json_response(&mut stream, &status, &body);
                     requests.push(text);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -403,20 +449,11 @@ fn serve_mock_deploys(contract_ids: Vec<String>) -> (String, thread::JoinHandle<
     (format!("http://{address}"), handle)
 }
 
-fn write_json_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    stream.write_all(response.as_bytes()).unwrap();
-    stream.flush().unwrap();
-}
-
-/// Serves auth immediately, holds the first deploy response until the returned
-/// sender fires, and reports each deploy arrival through a channel. The accept
-/// loop keeps running while the first deploy is held, so a second deployment
-/// that bypassed the rollout state lock would reach the server early.
+/// Like `serve_mock_deploys`, but holds the response to the first deploy
+/// submission until the returned sender fires, and reports each submission
+/// through a channel. The accept loop keeps running while the first is held,
+/// so a second deployment that bypassed the rollout state lock would reach
+/// the server early.
 fn serve_held_first_deploy(
     contract_ids: Vec<String>,
 ) -> (
@@ -432,11 +469,12 @@ fn serve_held_first_deploy(
     let (release_tx, release_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        let mut accepted_deploys = 0usize;
+        let mut ids_by_hash: Vec<(String, String)> = Vec::new();
+        let mut receipts = 0usize;
         let mut first_worker = None;
         let mut release_rx = Some(release_rx);
         let deadline = Instant::now() + Duration::from_secs(25);
-        while accepted_deploys < contract_ids.len() && Instant::now() < deadline {
+        while receipts < contract_ids.len() && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
@@ -445,43 +483,34 @@ fn serve_held_first_deploy(
                         .unwrap();
                     let request = read_http_request(&mut stream);
                     let text = String::from_utf8_lossy(&request).into_owned();
-                    if text.starts_with("POST /api/v1/auth/token ") {
-                        write_json_response(
-                            &mut stream,
-                            "200 OK",
-                            r#"{"token":"rollout-lock-token"}"#,
-                        );
-                    } else if text.starts_with("POST /api/v1/contracts/deploy ") {
-                        let index = accepted_deploys;
-                        accepted_deploys += 1;
+                    if text.starts_with(SUBMIT) {
+                        let index = ids_by_hash.len();
+                        let hash = submitted_hash(&text);
+                        ids_by_hash.push((hash.clone(), contract_ids[index].clone()));
                         arrival_tx.send(index).unwrap();
                         requests.push(text);
-                        let id = contract_ids[index].clone();
+                        let body = format!(r#"{{"status":"ok","tx_hash":"{hash}"}}"#);
                         if index == 0 {
                             let release = release_rx
                                 .take()
                                 .expect("first deploy holds the release receiver");
                             first_worker = Some(thread::spawn(move || {
                                 let _ = release.recv_timeout(Duration::from_secs(20));
-                                write_json_response(
-                                    &mut stream,
-                                    "200 OK",
-                                    &format!(r#"{{"contract_id":"{id}"}}"#),
-                                );
+                                write_json_response(&mut stream, "200 OK", &body);
                             }));
                         } else {
-                            write_json_response(
-                                &mut stream,
-                                "200 OK",
-                                &format!(r#"{{"contract_id":"{id}"}}"#),
-                            );
+                            write_json_response(&mut stream, "200 OK", &body);
                         }
                     } else {
-                        write_json_response(
-                            &mut stream,
-                            "404 Not Found",
-                            r#"{"error":"unexpected test request"}"#,
-                        );
+                        let (status, body) = fake_node_read(&text, &ids_by_hash).unwrap_or((
+                            "404 Not Found".to_string(),
+                            r#"{"error":"unexpected test request"}"#.to_string(),
+                        ));
+                        if status.starts_with("200") {
+                            receipts += 1;
+                        }
+                        write_json_response(&mut stream, &status, &body);
+                        requests.push(text);
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -583,8 +612,10 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     assert_eq!(blue["backend"], "baals");
     assert_eq!(blue["graph_name"], graph.name);
     assert_eq!(blue["contract_id"], first_id);
-    assert_eq!(blue["transaction_hash"], Value::Null);
-    assert_eq!(blue["block_height"], Value::Null);
+    // Deploys are signed transactions, so receipts carry the real hash
+    // and block.
+    assert_eq!(blue["transaction_hash"].as_str().unwrap().len(), 64);
+    assert_eq!(blue["block_height"], 7);
     assert_eq!(blue["wasm_hash"], hash_bytes_prefixed(&expected_wasm));
     assert_eq!(blue["wasm_size_bytes"], expected_wasm.len());
     assert_eq!(blue["compiler_backend"], "coreir");
@@ -595,7 +626,7 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     let core_ir_hash = blue["core_ir_hash"].as_str().unwrap();
     assert_eq!(core_ir_hash.len(), "sha256:".len() + 64);
     assert!(core_ir_hash.starts_with("sha256:"));
-    assert!(blue["gas_used"].as_u64().unwrap() >= 1000);
+    assert_eq!(blue["gas_used"], 1234);
     assert!(blue["deployed_at"].as_u64().unwrap() > 0);
 
     let deploy_green = Command::new(env!("CARGO_BIN_EXE_canvas-contracts"))
@@ -708,27 +739,24 @@ fn rollout_cli_deploys_via_http_baals_persists_receipts_and_switches_slots() {
     let requests = server.join().unwrap();
     let deploy_requests: Vec<&String> = requests
         .iter()
-        .filter(|request| request.starts_with("POST /api/v1/contracts/deploy "))
-        .collect();
-    let auth_requests: Vec<&String> = requests
-        .iter()
-        .filter(|request| request.starts_with("POST /api/v1/auth/token "))
+        .filter(|request| request.starts_with(SUBMIT))
         .collect();
     assert_eq!(deploy_requests.len(), 2);
-    assert_eq!(auth_requests.len(), 2);
     for request in deploy_requests {
-        assert!(
-            request.starts_with("POST /api/v1/contracts/deploy HTTP/1.1\r\n"),
-            "{}",
-            &request[..request.len().min(200)]
-        );
         let lower = request.to_ascii_lowercase();
-        assert!(lower.contains("\r\nauthorization: bearer rollout-test-token"));
+        assert!(
+            !lower.contains("\r\nauthorization:"),
+            "signed transactions carry no admin token"
+        );
         let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
         let json: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(json["wasm_hex"], hex::encode(&expected_wasm));
-        assert_eq!(json["deployer_hex"].as_str().unwrap().len(), 64);
-        assert!(json["init_hex"].is_string());
+        let wasm: Vec<u8> =
+            serde_json::from_value(json["payload"]["ContractDeploy"]["wasm_bytes"].clone())
+                .unwrap();
+        assert_eq!(wasm, expected_wasm);
+        assert_eq!(json["sender"].as_array().unwrap().len(), 32);
+        assert_eq!(json["recipient"]["Wallet"], json["sender"]);
+        assert_eq!(json["signature"].as_array().unwrap().len(), 64);
     }
 }
 
@@ -872,7 +900,7 @@ fn rollout_cli_serializes_concurrent_deploys_and_preserves_both_receipts() {
     let requests = server.join().unwrap();
     let deploy_requests = requests
         .iter()
-        .filter(|request| request.starts_with("POST /api/v1/contracts/deploy "))
+        .filter(|request| request.starts_with(SUBMIT))
         .count();
     assert_eq!(deploy_requests, 2);
 }

@@ -67,7 +67,7 @@ pub trait RolloutBackend: Send + Sync {
 }
 
 /// Real rollout backend that deploys contracts through the configured BaaLS
-/// client (`POST /api/v1/contracts/deploy` over HTTP for a live node).
+/// client (a signed `ContractDeploy` transaction for a live node).
 pub struct BaalsRolloutBackend {
     client: Arc<dyn BaalsClient>,
 }

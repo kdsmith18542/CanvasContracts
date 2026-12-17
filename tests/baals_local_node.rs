@@ -83,6 +83,17 @@ fn local_node_deploy_invoke_and_state_roundtrip() {
     assert_eq!(key_bytes.len(), 32);
     let deploy_key = hex::encode(&key_bytes);
 
+    // The node charges fees; give the throwaway key a balance
+    // before it deploys (a deploy is a fee-paying transaction).
+    let deployer = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&key_bytes.as_slice().try_into().unwrap())
+            .verifying_key()
+            .to_bytes(),
+    );
+    client
+        .create_account(&deployer, 1_000_000_000, &deploy_key)
+        .expect("local node should fund the test key");
+
     let graph_json = std::fs::read_to_string("tests/fixtures/storage_rw.json").unwrap();
     let graph: VisualGraph = serde_json::from_str(&graph_json).unwrap();
     let compiler = Compiler::new(&config).unwrap();
@@ -96,16 +107,12 @@ fn local_node_deploy_invoke_and_state_roundtrip() {
         .deploy_contract(&compiled.wasm_bytes, serde_json::Value::Null, &deploy_key)
         .expect("deploy should succeed against local BaaLS");
     assert_eq!(deployed.contract_address.len(), 64);
-
-    // The node charges fees; give the throwaway key a balance.
-    let deployer = hex::encode(
-        ed25519_dalek::SigningKey::from_bytes(&key_bytes.as_slice().try_into().unwrap())
-            .verifying_key()
-            .to_bytes(),
+    assert_eq!(
+        deployed.transaction_hash.len(),
+        64,
+        "deploys are transactions"
     );
-    client
-        .create_account(&deployer, 1_000_000_000, &deploy_key)
-        .expect("local node should fund the test key");
+    assert!(deployed.block_number > 0);
 
     // The same call as a signed transaction is included in a block.
     let called = client
@@ -388,9 +395,19 @@ fn local_node_moves_value_through_contract_sends_and_broadcasts_contract_events(
             .verifying_key()
             .to_bytes(),
     );
+    // A user key that is not the node's: signed transactions need no admin
+    // token, so the operator only funds it.
+    let _ = deployer;
+    let operator_key = key;
+    let user = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+    let key = hex::encode(user.to_bytes());
     client
-        .create_account(&deployer, 1_000_000_000, &key)
-        .expect("local node should fund the test key");
+        .create_account(
+            &hex::encode(user.verifying_key().to_bytes()),
+            1_000_000_000,
+            &operator_key,
+        )
+        .expect("local node should fund the user key");
     let adapter = BaaLSAdapter::new(&config).unwrap();
     let payee = hex::encode(
         ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])
