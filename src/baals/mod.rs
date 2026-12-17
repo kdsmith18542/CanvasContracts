@@ -1,3 +1,7 @@
+pub mod args;
+pub mod events;
+pub mod tx;
+
 use crate::{
     config::Config,
     error::{CanvasError, CanvasResult},
@@ -69,6 +73,40 @@ pub trait BaalsClient: Send + Sync {
     fn read_storage(&self, contract_address: &str, key: &str) -> CanvasResult<serde_json::Value>;
     fn get_transaction_status(&self, transaction_hash: &str) -> CanvasResult<TransactionStatus>;
     fn get_block_info(&self, block_number: u64) -> CanvasResult<BlockInfo>;
+    /// Runs a read-only view call (`POST /api/v1/contracts/call`). BaaLS
+    /// passes `payload` to the handler as its single argument; nothing is
+    /// written to the ledger. Returns the handler's raw result bytes.
+    fn query_contract(
+        &self,
+        contract_address: &str,
+        method: &str,
+        payload: &[u8],
+    ) -> CanvasResult<Vec<u8>> {
+        let _ = (contract_address, method, payload);
+        Err(CanvasError::Baals(
+            "this BaaLS client does not support view calls".to_string(),
+        ))
+    }
+    /// Asks the node to estimate gas for a call
+    /// (`POST /api/v1/contracts/estimate-gas`).
+    fn estimate_call_gas(
+        &self,
+        contract_address: &str,
+        method: &str,
+        args: &[Vec<u8>],
+    ) -> CanvasResult<CallGasEstimate> {
+        let _ = (contract_address, method, args);
+        Err(CanvasError::Baals(
+            "this BaaLS client does not support gas estimates".to_string(),
+        ))
+    }
+    /// WebSocket URL of the node's chain-event stream (`ws_port` from
+    /// `/api/v1/health`).
+    fn event_stream_url(&self) -> CanvasResult<String> {
+        Err(CanvasError::Baals(
+            "this BaaLS client has no event stream".to_string(),
+        ))
+    }
     /// True for the in-memory mock, which talks to no node. Callers must not
     /// treat its results as real deployments.
     fn is_mock(&self) -> bool {
@@ -146,6 +184,14 @@ pub struct TransactionResult {
     pub success: bool,
     pub output: serde_json::Value,
     pub events: Vec<Event>,
+}
+
+/// Node gas estimate for a contract call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallGasEstimate {
+    pub gas_used: u64,
+    pub gas_limit_recommended: u64,
+    pub confidence_level: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -311,10 +357,38 @@ impl BaalsClient for MockBaalsClient {
             transactions: vec![],
         })
     }
+
+    fn query_contract(
+        &self,
+        _contract_address: &str,
+        _method: &str,
+        _payload: &[u8],
+    ) -> CanvasResult<Vec<u8>> {
+        Err(CanvasError::Baals(
+            "the in-memory mock BaaLS client runs no contracts; view calls need a BaaLS node"
+                .to_string(),
+        ))
+    }
+
+    fn estimate_call_gas(
+        &self,
+        _contract_address: &str,
+        _method: &str,
+        _args: &[Vec<u8>],
+    ) -> CanvasResult<CallGasEstimate> {
+        Err(CanvasError::Baals(
+            "the in-memory mock BaaLS client cannot estimate gas; use a BaaLS node".to_string(),
+        ))
+    }
+
+    fn event_stream_url(&self) -> CanvasResult<String> {
+        Err(CanvasError::Baals(
+            "the in-memory mock BaaLS client has no event stream".to_string(),
+        ))
+    }
 }
 
 pub struct HttpBaalsClient {
-    #[allow(dead_code)]
     config: Config,
     client: reqwest::blocking::Client,
     base_url: String,
@@ -418,6 +492,97 @@ impl HttpBaalsClient {
         );
         Ok(headers)
     }
+
+    /// Creates a wallet account with an opening balance through the node's
+    /// admin endpoint (`POST /api/v1/accounts`). BaaLS only allows this from
+    /// loopback with an admin token minted for the node's own key, so it is
+    /// for funding keys on a local development node.
+    pub fn create_account(
+        &self,
+        pubkey_hex: &str,
+        balance: u64,
+        admin_key: &str,
+    ) -> CanvasResult<()> {
+        let headers = self.headers_with_auth(admin_key)?;
+        let resp = self
+            .client
+            .post(self.url("/api/v1/accounts"))
+            .headers(headers)
+            .json(&serde_json::json!({ "pubkey": pubkey_hex, "balance": balance }))
+            .send()
+            .map_err(|e| CanvasError::Baals(format!("Account create request failed: {}", e)))?;
+        read_json_response(resp, "Account create").map(|_| ())
+    }
+
+    /// Current account nonce from `/api/v1/accounts/{pubkey}`; an account the
+    /// node has never seen has nonce 0.
+    fn account_nonce(&self, pubkey_hex: &str) -> CanvasResult<u64> {
+        let resp = self
+            .client
+            .get(self.url(&format!("/api/v1/accounts/{}", pubkey_hex)))
+            .send()
+            .map_err(|e| CanvasError::Baals(format!("Account request failed: {}", e)))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        let body = read_json_response(resp, "Account")?;
+        let account = body
+            .get("account")
+            .and_then(|a| a.as_object())
+            .and_then(|a| a.values().next())
+            .ok_or_else(|| CanvasError::Baals("Account response had no account".to_string()))?;
+        account
+            .get("nonce")
+            .and_then(|n| n.as_u64())
+            .ok_or_else(|| CanvasError::Baals("Account response had no nonce".to_string()))
+    }
+
+    fn submit_transaction(
+        &self,
+        signed: &tx::SignedTx,
+        headers: &reqwest::header::HeaderMap,
+    ) -> CanvasResult<()> {
+        let resp = self
+            .client
+            .post(self.url("/api/v1/transactions"))
+            .headers(headers.clone())
+            .json(&signed.json)
+            .send()
+            .map_err(|e| CanvasError::Baals(format!("Transaction submit failed: {}", e)))?;
+        read_json_response(resp, "Transaction submission").map(|_| ())
+    }
+
+    /// Polls `/api/v1/transactions/{hash}/receipt` until the transaction is
+    /// in a block or `baals.confirmation_timeout` seconds pass.
+    fn wait_for_receipt(&self, tx_hash: &str) -> CanvasResult<serde_json::Value> {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(self.config.baals.confirmation_timeout.max(1));
+        let url = self.url(&format!("/api/v1/transactions/{}/receipt", tx_hash));
+        loop {
+            let resp = self
+                .client
+                .get(&url)
+                .send()
+                .map_err(|e| CanvasError::Baals(format!("Receipt request failed: {}", e)))?;
+            if resp.status() != reqwest::StatusCode::NOT_FOUND {
+                return read_json_response(resp, "Receipt");
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(CanvasError::Timeout(format!(
+                    "BaaLS transaction {} was submitted but not included in a block within {}s",
+                    tx_hash, self.config.baals.confirmation_timeout
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl BaalsClient for HttpBaalsClient {
@@ -471,6 +636,15 @@ impl BaalsClient for HttpBaalsClient {
         })
     }
 
+    /// Submits a signed `ContractCall` transaction and waits for its receipt.
+    ///
+    /// Only transactions included in a block have their storage writes and
+    /// events applied by BaaLS, so state-changing calls go through
+    /// `/api/v1/transactions` rather than the node's direct invoke endpoint.
+    /// Arguments use the typed encoding of [`args::encode_call_arg`]. A mined
+    /// but failed call returns `success: false` with the node's error in
+    /// `output.error`; transactions return no handler output (use
+    /// [`BaalsClient::query_contract`] for that).
     fn call_contract(
         &self,
         contract_address: &str,
@@ -478,61 +652,195 @@ impl BaalsClient for HttpBaalsClient {
         arguments: Vec<serde_json::Value>,
         private_key: &str,
     ) -> CanvasResult<TransactionResult> {
+        let contract_id = tx::parse_contract_id(contract_address)?;
+        let args = arguments
+            .iter()
+            .map(args::encode_call_arg)
+            .collect::<CanvasResult<Vec<_>>>()?;
+        let signing_key = decode_signing_key(private_key)?;
+        let sender_hex = hex::encode(signing_key.verifying_key().to_bytes());
         let headers = self.headers_with_auth(private_key)?;
 
-        let args_hex: Vec<String> = arguments
-            .iter()
-            .map(|a| {
-                serde_json::to_vec(a)
-                    .map(hex::encode)
-                    .map_err(|e| CanvasError::Baals(format!("Failed to serialize argument: {}", e)))
-            })
-            .collect::<CanvasResult<Vec<_>>>()?;
+        let mut call = tx::ContractCallTx {
+            nonce: self.account_nonce(&sender_hex)? + 1,
+            timestamp: unix_now(),
+            contract_id,
+            method: function_name.to_string(),
+            args,
+            value: None,
+            gas_limit: self.config.baals.call_gas_limit,
+            gas_price: self.config.baals.gas_price,
+            priority: 0,
+            chain_id: self.config.baals.chain_id,
+        };
+        let mut signed = call.sign(&signing_key)?;
+        if let Err(error) = self.submit_transaction(&signed, &headers) {
+            // The mempool may already hold transactions from this sender;
+            // retry once with the nonce the node asks for.
+            match tx::expected_nonce_from_error(&error.to_string()) {
+                Some(expected) if expected > call.nonce => {
+                    call.nonce = expected;
+                    call.timestamp = unix_now();
+                    signed = call.sign(&signing_key)?;
+                    self.submit_transaction(&signed, &headers)?;
+                }
+                _ => return Err(error),
+            }
+        }
 
-        let caller_pub = public_key_hex(private_key)?;
+        let tx_hash = hex::encode(signed.hash);
+        let receipt = self.wait_for_receipt(&tx_hash)?;
+        let success = receipt
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| CanvasError::Baals("Receipt had no success flag".to_string()))?;
+        let gas_used = receipt
+            .get("gas_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let block_number = receipt
+            .get("block_height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let error_message = receipt
+            .get("error_message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
 
+        if success {
+            log::info!(
+                "[BaaLS] Call {} on {} included in block {} (tx {})",
+                function_name,
+                contract_address,
+                block_number,
+                tx_hash
+            );
+        } else {
+            log::warn!(
+                "[BaaLS] Call {} on {} failed in block {}: {}",
+                function_name,
+                contract_address,
+                block_number,
+                error_message.as_deref().unwrap_or("unknown error")
+            );
+        }
+
+        Ok(TransactionResult {
+            transaction_hash: tx_hash,
+            gas_used,
+            block_number,
+            success,
+            output: match error_message {
+                Some(error) => serde_json::json!({ "error": error }),
+                None => serde_json::Value::Null,
+            },
+            events: vec![],
+        })
+    }
+
+    fn query_contract(
+        &self,
+        contract_address: &str,
+        method: &str,
+        payload: &[u8],
+    ) -> CanvasResult<Vec<u8>> {
+        tx::parse_contract_id(contract_address)?;
         let body = serde_json::json!({
-            "caller_hex": caller_pub,
             "contract_id": contract_address,
-            "method": function_name,
-            "args": args_hex,
-            "value": 0,
-            "gas_limit": 1_000_000,
+            "method": method,
+            "payload_hex": hex::encode(payload),
         });
-
         let resp = self
             .client
-            .post(self.url("/api/v1/contracts/invoke"))
-            .headers(headers)
+            .post(self.url("/api/v1/contracts/call"))
             .json(&body)
             .send()
-            .map_err(|e| CanvasError::Baals(format!("Call request failed: {}", e)))?;
-        let resp = read_json_response(resp, "Call")?;
-
+            .map_err(|e| CanvasError::Baals(format!("View call request failed: {}", e)))?;
+        let resp = read_json_response(resp, "View call")?;
         let result_hex = resp
             .get("result_hex")
             .and_then(|r| r.as_str())
-            .ok_or_else(|| CanvasError::Baals("Call response had no result_hex".to_string()))?;
-        let result_bytes = hex::decode(result_hex)
-            .map_err(|_| CanvasError::Baals("Call response result_hex is not hex".to_string()))?;
-        let result_str = String::from_utf8(result_bytes).unwrap_or_default();
+            .ok_or_else(|| {
+                CanvasError::Baals("View call response had no result_hex".to_string())
+            })?;
+        hex::decode(result_hex)
+            .map_err(|_| CanvasError::Baals("View call result_hex is not hex".to_string()))
+    }
 
-        log::info!(
-            "[BaaLS] Called {} on {} ({} args)",
-            function_name,
-            contract_address,
-            arguments.len()
-        );
-
-        Ok(TransactionResult {
-            transaction_hash: format!("call-{}-{}", contract_address, function_name),
-            gas_used: (arguments.len() as u64 * 50).max(100),
-            block_number: 0,
-            success: true,
-            output: serde_json::from_str(&result_str)
-                .unwrap_or(serde_json::json!({"result": result_hex})),
-            events: vec![],
+    fn estimate_call_gas(
+        &self,
+        contract_address: &str,
+        method: &str,
+        args: &[Vec<u8>],
+    ) -> CanvasResult<CallGasEstimate> {
+        tx::parse_contract_id(contract_address)?;
+        // The node's estimate-gas route takes each argument as a JSON string
+        // and uses its UTF-8 bytes, so only UTF-8 arguments can be sent.
+        let args = args
+            .iter()
+            .map(|arg| {
+                String::from_utf8(arg.clone()).map_err(|_| {
+                    CanvasError::Baals(
+                        "BaaLS estimate-gas only accepts UTF-8 text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<CanvasResult<Vec<_>>>()?;
+        let body = serde_json::json!({
+            "contract_id": contract_address,
+            "method": method,
+            "args": args,
+        });
+        let resp = self
+            .client
+            .post(self.url("/api/v1/contracts/estimate-gas"))
+            .json(&body)
+            .send()
+            .map_err(|e| CanvasError::Baals(format!("Gas estimate request failed: {}", e)))?;
+        let resp = read_json_response(resp, "Gas estimate")?;
+        let gas_used = resp
+            .get("gas_used")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| CanvasError::Baals("Gas estimate had no gas_used".to_string()))?;
+        Ok(CallGasEstimate {
+            gas_used,
+            gas_limit_recommended: resp
+                .get("gas_limit_recommended")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(gas_used),
+            confidence_level: resp
+                .get("confidence_level")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
         })
+    }
+
+    fn event_stream_url(&self) -> CanvasResult<String> {
+        let resp = self
+            .client
+            .get(self.url("/api/v1/health"))
+            .send()
+            .map_err(|e| CanvasError::Baals(format!("Health request failed: {}", e)))?;
+        let resp = read_json_response(resp, "Health")?;
+        let ws_port = resp
+            .get("ws_port")
+            .and_then(|p| p.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| {
+                CanvasError::Baals("Node health response did not report a ws_port".to_string())
+            })?;
+        let url = reqwest::Url::parse(&self.base_url)
+            .map_err(|e| CanvasError::Baals(format!("Invalid BaaLS node URL: {}", e)))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| CanvasError::Baals("BaaLS node URL has no host".to_string()))?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        let host = if host.contains(':') {
+            format!("[{}]", host)
+        } else {
+            host.to_string()
+        };
+        Ok(format!("{}://{}:{}", scheme, host, ws_port))
     }
 
     fn get_contract_state(&self, contract_address: &str) -> CanvasResult<ContractState> {

@@ -73,11 +73,148 @@
 //! static data region; `text`/`bytes` payloads are copied out of the argument
 //! buffer before the handler runs.
 
-use super::{CallerSpec, CoreContract, CoreType, ExprKind, Literal, Operand, Stmt, ValueId};
+use super::{
+    CallerSpec, CoreContract, CoreType, ExprKind, Literal, Operand, SendMessage, Stmt, ValueId,
+};
 use crate::core::graph_lowering::RESULT_EVENT;
 use std::collections::{BTreeMap, BTreeSet};
 
 const HOST_OUT: u32 = 0x100;
+/// bincode `Vec<Vec<u8>>` with no elements: the argument list of a send.
+const SEND_NO_ARGS: [u8; 8] = [0; 8];
+const SEND_BAD_RECIPIENT: &str = "send recipient is not a 32-byte BaaLS contract id";
+
+fn send_failed_reason(route: &str) -> String {
+    format!("send `{route}` failed")
+}
+
+/// `$hex_decode32(src, len, dst) -> ok`: decodes a 64-hex-digit string,
+/// optionally prefixed with `0x`, into 32 bytes at `dst`; returns 0 for any
+/// other length or a non-hex digit.
+const HEX_DECODE32_WAT: &str = r#"  (func $hex_nibble (param $c i32) (result i32)
+    local.get $c
+    i32.const 48
+    i32.ge_u
+    local.get $c
+    i32.const 57
+    i32.le_u
+    i32.and
+    if
+      local.get $c
+      i32.const 48
+      i32.sub
+      return
+    end
+    local.get $c
+    i32.const 97
+    i32.ge_u
+    local.get $c
+    i32.const 102
+    i32.le_u
+    i32.and
+    if
+      local.get $c
+      i32.const 87
+      i32.sub
+      return
+    end
+    local.get $c
+    i32.const 65
+    i32.ge_u
+    local.get $c
+    i32.const 70
+    i32.le_u
+    i32.and
+    if
+      local.get $c
+      i32.const 55
+      i32.sub
+      return
+    end
+    i32.const -1
+  )
+  (func $hex_decode32 (param $src i32) (param $len i32) (param $dst i32) (result i32)
+    (local $i i32) (local $hi i32) (local $lo i32)
+    local.get $len
+    i32.const 66
+    i32.eq
+    if
+      local.get $src
+      i32.load8_u
+      i32.const 48
+      i32.ne
+      local.get $src
+      i32.load8_u offset=1
+      i32.const 120
+      i32.ne
+      i32.or
+      if
+        i32.const 0
+        return
+      end
+      local.get $src
+      i32.const 2
+      i32.add
+      local.set $src
+      i32.const 64
+      local.set $len
+    end
+    local.get $len
+    i32.const 64
+    i32.ne
+    if
+      i32.const 0
+      return
+    end
+    block $done
+      loop $loop
+        local.get $i
+        i32.const 32
+        i32.ge_u
+        br_if $done
+        local.get $src
+        local.get $i
+        i32.const 1
+        i32.shl
+        i32.add
+        local.tee $hi
+        i32.load8_u offset=1
+        call $hex_nibble
+        local.set $lo
+        local.get $hi
+        i32.load8_u
+        call $hex_nibble
+        local.set $hi
+        local.get $hi
+        i32.const 0
+        i32.lt_s
+        local.get $lo
+        i32.const 0
+        i32.lt_s
+        i32.or
+        if
+          i32.const 0
+          return
+        end
+        local.get $dst
+        local.get $i
+        i32.add
+        local.get $hi
+        i32.const 4
+        i32.shl
+        local.get $lo
+        i32.or
+        i32.store8
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $loop
+      end
+    end
+    i32.const 1
+  )
+"#;
 const TEMP_SLOT: u32 = 0x200;
 const TAKE_SLOT: u32 = 0x240;
 const READ_BUF: u32 = 0x10000;
@@ -144,6 +281,7 @@ enum HostFn {
     Revert,
     HashSha256,
     VerifySignature,
+    CallContract,
 }
 
 impl HostFn {
@@ -160,6 +298,7 @@ impl HostFn {
             HostFn::Revert => "baals_revert",
             HostFn::HashSha256 => "baals_hash_sha256",
             HostFn::VerifySignature => "baals_verify_signature",
+            HostFn::CallContract => "baals_call_contract",
         }
     }
 
@@ -176,6 +315,7 @@ impl HostFn {
             HostFn::Revert => "$revert",
             HostFn::HashSha256 => "$hash_sha256",
             HostFn::VerifySignature => "$verify_signature",
+            HostFn::CallContract => "$call_contract",
         }
     }
 
@@ -193,6 +333,8 @@ impl HostFn {
             HostFn::HashSha256 => "(param i32 i32 i32)",
             // pubkey_ptr, pubkey_len, msg_ptr, msg_len, sig_ptr, sig_len
             HostFn::VerifySignature => "(param i32 i32 i32 i32 i32 i32) (result i32)",
+            // callee_ptr, callee_len, method_ptr, method_len, args_ptr, args_len, value
+            HostFn::CallContract => "(param i32 i32 i32 i32 i32 i32 i64) (result i32)",
         }
     }
 }
@@ -237,11 +379,19 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
                 "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
             );
         }
-        if !handler.sends.is_empty() {
-            return Err(
-                "CoreIR WASM back end does not support queued outgoing sends yet (baals-wasm-v1 has no send host function)"
-                    .to_string(),
-            );
+        for send in &handler.sends {
+            if send.value.is_some() {
+                return Err(format!(
+                    "CoreIR WASM back end does not support sends that carry value (handler `{}`, route `{}`): BaaLS `baals_call_contract` ignores its value argument and baals-wasm-v1 has no value-transfer host function",
+                    handler.name, send.route
+                ));
+            }
+            if send.route.is_empty() || send.route.len() > 256 {
+                return Err(format!(
+                    "CoreIR WASM back end needs a 1 to 256 byte send route (handler `{}`)",
+                    handler.name
+                ));
+            }
         }
     }
 
@@ -291,6 +441,9 @@ struct Backend<'a> {
     initial_state: Option<String>,
     initial_state_ptr: u32,
     initial_state_len: u32,
+    sends_used: bool,
+    /// 32-byte buffer for a decoded send recipient (BaaLS contract id).
+    callee_buf: u32,
 }
 
 impl<'a> Backend<'a> {
@@ -324,6 +477,8 @@ impl<'a> Backend<'a> {
             initial_state: None,
             initial_state_ptr: 0,
             initial_state_len: 0,
+            sends_used: false,
+            callee_buf: 0,
         }
     }
 
@@ -551,6 +706,20 @@ impl<'a> Backend<'a> {
             let body = handler.body.clone();
             for stmt in &body {
                 self.scan_stmt(stmt)?;
+            }
+            for send in &handler.sends {
+                self.scan_operand(&send.recipient)?;
+                if !self.sends_used {
+                    self.sends_used = true;
+                    self.hosts.insert(HostFn::CallContract);
+                    self.hosts.insert(HostFn::Revert);
+                    self.callee_buf = self.alloc_static(32, 8)?;
+                    // bincode `Vec<Vec<u8>>` with no arguments.
+                    self.intern_blob(&SEND_NO_ARGS)?;
+                    self.intern_blob(SEND_BAD_RECIPIENT.as_bytes())?;
+                }
+                self.intern_blob(send.route.as_bytes())?;
+                self.intern_blob(send_failed_reason(&send.route).as_bytes())?;
             }
         }
         if self.typestate_used {
@@ -867,6 +1036,9 @@ impl<'a> Backend<'a> {
             self.state_key_ptr,
             self.state_key_len,
         ));
+        if self.sends_used {
+            wat.push_str(HEX_DECODE32_WAT);
+        }
         let preserve_legacy = self.contract.handlers.len() == 1
             && self.contract.handlers[0].name == "main"
             && self.contract.handlers[0].params.is_empty();
@@ -984,6 +1156,12 @@ impl<'a> Backend<'a> {
                 out.push_str("    unreachable\n");
             }
         }
+        // Messages run after the body and state transition (messages after
+        // commit), as synchronous BaaLS sub-calls; a failed call reverts the
+        // whole handler, including its storage writes.
+        for send in &handler.sends {
+            self.emit_send(out, send)?;
+        }
         // Return the last top-level GraphResult operand when it is a uint or bool.
         let result_operand = handler.body.iter().rev().find_map(|stmt| match stmt {
             Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
@@ -1006,6 +1184,29 @@ impl<'a> Backend<'a> {
         } else {
             out.push_str("    i64.const 0\n");
         }
+        Ok(())
+    }
+
+    /// Emits one value-less send as `env.baals_call_contract`: the recipient
+    /// must be a text/address value holding a 64-hex-digit (optionally
+    /// `0x`-prefixed) BaaLS contract id, and the route is the callee method.
+    fn emit_send(&self, out: &mut String, send: &SendMessage) -> Result<(), String> {
+        let addr = self.operand_addr(&send.recipient)?;
+        let callee = self.callee_buf;
+        let bad_ptr = self.blob_ptr(SEND_BAD_RECIPIENT.as_bytes());
+        let bad_len = SEND_BAD_RECIPIENT.len();
+        let route_ptr = self.blob_ptr(send.route.as_bytes());
+        let route_len = send.route.len();
+        let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
+        let args_len = SEND_NO_ARGS.len();
+        let failed = send_failed_reason(&send.route);
+        let failed_ptr = self.blob_ptr(failed.as_bytes());
+        let failed_len = failed.len();
+        out.push_str(&format!(
+            "    i32.const {addr}\n    i32.load offset=16\n    i32.const {TAG_TEXT}\n    i32.ne\n    if\n      unreachable\n    end\n\
+             \x20   i32.const {addr}\n    i32.load\n    i32.const {addr}\n    i32.load offset=4\n    i32.const {callee}\n    call $hex_decode32\n    i32.eqz\n    if\n      i32.const {bad_ptr}\n      i32.const {bad_len}\n      call $revert\n      i64.const 0\n      return\n    end\n\
+             \x20   i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n    i32.const {args_ptr}\n    i32.const {args_len}\n    i64.const 0\n    call $call_contract\n    i32.const 0\n    i32.lt_s\n    if\n      i32.const {failed_ptr}\n      i32.const {failed_len}\n      call $revert\n      i64.const 0\n      return\n    end\n"
+        ));
         Ok(())
     }
 
@@ -3470,6 +3671,156 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
+    const CALLEE_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn sending_contract(recipient: &str) -> CoreContract {
+        let mut contract = contract_with(vec![], vec![]);
+        contract.handlers[0].sends.push(SendMessage {
+            route: "ping".to_string(),
+            recipient: Operand::Lit(Literal::Text(recipient.to_string())),
+            value: None,
+        });
+        contract
+    }
+
+    #[derive(Default)]
+    struct SendHost {
+        calls: Vec<(Vec<u8>, String, Vec<u8>, i64)>,
+        revert: Option<String>,
+        call_result: i32,
+    }
+
+    /// Runs `main` with a recording `env.baals_call_contract` stub.
+    fn run_send(contract: &CoreContract, call_result: i32) -> SendHost {
+        let module = compile_core_contract(contract).unwrap();
+        assert!(module
+            .imports
+            .contains(&"env.baals_call_contract".to_string()));
+        let validation = crate::validation::validate_wasm_against_profile(
+            &module.wasm_bytes,
+            &crate::validation::baals_wasm_v1_profile(),
+        )
+        .unwrap();
+        assert_eq!(validation.status, "pass", "{:?}", validation.errors);
+
+        fn read(caller: &mut wasmtime::Caller<'_, SendHost>, ptr: i32, len: i32) -> Vec<u8> {
+            let memory = caller
+                .get_export("memory")
+                .and_then(|export| export.into_memory())
+                .unwrap();
+            let mut bytes = vec![0u8; len as usize];
+            memory.read(&*caller, ptr as usize, &mut bytes).unwrap();
+            bytes
+        }
+
+        let engine = wasmtime::Engine::default();
+        let wasm = wasmtime::Module::new(&engine, &module.wasm_bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "env",
+                "baals_call_contract",
+                |mut caller: wasmtime::Caller<'_, SendHost>,
+                 callee_ptr: i32,
+                 callee_len: i32,
+                 method_ptr: i32,
+                 method_len: i32,
+                 args_ptr: i32,
+                 args_len: i32,
+                 value: i64|
+                 -> i32 {
+                    let callee = read(&mut caller, callee_ptr, callee_len);
+                    let method =
+                        String::from_utf8(read(&mut caller, method_ptr, method_len)).unwrap();
+                    let args = read(&mut caller, args_ptr, args_len);
+                    let host = caller.data_mut();
+                    host.calls.push((callee, method, args, value));
+                    host.call_result
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "env",
+                "baals_revert",
+                |mut caller: wasmtime::Caller<'_, SendHost>, ptr: i32, len: i32| {
+                    let reason = String::from_utf8(read(&mut caller, ptr, len)).unwrap();
+                    caller.data_mut().revert = Some(reason);
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(
+            &engine,
+            SendHost {
+                call_result,
+                ..SendHost::default()
+            },
+        );
+        let instance = linker.instantiate(&mut store, &wasm).unwrap();
+        let main = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, "main")
+            .unwrap();
+        main.call(&mut store, (0, 0)).unwrap();
+        store.into_data()
+    }
+
+    #[test]
+    fn value_less_send_calls_the_recipient_contract_route() {
+        let host = run_send(&sending_contract(CALLEE_HEX), 0);
+        assert_eq!(host.revert, None);
+        assert_eq!(host.calls.len(), 1);
+        let (callee, method, args, value) = &host.calls[0];
+        assert_eq!(callee, &hex::decode(CALLEE_HEX).unwrap());
+        assert_eq!(method, "ping");
+        assert_eq!(args, &vec![0u8; 8], "empty bincode Vec<Vec<u8>>");
+        assert_eq!(*value, 0);
+
+        // A `0x` prefix and upper-case digits are accepted.
+        let prefixed = format!("0x{}", CALLEE_HEX.to_uppercase());
+        let host = run_send(&sending_contract(&prefixed), 0);
+        assert_eq!(host.calls[0].0, hex::decode(CALLEE_HEX).unwrap());
+    }
+
+    #[test]
+    fn failed_send_reverts_the_handler() {
+        let host = run_send(&sending_contract(CALLEE_HEX), -1);
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.revert.as_deref(), Some("send `ping` failed"));
+    }
+
+    #[test]
+    fn malformed_send_recipient_reverts_without_calling() {
+        for bad in [
+            "0xabc",
+            &CALLEE_HEX[..62],
+            &format!("{}zz", &CALLEE_HEX[..62]),
+        ] {
+            let host = run_send(&sending_contract(bad), 0);
+            assert!(host.calls.is_empty(), "{bad}");
+            assert_eq!(host.revert.as_deref(), Some(SEND_BAD_RECIPIENT), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sends_fail_closed_in_local_simulation() {
+        let mut contract = contract_with(
+            vec![map("flags", CoreType::Bool)],
+            vec![put("flags", "sent", Operand::Lit(Literal::Bool(true)))],
+        );
+        contract.handlers[0].sends.push(SendMessage {
+            route: "ping".to_string(),
+            recipient: Operand::Lit(Literal::Text(CALLEE_HEX.to_string())),
+            value: None,
+        });
+        // The local runtime cannot reach other contracts, so the send fails
+        // and the handler reverts instead of pretending it was delivered.
+        let error = call(&contract, "main", &[]).unwrap_err();
+        assert!(
+            error.contains(&hex::encode("send `ping` failed")),
+            "{error}"
+        );
+    }
+
     fn call_with_storage(
         contract: &CoreContract,
         method: &str,
@@ -5745,7 +6096,7 @@ mod tests {
         });
         assert!(compile_core_contract(&sending)
             .unwrap_err()
-            .contains("queued outgoing sends"));
+            .contains("sends that carry value"));
 
         let mint = contract_with(
             vec![],

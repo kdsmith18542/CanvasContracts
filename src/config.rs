@@ -87,6 +87,37 @@ pub struct BaalsConfig {
     pub local_node_port: u16,
     /// Authentication token
     pub auth_token: Option<String>,
+    /// Chain id signed into BaaLS transactions; must match the node's
+    /// `consensus.chain_id`.
+    #[serde(default = "default_baals_chain_id")]
+    pub chain_id: u64,
+    /// Gas price for submitted transactions; at least the node's
+    /// `min_gas_price`.
+    #[serde(default = "default_baals_gas_price")]
+    pub gas_price: u64,
+    /// Gas limit for contract-call transactions (BaaLS accepts 21,000 to
+    /// 10,000,000).
+    #[serde(default = "default_baals_call_gas_limit")]
+    pub call_gas_limit: u64,
+    /// Seconds to wait for a submitted transaction's receipt.
+    #[serde(default = "default_baals_confirmation_timeout")]
+    pub confirmation_timeout: u64,
+}
+
+fn default_baals_chain_id() -> u64 {
+    1
+}
+
+fn default_baals_gas_price() -> u64 {
+    1
+}
+
+fn default_baals_call_gas_limit() -> u64 {
+    1_000_000
+}
+
+fn default_baals_confirmation_timeout() -> u64 {
+    60
 }
 
 /// ChronoNode integration configuration
@@ -162,6 +193,10 @@ impl Default for BaalsConfig {
             enable_local_node: true,
             local_node_port: 18080,
             auth_token: None,
+            chain_id: default_baals_chain_id(),
+            gas_price: default_baals_gas_price(),
+            call_gas_limit: default_baals_call_gas_limit(),
+            confirmation_timeout: default_baals_confirmation_timeout(),
         }
     }
 }

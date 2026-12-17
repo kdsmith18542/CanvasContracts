@@ -1,5 +1,7 @@
 //! Traits and adapters for decoupling the Canvas Contracts engine from specific ledger and history implementations.
 
+use crate::baals::args::encode_call_arg;
+use crate::baals::events::EventSubscription;
 use crate::baals::{create_client, BaalsClient, DeploymentResult, TransactionResult};
 use crate::config::Config;
 use crate::error::{CanvasError, CanvasResult};
@@ -38,23 +40,24 @@ pub trait LedgerAdapter: Send + Sync {
         arguments: Vec<serde_json::Value>,
         signer_key: &str,
     ) -> CanvasResult<TransactionResult>;
-    /// Query a read-only view of a deployed contract state
+    /// Query a deployed contract without changing it. An empty
+    /// `function_name` with no arguments returns the full contract storage;
+    /// otherwise the named handler runs as a read-only view call.
     fn query_contract(
         &self,
         contract_address: &str,
         function_name: &str,
         arguments: Vec<serde_json::Value>,
     ) -> CanvasResult<serde_json::Value>;
-    /// Subscribe to real-time execution events
-    fn subscribe_events(&self, channels: Vec<String>) -> CanvasResult<()>;
+    /// Subscribe to real-time chain events on the given channels.
+    fn subscribe_events(&self, channels: Vec<String>) -> CanvasResult<EventSubscription>;
 }
 
 /// BaaLS blockchain adapter
 ///
-/// Deploy, call and state queries go to the BaaLS node; `simulate_contract`
-/// runs locally in the sandboxed `baals-wasm-v1` runtime. Operations the BaaLS
-/// HTTP API does not offer (read-only view calls, event subscriptions) return
-/// errors rather than reporting success.
+/// Deploys, signed contract-call transactions, view calls, state queries and
+/// the WebSocket event stream go to the BaaLS node; `simulate_contract` runs
+/// locally in the sandboxed `baals-wasm-v1` runtime.
 pub struct BaaLSAdapter {
     client: Box<dyn BaalsClient>,
     runtime: WasmRuntime,
@@ -141,26 +144,42 @@ impl LedgerAdapter for BaaLSAdapter {
         function_name: &str,
         arguments: Vec<serde_json::Value>,
     ) -> CanvasResult<serde_json::Value> {
-        // The BaaLS HTTP API only exposes whole-contract state; it has no
-        // read-only view call. Refuse a named query instead of answering it
-        // with unrelated storage.
-        if !function_name.is_empty() || !arguments.is_empty() {
-            return Err(CanvasError::Baals(format!(
-                "read-only view call '{}' is not supported by the BaaLS HTTP API; \
-                 pass an empty function name and no arguments to read the full contract storage",
-                function_name
-            )));
+        if function_name.is_empty() {
+            if !arguments.is_empty() {
+                return Err(CanvasError::Baals(
+                    "a full-storage query takes no arguments; name a handler to pass arguments"
+                        .to_string(),
+                ));
+            }
+            let state = self.client.get_contract_state(contract_address)?;
+            return Ok(serde_json::to_value(state.storage)?);
         }
-        let state = self.client.get_contract_state(contract_address)?;
-        Ok(serde_json::to_value(state.storage)?)
+        // BaaLS view calls hand the handler exactly one argument payload.
+        let payload = match arguments.as_slice() {
+            [] => Vec::new(),
+            [argument] => encode_call_arg(argument)?,
+            _ => {
+                return Err(CanvasError::Baals(format!(
+                    "BaaLS view calls take at most one argument; `{}` was given {}",
+                    function_name,
+                    arguments.len()
+                )))
+            }
+        };
+        let result = self
+            .client
+            .query_contract(contract_address, function_name, &payload)?;
+        let mut response = serde_json::json!({ "result_hex": hex::encode(&result) });
+        // CoreIR handlers return their result as an 8-byte little-endian word.
+        if let Ok(word) = <[u8; 8]>::try_from(result.as_slice()) {
+            response["result_u64"] = serde_json::json!(u64::from_le_bytes(word));
+        }
+        Ok(response)
     }
 
-    fn subscribe_events(&self, channels: Vec<String>) -> CanvasResult<()> {
-        Err(CanvasError::Baals(format!(
-            "event subscriptions are not implemented for BaaLS (requested channels: {}); \
-             the node's WebSocket event stream is not wired yet",
-            channels.join(", ")
-        )))
+    fn subscribe_events(&self, channels: Vec<String>) -> CanvasResult<EventSubscription> {
+        let url = self.client.event_stream_url()?;
+        EventSubscription::connect(&url, &channels)
     }
 }
 
