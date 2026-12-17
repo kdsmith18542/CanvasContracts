@@ -7,6 +7,7 @@ use canvas_contracts::{
         canonical_graph_hash, canonicalize_json_value, hash_bytes_prefixed, hash_value_prefixed,
         GRAPH_CANONICALIZATION,
     },
+    artifact::manifest::SignatureEntry,
     artifact::{build_artifact_bundle, ArtifactBuildOutput, TrustedSigners},
     chrononode::{resolve_archive_chrononode_url, submit_artifact_bundle},
     config::Config,
@@ -19,12 +20,13 @@ use canvas_contracts::{
     error::{CanvasError, CanvasResult},
     evm::{
         build_evm_artifact, compile_graph_to_solidity, deploy_evm_artifact, package_evm_artifact,
-        parse_wei_amount, plan_evm_deployment, verify_evm_artifact, verify_evm_build,
-        verify_evm_deployment_receipt, EvmArtifactInput, EvmArtifactManifest,
+        parse_wei_amount, plan_evm_deployment, sign_evm_deployment_receipt, verify_evm_artifact,
+        verify_evm_build, verify_evm_deployment_receipt, EvmArtifactInput, EvmArtifactManifest,
         EvmArtifactVerifyReport, EvmBuildManifest, EvmBuildVerifyReport, EvmDeployOptions,
         EvmDeploymentPlan, EvmDeploymentReport, EvmReceiptVerifyOptions, EvmReceiptVerifyReport,
         EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE,
-        EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, SOLIDITY_PRAGMA,
+        EVM_ARTIFACT_MANIFEST_FILE, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE,
+        EVM_RECEIPT_SIG_FILE, SOLIDITY_PRAGMA,
     },
     monitoring::{PerformanceProfiler, ProfileSummary},
     nodes::builtin_node_definitions,
@@ -458,11 +460,16 @@ struct EvmVerifyReceiptRequest {
     finality_timeout_seconds: Option<u64>,
     solc_script: Option<String>,
     tx_script: Option<String>,
+    trusted_signers: Option<String>,
 }
 
 fn evm_verify_receipt_command_impl(
     request: EvmVerifyReceiptRequest,
 ) -> Result<EvmReceiptVerifyReport, String> {
+    let trusted_signers = clean_optional(request.trusted_signers)
+        .map(|path| TrustedSigners::load(std::path::Path::new(&path)))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let options = EvmReceiptVerifyOptions {
         manifest: clean_optional(request.manifest),
         rpc_url: clean_optional(request.rpc_url),
@@ -472,6 +479,7 @@ fn evm_verify_receipt_command_impl(
         finality_timeout_secs: request.finality_timeout_seconds,
         solc_script: clean_optional(request.solc_script),
         tx_script: clean_optional(request.tx_script),
+        trusted_signers,
     };
     verify_evm_deployment_receipt(std::path::Path::new(&request.receipt), &options)
         .map_err(|error| error.to_string())
@@ -487,6 +495,115 @@ async fn evm_verify_receipt_command(
     tauri::async_runtime::spawn_blocking(move || evm_verify_receipt_command_impl(request))
         .await
         .map_err(|error| format!("EVM receipt verification task failed: {error}"))?
+}
+
+/// Request for desktop deployment-receipt signing. Signing keys are supplied
+/// only as environment-variable names or key-file paths; raw key material never
+/// crosses the Tauri IPC boundary and the receipt is not modified.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvmSignReceiptRequest {
+    receipt: String,
+    key_env: Option<String>,
+    key_file: Option<String>,
+    pq_key_env: Option<String>,
+    pq_key_file: Option<String>,
+    classical_only: Option<bool>,
+}
+
+fn resolve_receipt_signing_key(
+    env: Option<String>,
+    file: Option<String>,
+    label: &str,
+    flags: &str,
+) -> Result<Option<String>, String> {
+    let env = clean_optional(env);
+    let file = clean_optional(file);
+    match (env, file) {
+        (Some(_), Some(_)) => Err(format!("Use only one of {flags}")),
+        (Some(name), None) => {
+            let value = std::env::var(&name)
+                .map_err(|_| format!("{label} environment variable '{name}' is not set"))?;
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(format!("{label} environment variable '{name}' is empty"));
+            }
+            Ok(Some(trimmed))
+        }
+        (None, Some(path)) => {
+            let value = std::fs::read_to_string(&path)
+                .map_err(|error| format!("could not read {label} key file '{path}': {error}"))?;
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(format!("{label} key file '{path}' is empty"));
+            }
+            Ok(Some(trimmed))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct EvmSignReceiptResponse {
+    receipt: String,
+    signature_path: String,
+    entry: SignatureEntry,
+}
+
+fn evm_sign_receipt_command_impl(
+    request: EvmSignReceiptRequest,
+) -> Result<EvmSignReceiptResponse, String> {
+    let classical_only = request.classical_only.unwrap_or(false);
+    let ed25519_hex = resolve_receipt_signing_key(
+        request.key_env,
+        request.key_file,
+        "Ed25519",
+        "keyEnv or keyFile",
+    )?
+    .ok_or_else(|| "Provide keyEnv or keyFile to sign the receipt".to_string())?;
+    let pq_hex = resolve_receipt_signing_key(
+        request.pq_key_env,
+        request.pq_key_file,
+        "ML-DSA-65",
+        "pqKeyEnv or pqKeyFile",
+    )?;
+    let pq_hex = match (pq_hex, classical_only) {
+        (Some(_), true) => {
+            return Err("classicalOnly cannot be combined with an ML-DSA-65 key".to_string())
+        }
+        (Some(value), false) => Some(value),
+        (None, true) => None,
+        (None, false) => {
+            return Err(
+                "Provide pqKeyEnv or pqKeyFile for the ML-DSA-65 half of the signature \
+                 (or enable classicalOnly to sign with Ed25519 alone)."
+                    .to_string(),
+            )
+        }
+    };
+    let receipt_path = std::path::Path::new(&request.receipt);
+    let entry = sign_evm_deployment_receipt(receipt_path, &ed25519_hex, pq_hex.as_deref())
+        .map_err(|error| error.to_string())?;
+    let base_dir = receipt_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let signature_path = base_dir.join(EVM_RECEIPT_SIG_FILE).display().to_string();
+    Ok(EvmSignReceiptResponse {
+        receipt: request.receipt,
+        signature_path,
+        entry,
+    })
+}
+
+/// Sign a deployment receipt and write its detached hybrid sidecar next to it.
+/// Returns the new signature entry and the sidecar path written next to the
+/// receipt. Signing does not verify build or chain state.
+#[tauri::command]
+fn evm_sign_receipt_command(
+    request: EvmSignReceiptRequest,
+) -> Result<EvmSignReceiptResponse, String> {
+    evm_sign_receipt_command_impl(request)
 }
 
 #[tauri::command]
@@ -966,6 +1083,7 @@ fn main() {
             evm_plan_command,
             evm_deploy_command,
             evm_verify_receipt_command,
+            evm_sign_receipt_command,
             validate_graph,
             analyze_patterns,
             get_node_definitions,
@@ -1929,19 +2047,21 @@ mod tests {
         assert!(capture["tx"]["raw"].as_str().unwrap().starts_with("0x02"));
         assert!(!receipt_text.contains(capture["tx"]["raw"].as_str().unwrap()));
 
-        let verify_request = |rpc_url: Option<String>| EvmVerifyReceiptRequest {
-            receipt: receipt_path.to_string_lossy().into_owned(),
-            manifest: Some(manifest.clone()),
-            rpc_url,
-            chain_id: Some(31337),
-            confirmations: None,
-            finalized: None,
-            finality_timeout_seconds: Some(5),
-            solc_script: None,
-            tx_script: None,
-        };
+        let verify_request =
+            |rpc_url: Option<String>, trusted_signers: Option<String>| EvmVerifyReceiptRequest {
+                receipt: receipt_path.to_string_lossy().into_owned(),
+                manifest: Some(manifest.clone()),
+                rpc_url,
+                chain_id: Some(31337),
+                confirmations: None,
+                finalized: None,
+                finality_timeout_seconds: Some(5),
+                solc_script: None,
+                tx_script: None,
+                trusted_signers,
+            };
         let offline =
-            tauri::async_runtime::block_on(evm_verify_receipt_command(verify_request(None)))
+            tauri::async_runtime::block_on(evm_verify_receipt_command(verify_request(None, None)))
                 .expect("offline receipt verification must succeed");
         assert_eq!(offline.schema, "canvas.evm-receipt-verify.v1");
         assert!(offline.verified);
@@ -1953,6 +2073,7 @@ mod tests {
 
         let online = tauri::async_runtime::block_on(evm_verify_receipt_command(verify_request(
             Some(mock_url.clone()),
+            None,
         )))
         .expect("online receipt verification must succeed against the mock RPC");
         assert_eq!(online.mode, "json-rpc");
@@ -2012,6 +2133,124 @@ mod tests {
         assert_eq!(capture_after["receiptBlockLookups"], 2);
         assert_eq!(capture_after["codeCalls"], 2);
         assert_eq!(capture_after["codeFor"], receipt.contract_address.as_str());
+
+        // Desktop receipt signing: generate a publisher key pair, sign the
+        // receipt through the Tauri command and verify it online under trust.
+        let signer = canvas_contracts::artifact::generate_signer("receipt-publisher");
+        let ed_key_path = root.join("receipt-ed.key");
+        let pq_key_path = root.join("receipt-pq.key");
+        std::fs::write(&ed_key_path, format!("{}\n", signer.ed25519_seed_hex)).unwrap();
+        std::fs::write(&pq_key_path, format!("{}\n", signer.ml_dsa_65_seed_hex)).unwrap();
+        let policy_path = root.join("receipt-trust.json");
+        let policy = serde_json::json!({
+            "signers": [{
+                "name": "receipt-publisher",
+                "ed25519": &signer.trusted.ed25519,
+                "ml_dsa_65": &signer.trusted.ml_dsa_65,
+            }]
+        });
+        std::fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+        let policy_string = policy_path.to_string_lossy().into_owned();
+
+        let unsigned_error = tauri::async_runtime::block_on(evm_verify_receipt_command(
+            verify_request(None, Some(policy_string.clone())),
+        ))
+        .expect_err("trust policy must reject an unsigned receipt");
+        assert!(
+            unsigned_error
+                .contains("is not signed: missing canvas.evm-deployment-receipt.sig.json"),
+            "unexpected unsigned-trust error: {unsigned_error}"
+        );
+
+        let missing_key = evm_sign_receipt_command(EvmSignReceiptRequest {
+            receipt: receipt_path.to_string_lossy().into_owned(),
+            key_env: None,
+            key_file: None,
+            pq_key_env: None,
+            pq_key_file: None,
+            classical_only: Some(false),
+        })
+        .expect_err("receipt signing needs a key source");
+        assert!(
+            missing_key.contains("Provide keyEnv or keyFile"),
+            "unexpected missing-key error: {missing_key}"
+        );
+
+        let signed = evm_sign_receipt_command(EvmSignReceiptRequest {
+            receipt: receipt_path.to_string_lossy().into_owned(),
+            key_env: None,
+            key_file: Some(ed_key_path.to_string_lossy().into_owned()),
+            pq_key_env: None,
+            pq_key_file: Some(pq_key_path.to_string_lossy().into_owned()),
+            classical_only: Some(false),
+        })
+        .expect("desktop receipt signing must succeed");
+        assert_eq!(signed.receipt, receipt_path.to_string_lossy());
+        let expected_sidecar_path = out
+            .join("canvas.evm-deployment-receipt.sig.json")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(signed.signature_path, expected_sidecar_path);
+        let signed_ipc = serde_json::to_value(&signed).unwrap();
+        assert_eq!(
+            signed_ipc["signature_path"].as_str(),
+            Some(expected_sidecar_path.as_str())
+        );
+        assert!(signed_ipc.get("signaturePath").is_none());
+        assert_eq!(signed.entry.algorithm, "ed25519+ml-dsa-65");
+        assert_eq!(signed.entry.public_key, signer.trusted.ed25519);
+        assert_eq!(
+            signed.entry.pq_public_key.as_deref(),
+            Some(signer.trusted.ml_dsa_65.as_str())
+        );
+        let sidecar_text = std::fs::read_to_string(&signed.signature_path).unwrap();
+        let sidecar: serde_json::Value = serde_json::from_str(&sidecar_text).unwrap();
+        assert_eq!(sidecar["schema"], "canvas.evm-receipt.sig.v1");
+        assert_eq!(
+            sidecar["receipt_sha256"],
+            canvas_contracts::evm::evm_deployment_receipt_sha256(receipt).unwrap()
+        );
+        assert_eq!(sidecar["chain_id"], 31337);
+        assert_eq!(sidecar["contract_name"], "CanvasSimple_Arithmetic");
+        assert_eq!(
+            sidecar["contract_address"],
+            receipt.contract_address.as_str()
+        );
+        assert_eq!(
+            sidecar["transaction_hash"],
+            receipt.transaction_hash.as_str()
+        );
+        assert_eq!(sidecar["block_hash"], receipt.block_hash.as_str());
+        assert_eq!(
+            sidecar["build_manifest_sha256"],
+            receipt.build_manifest_sha256.as_str()
+        );
+        assert_eq!(sidecar["signatures"].as_array().unwrap().len(), 1);
+        assert!(!sidecar_text.contains(&signer.ed25519_seed_hex));
+        assert!(!sidecar_text.contains(&signer.ml_dsa_65_seed_hex));
+
+        let signed_online = tauri::async_runtime::block_on(evm_verify_receipt_command(
+            verify_request(Some(mock_url.clone()), Some(policy_string.clone())),
+        ))
+        .expect("trusted online receipt verification must succeed");
+        assert_eq!(signed_online.mode, "json-rpc");
+        assert!(signed_online.verified);
+        assert_eq!(signed_online.checks.len(), 11);
+        let signature = signed_online
+            .signature
+            .as_ref()
+            .expect("trusted verification must report signature status");
+        assert_eq!(
+            signature.status,
+            canvas_contracts::artifact::SignatureStatus::Trusted
+        );
+        assert_eq!(signature.signature_count, 1);
+        assert_eq!(signature.hybrid_count, 1);
+        assert_eq!(
+            signature.trusted_signers,
+            vec!["receipt-publisher".to_string()]
+        );
+        assert_eq!(signed_online.receipt, report.receipt);
 
         drop(mock);
         let _ = std::fs::remove_dir_all(&root);

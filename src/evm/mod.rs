@@ -59,8 +59,11 @@ pub use deploy::{
 
 mod receipt;
 pub use receipt::{
-    verify_evm_deployment_receipt, EvmReceiptRpcCheck, EvmReceiptVerifyOptions,
-    EvmReceiptVerifyReport, EVM_RECEIPT_VERIFY_NOTES, EVM_RECEIPT_VERIFY_SCHEMA,
+    evm_deployment_receipt_sha256, evm_deployment_receipt_signing_payload,
+    sign_evm_deployment_receipt, verify_evm_deployment_receipt,
+    verify_evm_deployment_receipt_signatures, EvmDeploymentReceiptSignatureFile,
+    EvmReceiptRpcCheck, EvmReceiptVerifyOptions, EvmReceiptVerifyReport, EVM_RECEIPT_SIG_FILE,
+    EVM_RECEIPT_SIG_SCHEMA, EVM_RECEIPT_VERIFY_NOTES, EVM_RECEIPT_VERIFY_SCHEMA,
 };
 
 /// Schema identifier recorded by callers that emit EVM backend results.

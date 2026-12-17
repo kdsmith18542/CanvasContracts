@@ -16,7 +16,12 @@ use super::deploy::{
     EVM_DEPLOY_DEFAULT_TIMEOUT_SECS, EVM_DEPLOY_MAX_CHAIN_ID, EVM_DEPLOY_RECEIPT_POLL_MS,
     EVM_DEPLOY_RECEIPT_SCHEMA, EVM_DEPLOY_TX_SCRIPT_ENV,
 };
-use crate::artifact::hash::hash_bytes_prefixed;
+use crate::artifact::hash::{canonicalize_json_value, hash_bytes_prefixed, hash_value_prefixed};
+use crate::artifact::manifest::SignatureEntry;
+use crate::artifact::signing::{
+    decode_signing_key, make_signature_entry, verify_signature_entries, PqSigningKey,
+    SignatureCheck, SignatureStatus, TrustedSigners,
+};
 use crate::error::{CanvasError, CanvasResult};
 use crate::tls::ensure_crypto_provider;
 use serde::{Deserialize, Serialize};
@@ -28,18 +33,41 @@ use std::time::{Duration, Instant};
 
 /// Schema identifier for `evm verify-receipt --json` reports.
 pub const EVM_RECEIPT_VERIFY_SCHEMA: &str = "canvas.evm-receipt-verify.v1";
+/// Schema identifier for the detached deployment-receipt signature sidecar.
+pub const EVM_RECEIPT_SIG_SCHEMA: &str = "canvas.evm-receipt.sig.v1";
+/// Detached hybrid signature sidecar written next to a deployment receipt.
+pub const EVM_RECEIPT_SIG_FILE: &str = "canvas.evm-deployment-receipt.sig.json";
+/// Domain separation for deployment-receipt signatures; distinct from build,
+/// manifest, safety-report and release signatures.
+const EVM_RECEIPT_SIG_DOMAIN: &[u8] = b"canvas.evm.receipt.sig.v1\n";
+/// FIPS 204 context string for ML-DSA-65 deployment-receipt signatures.
+const EVM_RECEIPT_SIG_PQ_CONTEXT: &[u8] = b"canvas-evm-receipt-v1";
 
 /// Deterministic notes explaining what receipt verification does and does not
 /// establish.
 pub const EVM_RECEIPT_VERIFY_NOTES: &[&str] = &[
     "Offline checks re-verify the build (pinned-solc recompilation and canonical build-manifest SHA-256), validate receipt invariants and derive the contract address from deployer+nonce; the transaction hash cannot be recomputed offline because the signed raw transaction is intentionally not persisted.",
     "When an explicit JSON-RPC URL is supplied, the receipt is compared with eth_getTransactionReceipt, eth_getCode at the receipt block, the canonical block at receipt height and any recorded or requested confirmation/finalized-block requirements.",
-    "Verification trusts the configured build inputs, toolchain and JSON-RPC endpoint as reported; it does not establish build publisher authenticity on its own and does not provide ongoing reorg monitoring after the check.",
+    "Receipts are unsigned by default: evm sign-receipt writes a detached hybrid Ed25519+ML-DSA-65 sidecar, and --trusted-signers requires a valid hybrid signature from a listed signer. Verification trusts the configured build inputs, toolchain, JSON-RPC endpoint and trust policy; a signature attests the signer's binding of the receipt, not build correctness or RPC honesty, and checks are point-in-time with no ongoing reorg monitoring.",
 ];
 
 fn verify_error(message: impl Into<String>) -> CanvasError {
     CanvasError::Validation(format!(
         "EVM receipt verification failed: {}",
+        message.into()
+    ))
+}
+
+fn receipt_sign_error(message: impl Into<String>) -> CanvasError {
+    CanvasError::Validation(format!(
+        "EVM deployment receipt signing failed: {}",
+        message.into()
+    ))
+}
+
+fn receipt_signature_error(message: impl Into<String>) -> CanvasError {
+    CanvasError::Validation(format!(
+        "EVM deployment receipt signature verification failed: {}",
         message.into()
     ))
 }
@@ -67,6 +95,9 @@ pub struct EvmReceiptVerifyOptions {
     pub solc_script: Option<String>,
     /// Node transaction helper override used for contract-address derivation.
     pub tx_script: Option<String>,
+    /// Trusted signers policy; when given, the receipt must carry a valid
+    /// hybrid Ed25519 + ML-DSA-65 signature from a listed signer.
+    pub trusted_signers: Option<TrustedSigners>,
 }
 
 /// Live JSON-RPC observations that matched the receipt.
@@ -94,6 +125,26 @@ pub struct EvmReceiptRpcCheck {
     pub checks: Vec<String>,
 }
 
+/// Detached hybrid signature sidecar for a deployment receipt
+/// (`canvas.evm-deployment-receipt.sig.json`, schema `canvas.evm-receipt.sig.v1`).
+///
+/// The signed payload is the canonical deployment receipt under a dedicated
+/// `canvas.evm.receipt.sig.v1` domain. Bound fields make a sidecar copied from a
+/// different deployment fail with a clear error; they are not trusted on their
+/// own because the signature and the canonical receipt hash are always checked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvmDeploymentReceiptSignatureFile {
+    pub schema: String,
+    pub receipt_sha256: String,
+    pub chain_id: u64,
+    pub contract_name: String,
+    pub contract_address: String,
+    pub transaction_hash: String,
+    pub block_hash: String,
+    pub build_manifest_sha256: String,
+    pub signatures: Vec<SignatureEntry>,
+}
+
 /// Result of `evm verify-receipt`. Failures return `Err` rather than a report
 /// with `verified: false`, matching the other EVM verification commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +159,10 @@ pub struct EvmReceiptVerifyReport {
     pub receipt: EvmDeploymentReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<EvmReceiptRpcCheck>,
+    /// Present when the receipt has a signature sidecar or a trust policy was
+    /// supplied; omitted for an unsigned receipt verified without trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureCheck>,
     pub notes: Vec<String>,
 }
 
@@ -621,6 +676,22 @@ pub fn verify_evm_deployment_receipt(
         )),
     };
 
+    // A present sidecar is always validated; a trust policy additionally
+    // requires a valid hybrid signature from a listed signer.
+    let signature = if receipt_sidecar_dir(receipt_path)
+        .join(EVM_RECEIPT_SIG_FILE)
+        .exists()
+        || options.trusted_signers.is_some()
+    {
+        Some(verify_evm_deployment_receipt_signatures(
+            &receipt,
+            receipt_path,
+            options.trusted_signers.as_ref(),
+        )?)
+    } else {
+        None
+    };
+
     // Derive the contract-creation address independently from deployer + nonce.
     let tx_script = resolve_tx_script(options.tx_script.as_deref())?;
     let node = resolve_node();
@@ -985,9 +1056,199 @@ pub fn verify_evm_deployment_receipt(
         checks,
         receipt,
         rpc: rpc_report,
+        signature,
         notes: EVM_RECEIPT_VERIFY_NOTES
             .iter()
             .map(|note| note.to_string())
             .collect(),
     })
+}
+
+fn receipt_sidecar_dir(receipt_path: &Path) -> &Path {
+    receipt_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Canonical SHA-256 of a deployment receipt, independent of file formatting.
+pub fn evm_deployment_receipt_sha256(receipt: &EvmDeploymentReceipt) -> CanvasResult<String> {
+    let value = serde_json::to_value(receipt).map_err(CanvasError::Serialization)?;
+    hash_value_prefixed(&canonicalize_json_value(&value))
+}
+
+/// Bytes covered by deployment-receipt signatures: a dedicated domain prefix
+/// followed by the canonicalized receipt. This cannot be replayed as a build,
+/// contract-manifest, safety-report or release signature.
+pub fn evm_deployment_receipt_signing_payload(
+    receipt: &EvmDeploymentReceipt,
+) -> CanvasResult<Vec<u8>> {
+    let value = serde_json::to_value(receipt).map_err(CanvasError::Serialization)?;
+    let canonical = canonicalize_json_value(&value);
+    let mut payload = EVM_RECEIPT_SIG_DOMAIN.to_vec();
+    payload.extend(serde_json::to_vec(&canonical).map_err(CanvasError::Serialization)?);
+    Ok(payload)
+}
+
+fn receipt_signature_file_matches(
+    file: &EvmDeploymentReceiptSignatureFile,
+    receipt: &EvmDeploymentReceipt,
+    receipt_hash: &str,
+) -> bool {
+    file.receipt_sha256 == receipt_hash
+        && file.chain_id == receipt.chain_id
+        && file.contract_name == receipt.contract_name
+        && file.contract_address == receipt.contract_address
+        && file.transaction_hash == receipt.transaction_hash
+        && file.block_hash == receipt.block_hash
+        && file.build_manifest_sha256 == receipt.build_manifest_sha256
+}
+
+fn read_receipt_for_signing(receipt_path: &Path) -> CanvasResult<(EvmDeploymentReceipt, String)> {
+    let content = std::fs::read_to_string(receipt_path).map_err(|error| {
+        receipt_sign_error(format!(
+            "could not read receipt {}: {error}",
+            receipt_path.display()
+        ))
+    })?;
+    let receipt: EvmDeploymentReceipt = serde_json::from_str(&content).map_err(|error| {
+        receipt_sign_error(format!(
+            "could not parse receipt {} as {EVM_DEPLOY_RECEIPT_SCHEMA} JSON: {error}",
+            receipt_path.display()
+        ))
+    })?;
+    if receipt.schema != EVM_DEPLOY_RECEIPT_SCHEMA {
+        return Err(receipt_sign_error(format!(
+            "receipt schema must be `{EVM_DEPLOY_RECEIPT_SCHEMA}`, found `{}`",
+            receipt.schema
+        )));
+    }
+    let receipt_hash = evm_deployment_receipt_sha256(&receipt).map_err(|error| {
+        receipt_sign_error(format!("could not hash deployment receipt: {error}"))
+    })?;
+    Ok((receipt, receipt_hash))
+}
+
+/// Signs a deployment receipt and writes/updates
+/// `canvas.evm-deployment-receipt.sig.json` next to it. With `pq_seed_hex` the
+/// signature is hybrid Ed25519 + ML-DSA-65; without it, Ed25519 only (never
+/// satisfies a trust policy).
+///
+/// Signing attests to the exact canonical receipt and does not re-verify the
+/// build, chain state or receipt invariants; run `evm verify-receipt
+/// --trusted-signers` to verify the receipt, its build/chain state and the
+/// signer policy together.
+pub fn sign_evm_deployment_receipt(
+    receipt_path: &Path,
+    ed25519_key_hex: &str,
+    pq_seed_hex: Option<&str>,
+) -> CanvasResult<SignatureEntry> {
+    let (receipt, receipt_hash) = read_receipt_for_signing(receipt_path)?;
+    let base_dir = receipt_sidecar_dir(receipt_path);
+    let ed25519_key = decode_signing_key(ed25519_key_hex)
+        .map_err(|error| receipt_sign_error(format!("invalid Ed25519 signing key: {error}")))?;
+    let pq_key = pq_seed_hex
+        .map(PqSigningKey::from_seed_hex)
+        .transpose()
+        .map_err(|error| receipt_sign_error(format!("invalid ML-DSA-65 signing key: {error}")))?;
+    let payload = evm_deployment_receipt_signing_payload(&receipt)?;
+    let entry = make_signature_entry(
+        &payload,
+        &ed25519_key,
+        pq_key.as_ref(),
+        EVM_RECEIPT_SIG_PQ_CONTEXT,
+    )
+    .map_err(|error| receipt_sign_error(format!("could not sign receipt: {error}")))?;
+    let sig_path = base_dir.join(EVM_RECEIPT_SIG_FILE);
+    let mut file = if sig_path.exists() {
+        let existing_text = std::fs::read_to_string(&sig_path).map_err(CanvasError::Io)?;
+        let existing: EvmDeploymentReceiptSignatureFile = serde_json::from_str(&existing_text)
+            .map_err(|error| {
+                receipt_sign_error(format!("Invalid {EVM_RECEIPT_SIG_FILE}: {error}"))
+            })?;
+        if existing.schema != EVM_RECEIPT_SIG_SCHEMA
+            || !receipt_signature_file_matches(&existing, &receipt, &receipt_hash)
+        {
+            return Err(receipt_sign_error(format!(
+                "{EVM_RECEIPT_SIG_FILE} belongs to a different deployment receipt; refusing to mix signatures"
+            )));
+        }
+        existing
+    } else {
+        EvmDeploymentReceiptSignatureFile {
+            schema: EVM_RECEIPT_SIG_SCHEMA.to_string(),
+            receipt_sha256: receipt_hash,
+            chain_id: receipt.chain_id,
+            contract_name: receipt.contract_name.clone(),
+            contract_address: receipt.contract_address.clone(),
+            transaction_hash: receipt.transaction_hash.clone(),
+            block_hash: receipt.block_hash.clone(),
+            build_manifest_sha256: receipt.build_manifest_sha256.clone(),
+            signatures: Vec::new(),
+        }
+    };
+    file.signatures.push(entry.clone());
+    let mut json = serde_json::to_string_pretty(&file).map_err(CanvasError::Serialization)?;
+    json.push('\n');
+    std::fs::write(&sig_path, json).map_err(CanvasError::Io)?;
+    Ok(entry)
+}
+
+/// Verifies the detached `canvas.evm-deployment-receipt.sig.json` sidecar next
+/// to `receipt_path` when present.
+///
+/// A missing sidecar is `Unsigned` without a trust policy, and an error when a
+/// trust policy is supplied. Any present signature must verify in full; trust
+/// additionally requires a valid hybrid signature from a listed signer.
+pub fn verify_evm_deployment_receipt_signatures(
+    receipt: &EvmDeploymentReceipt,
+    receipt_path: &Path,
+    trust: Option<&TrustedSigners>,
+) -> CanvasResult<SignatureCheck> {
+    let sig_path = receipt_sidecar_dir(receipt_path).join(EVM_RECEIPT_SIG_FILE);
+    if !sig_path.exists() {
+        if trust.is_some() {
+            return Err(receipt_signature_error(format!(
+                "EVM deployment receipt is not signed: missing {EVM_RECEIPT_SIG_FILE}; sign the receipt with `evm sign-receipt`"
+            )));
+        }
+        return Ok(SignatureCheck {
+            status: SignatureStatus::Unsigned,
+            signature_count: 0,
+            hybrid_count: 0,
+            trusted_signers: Vec::new(),
+        });
+    }
+    let file_text = std::fs::read_to_string(&sig_path).map_err(CanvasError::Io)?;
+    let file: EvmDeploymentReceiptSignatureFile =
+        serde_json::from_str(&file_text).map_err(|error| {
+            receipt_signature_error(format!("Invalid {EVM_RECEIPT_SIG_FILE}: {error}"))
+        })?;
+    if file.schema != EVM_RECEIPT_SIG_SCHEMA {
+        return Err(receipt_signature_error(format!(
+            "Unsupported {EVM_RECEIPT_SIG_FILE} schema '{}', expected '{}'",
+            file.schema, EVM_RECEIPT_SIG_SCHEMA
+        )));
+    }
+    let receipt_hash = evm_deployment_receipt_sha256(receipt)?;
+    if file.receipt_sha256 != receipt_hash {
+        return Err(receipt_signature_error(format!(
+            "{EVM_RECEIPT_SIG_FILE} belongs to a different deployment receipt"
+        )));
+    }
+    if !receipt_signature_file_matches(&file, receipt, &receipt_hash) {
+        return Err(receipt_signature_error(format!(
+            "{EVM_RECEIPT_SIG_FILE} is bound to a different deployment receipt"
+        )));
+    }
+    let payload = evm_deployment_receipt_signing_payload(receipt)?;
+    verify_signature_entries(
+        &payload,
+        &file.signatures,
+        trust,
+        EVM_RECEIPT_SIG_PQ_CONTEXT,
+        "EVM deployment receipt signature",
+        "EVM deployment receipt has no valid Ed25519 + ML-DSA-65 signature from a trusted signer",
+    )
+    .map_err(|error| receipt_signature_error(error.to_string()))
 }

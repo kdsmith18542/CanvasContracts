@@ -40,12 +40,12 @@ use canvas_contracts::{
     evm::{
         build_evm_artifact, compile_core_to_solidity, compile_graph_to_solidity,
         deploy_evm_artifact, package_evm_artifact, parse_wei_amount, plan_evm_deployment,
-        sign_evm_build, verify_evm_artifact, verify_evm_build_with_trust,
-        verify_evm_deployment_receipt, EvmArtifactInput, EvmCompilation, EvmDeployOptions,
-        EvmReceiptVerifyOptions, EvmSolcCompiler, EVM_ARTIFACT_CORE_CBOR_FILE,
-        EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE, EVM_ARTIFACT_SCHEMA,
-        EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA, EVM_BUILD_SCHEMA,
-        EVM_BUILD_SIG_FILE, SOLIDITY_PRAGMA,
+        sign_evm_build, sign_evm_deployment_receipt, verify_evm_artifact,
+        verify_evm_build_with_trust, verify_evm_deployment_receipt, EvmArtifactInput,
+        EvmCompilation, EvmDeployOptions, EvmReceiptVerifyOptions, EvmSolcCompiler,
+        EVM_ARTIFACT_CORE_CBOR_FILE, EVM_ARTIFACT_CORE_JSON_FILE, EVM_ARTIFACT_MANIFEST_FILE,
+        EVM_ARTIFACT_SCHEMA, EVM_BACKEND_SCHEMA, EVM_BUILD_MANIFEST_FILE, EVM_BUILD_REPORT_SCHEMA,
+        EVM_BUILD_SCHEMA, EVM_BUILD_SIG_FILE, EVM_RECEIPT_SIG_FILE, SOLIDITY_PRAGMA,
     },
     info as lib_info, init,
     monitoring::{PerformanceProfiler, ProfileSummary},
@@ -431,9 +431,33 @@ enum EvmCommands {
         /// Node transaction helper for offline contract-address derivation (defaults to CANVAS_EVM_TX_SCRIPT or frontend/scripts/evm_tx.cjs)
         #[arg(long)]
         tx_script: Option<String>,
+        /// Trusted signers policy JSON; require a valid hybrid receipt signature from a listed signer
+        #[arg(long)]
+        trusted_signers: Option<String>,
         /// Emit a `canvas.evm-receipt-verify.v1` JSON report on stdout
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Sign a deployment receipt with Ed25519 + ML-DSA-65 (detached sidecar)
+    SignReceipt {
+        /// Deployment receipt file (canvas.evm-deployment-receipt.json)
+        #[arg(short, long)]
+        receipt: String,
+        /// Ed25519 signing key file (32-byte seed or 64-byte keypair hex)
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Environment variable holding the Ed25519 signing key
+        #[arg(long)]
+        key_env: Option<String>,
+        /// ML-DSA-65 signing key file (32-byte seed hex)
+        #[arg(long)]
+        pq_key_file: Option<String>,
+        /// Environment variable holding the ML-DSA-65 seed
+        #[arg(long)]
+        pq_key_env: Option<String>,
+        /// Ed25519-only signature (never satisfies --trusted-signers)
+        #[arg(long, default_value_t = false)]
+        classical_only: bool,
     },
     /// Dry-run deploying a built EVM artifact on the local ethereumjs EVM (no broadcast)
     Plan {
@@ -1295,20 +1319,44 @@ fn main() -> CanvasResult<()> {
                 finality_timeout_secs,
                 solc_script,
                 tx_script,
+                trusted_signers,
                 json,
-            } => evm_verify_receipt(
+            } => {
+                let trusted_signers = load_trusted_signers(trusted_signers.as_deref())?;
+                evm_verify_receipt(
+                    receipt,
+                    EvmReceiptVerifyOptions {
+                        manifest: manifest.clone(),
+                        rpc_url: rpc_url.clone(),
+                        chain_id: *chain_id,
+                        confirmations: *confirmations,
+                        finalized: *finalized,
+                        finality_timeout_secs: *finality_timeout_secs,
+                        solc_script: solc_script.clone(),
+                        tx_script: tx_script.clone(),
+                        trusted_signers,
+                    },
+                    *json,
+                )?
+            }
+            EvmCommands::SignReceipt {
                 receipt,
-                EvmReceiptVerifyOptions {
-                    manifest: manifest.clone(),
-                    rpc_url: rpc_url.clone(),
-                    chain_id: *chain_id,
-                    confirmations: *confirmations,
-                    finalized: *finalized,
-                    finality_timeout_secs: *finality_timeout_secs,
-                    solc_script: solc_script.clone(),
-                    tx_script: tx_script.clone(),
+                key_file,
+                key_env,
+                pq_key_file,
+                pq_key_env,
+                classical_only,
+            } => evm_sign_receipt(
+                receipt,
+                SigningKeySource {
+                    env: key_env.as_deref(),
+                    file: key_file.as_deref(),
                 },
-                *json,
+                SigningKeySource {
+                    env: pq_key_env.as_deref(),
+                    file: pq_key_file.as_deref(),
+                },
+                *classical_only,
             )?,
             EvmCommands::Plan {
                 manifest,
@@ -1916,6 +1964,31 @@ fn evm_sign_build(
     Ok(())
 }
 
+fn evm_sign_receipt(
+    receipt: &str,
+    ed25519: SigningKeySource<'_>,
+    ml_dsa_65: SigningKeySource<'_>,
+    classical_only: bool,
+) -> CanvasResult<()> {
+    let (ed25519_hex, pq_hex) = resolve_signing_keys(ed25519, ml_dsa_65, classical_only)?;
+    let entry = sign_evm_deployment_receipt(Path::new(receipt), &ed25519_hex, pq_hex.as_deref())?;
+    info!("EVM deployment receipt signed successfully: {receipt}");
+    info!("Algorithm: {}", entry.algorithm);
+    info!("Ed25519 public key: {}", entry.public_key);
+    if let Some(pq_public_key) = &entry.pq_public_key {
+        info!(
+            "ML-DSA-65 public key: {}...",
+            &pq_public_key[..32.min(pq_public_key.len())]
+        );
+    }
+    info!(
+        "Signed deployment receipt sidecar -> {} ({})",
+        EVM_RECEIPT_SIG_FILE, entry.algorithm
+    );
+    info!("Signing does not verify build or chain state; run `evm verify-receipt --trusted-signers` to verify both.");
+    Ok(())
+}
+
 fn evm_deploy(
     manifest: &str,
     options: EvmDeployOptions,
@@ -2007,6 +2080,7 @@ fn evm_verify_receipt(
         } else {
             info!("No RPC endpoint supplied: offline build/invariant verification only.");
         }
+        report_receipt_signature_check(report.signature.as_ref());
     }
     Ok(())
 }
@@ -2718,6 +2792,23 @@ fn report_safety_report_signature_check(check: &SignatureCheck) {
         SignatureStatus::Unsigned => warn!(
             "Safety report signatures: none. The safety report is not independently signed."
         ),
+    }
+}
+
+fn report_receipt_signature_check(check: Option<&SignatureCheck>) {
+    match check.map(|check| (&check.status, check)) {
+        Some((SignatureStatus::Trusted, check)) => info!(
+            "Receipt signatures: trusted (Ed25519 + ML-DSA-65) from {}",
+            check.trusted_signers.join(", ")
+        ),
+        Some((SignatureStatus::ValidUntrusted, check)) => warn!(
+            "Receipt signatures: {} valid ({} hybrid), but no --trusted-signers policy was given, \
+             so nothing confirms who signed this receipt",
+            check.signature_count, check.hybrid_count
+        ),
+        Some((SignatureStatus::Unsigned, _)) | None => {
+            info!("Receipt signatures: none. This receipt is unsigned.");
+        }
     }
 }
 

@@ -373,7 +373,7 @@ pub struct TrustedSigner {
 }
 
 /// Trust policy file: `{"signers": [{"name", "ed25519", "ml_dsa_65"}]}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedSigners {
     pub signers: Vec<TrustedSigner>,
 }

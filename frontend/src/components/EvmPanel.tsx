@@ -8,6 +8,7 @@ import {
     EvmDeployReportResult,
     EvmDeploymentPlanResult,
     EvmPackageResult,
+    EvmSignReceiptResult,
     EvmVerifyReceiptReportResult,
     TauriService,
 } from '../services/tauriService'
@@ -78,9 +79,18 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
     const [verifyReceiptConfirmations, setVerifyReceiptConfirmations] = useState('')
     const [verifyReceiptFinalized, setVerifyReceiptFinalized] = useState(false)
     const [verifyReceiptTimeoutSeconds, setVerifyReceiptTimeoutSeconds] = useState('')
+    const [verifyReceiptTrustedSigners, setVerifyReceiptTrustedSigners] = useState('')
     const [verifyingReceipt, setVerifyingReceipt] = useState(false)
     const [receiptVerifyResult, setReceiptVerifyResult] = useState<EvmVerifyReceiptReportResult | null>(null)
     const [receiptVerifyError, setReceiptVerifyError] = useState<string | null>(null)
+    const [signReceiptKeyEnv, setSignReceiptKeyEnv] = useState('')
+    const [signReceiptKeyFile, setSignReceiptKeyFile] = useState('')
+    const [signReceiptPqKeyEnv, setSignReceiptPqKeyEnv] = useState('')
+    const [signReceiptPqKeyFile, setSignReceiptPqKeyFile] = useState('')
+    const [signReceiptClassicalOnly, setSignReceiptClassicalOnly] = useState(false)
+    const [signingReceipt, setSigningReceipt] = useState(false)
+    const [receiptSignResult, setReceiptSignResult] = useState<EvmSignReceiptResult | null>(null)
+    const [receiptSignError, setReceiptSignError] = useState<string | null>(null)
 
     useEffect(() => {
         setResult(null)
@@ -122,8 +132,16 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setVerifyReceiptConfirmations('')
         setVerifyReceiptFinalized(false)
         setVerifyReceiptTimeoutSeconds('')
+        setVerifyReceiptTrustedSigners('')
         setReceiptVerifyResult(null)
         setReceiptVerifyError(null)
+        setSignReceiptKeyEnv('')
+        setSignReceiptKeyFile('')
+        setSignReceiptPqKeyEnv('')
+        setSignReceiptPqKeyFile('')
+        setSignReceiptClassicalOnly(false)
+        setReceiptSignResult(null)
+        setReceiptSignError(null)
     }, [graph])
 
     const handleGenerate = async () => {
@@ -151,6 +169,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setDeployError(null)
             setReceiptVerifyResult(null)
             setReceiptVerifyError(null)
+            setReceiptSignResult(null)
+            setReceiptSignError(null)
             try {
                 setArtifactDir(await TauriService.evmDefaultArtifactDir(generated.contract_name))
             } catch {
@@ -230,6 +250,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
         setDeployError(null)
         setReceiptVerifyResult(null)
         setReceiptVerifyError(null)
+        setReceiptSignResult(null)
+        setReceiptSignError(null)
         try {
             const built = await TauriService.evmBuildGraph(graph, outDir)
             setBuildResult(built)
@@ -341,6 +363,8 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
             setVerifyReceiptTimeoutSeconds('')
             setReceiptVerifyResult(null)
             setReceiptVerifyError(null)
+            setReceiptSignResult(null)
+            setReceiptSignError(null)
         } catch (err) {
             setDeployError(err instanceof Error ? err.message : 'EVM JSON-RPC deployment failed')
         } finally {
@@ -378,12 +402,57 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                     confirmations,
                     finalized: verifyReceiptFinalized,
                     finalityTimeoutSeconds: timeoutSeconds,
+                    trustedSigners: verifyReceiptTrustedSigners.trim() || null,
                 }),
             )
         } catch (err) {
             setReceiptVerifyError(err instanceof Error ? err.message : 'EVM receipt verification failed')
         } finally {
             setVerifyingReceipt(false)
+        }
+    }
+
+    const handleSignReceipt = async () => {
+        const receipt = verifyReceiptPath.trim()
+        if (!receipt) {
+            setReceiptSignError('Enter a deployment receipt path, or deploy first to prefill it.')
+            return
+        }
+        const keyEnv = signReceiptKeyEnv.trim()
+        const keyFile = signReceiptKeyFile.trim()
+        const pqKeyEnv = signReceiptPqKeyEnv.trim()
+        const pqKeyFile = signReceiptPqKeyFile.trim()
+        if (!!keyEnv === !!keyFile) {
+            setReceiptSignError('Provide exactly one Ed25519 key source: an environment variable name or a key file path.')
+            return
+        }
+        if (signReceiptClassicalOnly) {
+            if (pqKeyEnv || pqKeyFile) {
+                setReceiptSignError('Ed25519-only signing cannot be combined with an ML-DSA-65 key source.')
+                return
+            }
+        } else if (!!pqKeyEnv === !!pqKeyFile) {
+            setReceiptSignError('Provide exactly one ML-DSA-65 key source for a hybrid signature, or enable Ed25519-only.')
+            return
+        }
+        setSigningReceipt(true)
+        setReceiptSignError(null)
+        setReceiptSignResult(null)
+        try {
+            setReceiptSignResult(
+                await TauriService.evmSignReceipt({
+                    receipt,
+                    keyEnv: keyEnv || null,
+                    keyFile: keyFile || null,
+                    pqKeyEnv: pqKeyEnv || null,
+                    pqKeyFile: pqKeyFile || null,
+                    classicalOnly: signReceiptClassicalOnly,
+                }),
+            )
+        } catch (err) {
+            setReceiptSignError(err instanceof Error ? err.message : 'EVM receipt signing failed')
+        } finally {
+            setSigningReceipt(false)
         }
     }
 
@@ -977,7 +1046,9 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                     Re-verifies the build (pinned solc + 10 checks), validates receipt invariants and
                                     derives the contract address from deployer+nonce. With an RPC URL it also re-queries the
                                     transaction receipt, code at the receipt block, canonical block hash and recorded or
-                                    requested confirmations/finality. Leave the RPC URL blank for offline checks only.
+                                    requested confirmations/finality. A present signature sidecar is always validated;
+                                    a Trusted signers policy requires a valid hybrid signature from a listed signer.
+                                    Leave the RPC URL blank for offline checks only.
                                 </p>
                                 <label className="block text-[10px] text-slate-400">
                                     Receipt file
@@ -1062,6 +1133,17 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                             />
                                             <span>Require a finalized block at/above the receipt when RPC verification is enabled</span>
                                         </label>
+                                        <label className="block text-[10px] text-slate-400">
+                                            Trusted signers policy (optional; requires a valid hybrid receipt signature)
+                                            <input
+                                                data-testid="evm-verify-receipt-trusted-signers"
+                                                value={verifyReceiptTrustedSigners}
+                                                onChange={(event) => setVerifyReceiptTrustedSigners(event.target.value)}
+                                                placeholder="Path to signer.json / trusted-signers.json"
+                                                spellCheck={false}
+                                                className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                            />
+                                        </label>
                                     </div>
                                 </details>
                                 <button
@@ -1086,6 +1168,14 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                         <div className="text-emerald-300/80">
                                             mode: {receiptVerifyResult.mode} | checks passed: {receiptVerifyResult.checks.length}
                                         </div>
+                                        {receiptVerifyResult.signature && (
+                                            <div data-testid="evm-verify-receipt-signature" className="text-emerald-300/80 break-all">
+                                                signature: {receiptVerifyResult.signature.status} | valid {receiptVerifyResult.signature.signature_count} ({receiptVerifyResult.signature.hybrid_count} hybrid)
+                                                {receiptVerifyResult.signature.trusted_signers.length > 0
+                                                    ? ` | trusted signers: ${receiptVerifyResult.signature.trusted_signers.join(', ')}`
+                                                    : ''}
+                                            </div>
+                                        )}
                                         <div className="text-emerald-300/80 break-all">
                                             contract: {receiptVerifyResult.receipt.contract_address}
                                         </div>
@@ -1116,6 +1206,109 @@ export const EvmPanel: React.FC<EvmPanelProps> = ({ graph, onClose }) => {
                                         {!receiptVerifyResult.rpc && (
                                             <div className="text-emerald-300/70">Offline checks only (no RPC URL supplied).</div>
                                         )}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="border-t border-slate-800 pt-2 space-y-2">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-500">Sign deployment receipt (optional)</div>
+                                <p className="text-[10px] text-slate-400 leading-relaxed">
+                                    Writes a detached hybrid Ed25519 + ML-DSA-65 signature sidecar
+                                    (canvas.evm-deployment-receipt.sig.json) next to the receipt. Signing needs
+                                    no RPC and never modifies the receipt. Add the signer's public policy to
+                                    Trusted signers above, then verify to require the signature.
+                                </p>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="block text-[10px] text-slate-400">
+                                        Ed25519 key env var
+                                        <input
+                                            data-testid="evm-sign-receipt-key-env"
+                                            value={signReceiptKeyEnv}
+                                            onChange={(event) => setSignReceiptKeyEnv(event.target.value)}
+                                            placeholder="Environment variable name"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                    <label className="block text-[10px] text-slate-400">
+                                        Ed25519 key file
+                                        <input
+                                            data-testid="evm-sign-receipt-key-file"
+                                            value={signReceiptKeyFile}
+                                            onChange={(event) => setSignReceiptKeyFile(event.target.value)}
+                                            placeholder="Path to ed25519.key"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="block text-[10px] text-slate-400">
+                                        ML-DSA-65 key env var
+                                        <input
+                                            data-testid="evm-sign-receipt-pq-key-env"
+                                            value={signReceiptPqKeyEnv}
+                                            onChange={(event) => setSignReceiptPqKeyEnv(event.target.value)}
+                                            placeholder="Environment variable name"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                    <label className="block text-[10px] text-slate-400">
+                                        ML-DSA-65 key file
+                                        <input
+                                            data-testid="evm-sign-receipt-pq-key-file"
+                                            value={signReceiptPqKeyFile}
+                                            onChange={(event) => setSignReceiptPqKeyFile(event.target.value)}
+                                            placeholder="Path to ml-dsa-65.key"
+                                            spellCheck={false}
+                                            className="mt-1 w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-mono text-slate-200"
+                                        />
+                                    </label>
+                                </div>
+                                <label className="flex items-start gap-2 text-[10px] text-slate-400">
+                                    <input
+                                        type="checkbox"
+                                        data-testid="evm-sign-receipt-classical-only"
+                                        checked={signReceiptClassicalOnly}
+                                        onChange={(event) => setSignReceiptClassicalOnly(event.target.checked)}
+                                        className="mt-0.5 accent-emerald-500"
+                                    />
+                                    <span>Sign with Ed25519 only (never satisfies a trusted signers policy)</span>
+                                </label>
+                                <button
+                                    type="button"
+                                    data-testid="evm-sign-receipt-button"
+                                    onClick={handleSignReceipt}
+                                    disabled={signingReceipt}
+                                    className="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-slate-100 text-xs py-2 rounded flex items-center justify-center gap-1.5"
+                                >
+                                    {signingReceipt ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                                    {signingReceipt ? 'Signing receipt...' : 'Sign deployment receipt'}
+                                </button>
+                                {receiptSignError && (
+                                    <div role="alert" className="flex items-start gap-2 text-[10px] text-red-300 bg-red-950/40 border border-red-900 rounded p-2">
+                                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                                        <span className="break-words">{receiptSignError}</span>
+                                    </div>
+                                )}
+                                {receiptSignResult && (
+                                    <div data-testid="evm-sign-receipt-result" className="bg-slate-900/60 border border-slate-700 rounded p-2 text-[10px] text-slate-200 space-y-1">
+                                        <div className="font-medium">Receipt signed | {receiptSignResult.entry.algorithm}</div>
+                                        <div className="text-slate-300/80 break-all">
+                                            Ed25519 public key: {receiptSignResult.entry.public_key}
+                                        </div>
+                                        {receiptSignResult.entry.pq_public_key && (
+                                            <div className="text-slate-300/80 break-all">
+                                                ML-DSA-65 public key: {receiptSignResult.entry.pq_public_key.slice(0, 32)}...
+                                            </div>
+                                        )}
+                                        <div className="text-slate-300/80 break-all">
+                                            sidecar: {receiptSignResult.signature_path}
+                                        </div>
+                                        <div className="text-slate-400">
+                                            Add this signer's public policy under Trusted signers and verify to require it.
+                                        </div>
                                     </div>
                                 )}
                             </div>

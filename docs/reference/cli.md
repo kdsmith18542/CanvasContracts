@@ -813,7 +813,9 @@ Failed, reverted, mismatched, unfinalized or timed-out deployments write no
 receipt. The receipt records observed/required confirmations, the finalized
 flag and optional finalized block number/hash (defaults: 1 confirmation,
 `finalized: false`, no extra RPC calls), and omits the private key, raw signed
-transaction and RPC URL.
+transaction and RPC URL. A written receipt is unsigned by default; `evm
+sign-receipt` (below) can append a detached hybrid Ed25519 + ML-DSA-65
+attestation without touching the receipt.
 
 The desktop **Solidity** panel's **Network deployment (JSON-RPC)** section
 mirrors this command using the **Build manifest path**; keys are supplied only
@@ -897,12 +899,23 @@ confirmations are always enforced online; `--confirmations`/`--finalized` can
 raise requirements. `--rpc-url` must be explicit (no `CANVAS_EVM_RPC_URL`
 fallback; omit it for offline-only checks).
 
+If a detached `canvas.evm-deployment-receipt.sig.json` sidecar is present it is
+always validated, even without a policy; any invalid signature or mismatched
+receipt binding fails. With `--trusted-signers <FILE>` (or
+`CANVAS_TRUSTED_SIGNERS`), the receipt must also carry a valid hybrid signature
+from a listed signer. Without a policy, valid signatures report
+`signature.status: "valid_untrusted"`; trusted ones report `"trusted"` and
+`trusted_signers`. The optional `signature` field is omitted only when the
+receipt is unsigned and no policy was given.
+
 Success emits `canvas.evm-receipt-verify.v1` (`verified: true`, `mode`
-`offline` or `json-rpc`, `checks`, echoed `receipt`, optional `rpc`, three
-notes); any failed check exits non-zero with no verified report. Receipts are
-unsigned and omit the signed raw transaction, so offline checks cannot recompute
-the transaction hash or establish publisher identity; online checks trust the
-configured endpoint at that point in time and do not monitor reorgs afterward.
+`offline` or `json-rpc`, `checks`, echoed `receipt`, optional `rpc`, optional
+`signature`, three notes); any failed check exits non-zero with no verified
+report. Receipts are unsigned by default and omit the signed raw transaction,
+so offline checks alone cannot recompute the transaction hash; an optional
+signature attests the signer's binding of the canonical receipt, not build
+correctness or RPC honesty. Online checks trust the configured endpoint at that
+point in time and do not monitor reorgs afterward.
 
 ```bash
 canvas-contracts evm verify-receipt \
@@ -910,7 +923,8 @@ canvas-contracts evm verify-receipt \
 canvas-contracts evm verify-receipt \
   --receipt dist/StorageRW.build/canvas.evm-deployment-receipt.json \
   --rpc-url http://127.0.0.1:8545 --chain-id 31337 --confirmations 3 \
-  --finalized --finality-timeout-seconds 120 --json
+  --finalized --finality-timeout-seconds 120 \
+  --trusted-signers keys/signer.json --json
 ```
 
 | Option | Description |
@@ -924,7 +938,45 @@ canvas-contracts evm verify-receipt \
 | `--finality-timeout-seconds <N>` | Online confirmation/finality wait timeout (default: 120; `0` checks once) |
 | `--solc-script <FILE>` | Node solc helper for build verification |
 | `--tx-script <FILE>` | Node transaction helper for offline contract-address derivation |
+| `--trusted-signers <FILE>` | Trusted signers policy JSON (or `CANVAS_TRUSTED_SIGNERS`); require a valid hybrid signature from a listed signer |
 | `--json` | Emit a `canvas.evm-receipt-verify.v1` JSON report on stdout |
+
+### `evm sign-receipt`
+
+Sign a `canvas.evm-deployment-receipt.v1` receipt and write or update the detached
+sidecar `canvas.evm-deployment-receipt.sig.json` next to it (schema
+`canvas.evm-receipt.sig.v1`). A hybrid Ed25519 + ML-DSA-65 signature is produced
+when both key halves are supplied; `--classical-only` signs with Ed25519 alone
+and never satisfies `--trusted-signers`. Keys are the `artifact keygen` seed
+files or environment variables (not the secp256k1 deployment key). Signing binds
+the canonical receipt under the dedicated `canvas.evm.receipt.sig.v1` domain,
+does not modify the receipt, makes no RPC calls, does not re-verify build or
+chain state and never stores key material in the sidecar. A sidecar belonging
+to a different receipt is refused rather than mixed.
+
+```bash
+canvas-contracts artifact keygen --name receipt-publisher --out-dir keys/receipt-publisher
+canvas-contracts evm sign-receipt \
+  --receipt dist/StorageRW.build/canvas.evm-deployment-receipt.json \
+  --key-file keys/receipt-publisher/ed25519.key \
+  --pq-key-file keys/receipt-publisher/ml-dsa-65.key
+canvas-contracts evm verify-receipt \
+  --receipt dist/StorageRW.build/canvas.evm-deployment-receipt.json \
+  --trusted-signers keys/receipt-publisher/signer.json --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `-r, --receipt <FILE>` | Deployment receipt to sign (`canvas.evm-deployment-receipt.json`) |
+| `--key-file <FILE>` | Ed25519 signing key file (32-byte seed or 64-byte keypair hex) |
+| `--key-env <VAR>` | Environment variable holding the Ed25519 signing key |
+| `--pq-key-file <FILE>` | ML-DSA-65 signing key file (32-byte seed hex) |
+| `--pq-key-env <VAR>` | Environment variable holding the ML-DSA-65 seed |
+| `--classical-only` | Ed25519-only signature; never satisfies `--trusted-signers` |
+
+Signing attests only that the signer signed the receipt's canonical content; it
+does not by itself establish build correctness, RPC honesty or future chain
+state. Verify with `evm verify-receipt --trusted-signers` for the full checks.
 
 ### `evm plan`
 

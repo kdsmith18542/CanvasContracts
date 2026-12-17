@@ -610,21 +610,15 @@ signatures never satisfy `--trusted-signers`.
   `next_state` post-body assignment, `SetState` assignment; undeclared states
   refused), u128/i128/bool/address/text/bytes/asset values,
   scalar maps (amount maps use checked `+=`/`take` subtraction, scalar maps
-  overwrite), including bounded maps: `max_entries: Some(N)` emits
-  `_canvasPresent_s_<name>` and `_canvasCount_s_<name>`, checks
-  `require(count < N, "map full")` for missing keys before marking/incrementing,
-  allows existing-key updates while full, counts zero-valued entries as
-  present, and bounded `StorageTake` clears the marker/decrements count when a
-  present entry reaches zero (including take-zero); take-zero on a missing key
-  leaves the count unchanged. Checked arithmetic, comparisons, logic,
+  overwrite), including bounded maps (`max_entries: Some(N)`: `_canvasPresent_s_<name>`/
+  `_canvasCount_s_<name>` markers/counts, `"map full"` on new key at capacity,
+  existing-key updates allowed, zero values present, bounded take clears/
+  decrements at zero). Checked arithmetic, comparisons, logic,
   `CallerAddress`, `ContractId` (`address(this)`, Solidity `address`), checked
   block height/time conversion via `_toU128(block.number)` / `_toU128(block.timestamp)`,
-  `AssetMerge`, role guards via OpenZeppelin `AccessControl`
-  (`contract Canvas... is AccessControl`, handler modifier
-  `onlyRole(keccak256(bytes("<role>")))`, constructor grants
-  `DEFAULT_ADMIN_ROLE` to deployer `msg.sender`; admin uses inherited
-  `grantRole`/`revokeRole`/`hasRole`; role id is keccak256 of UTF-8 role name;
-  inherited AccessControl function names are refused as handler names),
+  `AssetMerge`, OpenZeppelin `AccessControl` role guards (`onlyRole(keccak256(bytes("<role>")))`,
+  constructor grants `DEFAULT_ADMIN_ROLE`, admin uses inherited `grantRole`/
+  `revokeRole`/`hasRole`; inherited function names refused),
   capability-gated `AssetMint { asset, cap, amount }` only when the asset is
   declared and handler guard is exactly `by role <cap>` (onlyRole enforces
   membership; expression lowers to checked uint128 amount, no supply tracking),
@@ -641,21 +635,18 @@ signatures never satisfy `--trusted-signers`.
   address recipient and uint128 amount executed after body/next_state via
   `_canvasSendNative` (recipient failure reverts `"native send failed"`);
   contracts with sends add `_canvasNonReentrant` to write/send/next_state/
-  PutStorage/SetState handlers using lock slot keccak256("canvas.reentrancy.lock")
-  while read-only handlers stay open; value-less non-native route calls use
+  PutStorage/SetState handlers (lock slot keccak256("canvas.reentrancy.lock");
+  read-only open); value-less non-native route calls use
   `_canvasCallRoute(recipient, bytes4(keccak256("<route>()")))` (address
-  recipient, identifier route, both ends agree on no-arg selector convention,
-  revert `"call failed"` on receiver failure, same write lock); custom routes
-  with value, invalid routes, text recipients, value-less native messages,
-  non-Native assets and text native recipients refused,
-  `HashSha256` for text/bytes operands via helper `_canvasSha256(bytes memory)`
-  calling the EVM `sha256` precompile and returning 32-byte `bytes` (address
-  operands refused until CoreIR's hex-text hashing is mirrored),
+  recipient/identifier route no-arg selector, `"call failed"` on failure, same
+  lock); custom routes with value, invalid routes, text recipients/amounts,
+  value-less native messages or non-Native assets refused,
+  `HashSha256` for text/bytes via `_canvasSha256(bytes memory)` calling EVM
+  `sha256` precompile -> 32-byte `bytes` (address operands refused),
   `StorageGet`/`StorageTake`/`PutStorage`, events, `Revert`, branch-local
   codegen and run-time `If`. `StorageTake` checks affordability, subtracts
-  the requested amount, reverts `"insufficient balance"` if short, and binds
-  its result variable to the amount actually removed (never the prior
-  balance). It is available from the library and
+  requested, reverts `"insufficient balance"` if short, binds actual removed
+  amount. It is available from the library and
   `canvas-contracts evm compile --input <graph.json|file.ccl> --out <file.sol>
   [--ccl] [--json]` (graph validation + CoreIR lowering, optional CCL parse/
   lower, JSON report `canvas.evm-compile-report.v1`; refusals do not write
@@ -700,28 +691,25 @@ signatures never satisfy `--trusted-signers`.
   is the shared graph-input helper (validation errors, lowering/backend
   refusals, canonical graph hash, CoreIR hash, lowering notes, source) used by
   CLI graph commands and desktop preview.
-  Desktop preview: Tauri `evm_compile_graph` command in
-  `frontend/src-tauri/src/main.rs` calls that helper and returns contract name,
-  source, size, `sha256:` source hash, CoreIR/graph hashes, backend schema,
-  pragma and notes (no files written); registered in `generate_handler!`.
-  `TauriService.evmCompileGraph` invokes it for `EvmPanel.tsx`, opened by the
-  toolbar **Solidity** button: displays source/metadata, Copy source, Download
-  `.sol`, clears on graph change, shows refusals in `role="alert"`.
-  Desktop source-artifact packaging/verification: Tauri `evm_package_graph`
-  (shared helper + `package_evm_artifact`, returns `{artifact_dir,
-  manifest_path, files, manifest}`, refuses non-empty output without modifying
-  it), `evm_verify_artifact` (`verify_evm_artifact` seven-check report), and
-  `evm_default_artifact_dir(contract_name)` (Downloads/`<sanitized-name>.evm`,
-  ASCII alphanumeric/`_`/`-`, empty -> `contract.evm`) are registered.
+  Desktop preview: Tauri `evm_compile_graph` in `frontend/src-tauri/src/main.rs`
+  calls that helper and returns contract name/source/size/`sha256:` hash/CoreIR/
+  graph hashes/backend schema/pragma/notes (no files); `TauriService.
+  evmCompileGraph` backs **EvmPanel** opened by toolbar **Solidity** (copy,
+  download `.sol`, graph-change clear, refusal `role="alert"`).
+  Desktop source-artifact packaging/verification: `evm_package_graph` (shared
+  helper + `package_evm_artifact`, returns `{artifact_dir, manifest_path, files,
+  manifest}`, refuses non-empty output), `evm_verify_artifact` (seven-check
+  report) and `evm_default_artifact_dir(contract_name)` (Downloads/
+  `<sanitized>.evm`, ASCII/`_`/`-`, empty -> `contract.evm`) are registered;
   `TauriService.{evmPackageGraph, evmVerifyArtifact, evmDefaultArtifactDir}`
-  back panel **Artifact folder** (prefilled, editable; no native dialog),
-  **Package & verify** (auto-verifies and shows contract/manifest/files/core
-  hash card; failures role=alert) and **Manifest path** + **Verify manifest**
-  controls; graph change resets artifact state. Tauri unit tests (7) cover
+  back panel **Artifact folder** (prefilled/editable), **Package & verify**
+  (contract/manifest/files/core hash card; failures role=alert) and **Manifest
+  path**/**Verify manifest**; graph change resets artifact state. Tauri unit
+  tests (7) cover
   compile success + `dormancy_oracle` refusal, package→verify round-trip,
-  non-empty output preservation, tampered-source rejection and default-folder
-  sanitization, dry-run and async mock-RPC deploy plus offline/online receipt
-  verification (commands use `block_on`).
+  non-empty output preservation, tamper/default-folder checks, dry-run and async
+  mock-RPC deploy plus offline/online receipt verification and receipt
+  signing/trusted verification (commands use `block_on`).
   Desktop build: Tauri `evm_build_graph` (shared helper + `build_evm_artifact` +
   `EvmSolcCompiler::resolve(None)`; same 8 files as CLI),
   `evm_verify_build_command` (10-check report), `evm_default_build_dir`
@@ -752,9 +740,10 @@ signatures never satisfy `--trusted-signers`.
   `canvas.evm-deployment-receipt.v1` (`confirmations`, `required_confirmations`,
   `finalized`, optional finalized block number/hash; no key/raw tx/RPC URL
   stored; legacy receipts default to 1 confirmation/unfinalized; failures write
-  no receipt; existing receipts refused pre-RPC). 6 tests in
-  `tests/evm_deploy_tests.rs` (4 deploy + 2 verify-receipt) use `evm_mock_rpc.cjs`
-  (head/finalized/canonical/finalized-history simulation); `src/evm/deploy.rs`.
+  no receipt; existing receipts refused pre-RPC). 7 tests in
+  `tests/evm_deploy_tests.rs` (4 deploy + 2 verify-receipt + 1 sign-receipt) use
+  `evm_mock_rpc.cjs` (head/finalized/canonical/finalized-history simulation);
+  `src/evm/deploy.rs`.
   Desktop deploy: Tauri `evm_deploy_command(EvmDeployRequest)` runs the blocking
   deploy body on `spawn_blocking` (camelCase request; key only env/file refs;
   `parse_wei_amount`, `TrustedSigners::load`) + `TauriService.evmDeploy` + panel
@@ -769,17 +758,30 @@ signatures never satisfy `--trusted-signers`.
   `VerifySignature` are refused with reasons.
   Receipt verify: `evm verify-receipt --receipt FILE [--manifest FILE]
   [--rpc-url URL] [--chain-id N] [--confirmations N] [--finalized]
-  [--finality-timeout-seconds N] [--json]` (no key/broadcast) re-verifies build
-  + manifest sha256, receipt invariants and deployer+nonce address
-  (`evm_tx.cjs` contract-address); explicit RPC (no env fallback) also checks
-  chainId, tx receipt, `eth_getCode` at receipt block, canonical receipt/
-  recorded finalized blocks and finality. Report `canvas.evm-receipt-verify.v1`
-  (`mode`, 4 offline/11 online checks, receipt, optional rpc, 3 notes);
-  receipts unsigned, offline can't recompute tx hash. Tauri
-  `evm_verify_receipt_command` (spawn_blocking, no keys) +
+  [--finality-timeout-seconds N] [--trusted-signers FILE] [--json]` (no
+  key/broadcast) re-verifies build + manifest sha256, receipt invariants and
+  deployer+nonce address (`evm_tx.cjs` contract-address); explicit RPC (no env
+  fallback) also checks chainId, tx receipt, `eth_getCode` at receipt block,
+  canonical receipt/recorded finalized blocks and finality. Report
+  `canvas.evm-receipt-verify.v1` (`mode`, 4 offline/11 online checks, receipt,
+  optional rpc/signature status/counts/trusted signers, 3 notes); unsigned by
+  default. Tauri
+  `evm_verify_receipt_command` (spawn_blocking, optional `trustedSigners`) +
   `TauriService.evmVerifyReceipt` + panel **Verify deployment receipt**
-  (deploy prefills paths/RPC/chain/confirmations/finalized; blank RPC =
-  offline; card/alert); 2 verify tests; CDP online 11 / offline 4 checks.
+  (prefills deploy fields; blank RPC = offline; card/alert).
+  Receipt sign: `evm sign-receipt --receipt FILE (--key-file|--key-env)
+  [--pq-key-file|--pq-key-env] [--classical-only]` (no RPC/deploy key) writes/
+  updates sibling `canvas.evm-deployment-receipt.sig.json`
+  (`canvas.evm-receipt.sig.v1`: receipt sha256 + bindings + hybrid Ed25519+
+  ML-DSA-65 entries; domain `canvas.evm.receipt.sig.v1\n`, ML-DSA context
+  `canvas-evm-receipt-v1`); never modifies receipt, appends for same receipt
+  and refuses mixing. Present sidecars validated; `--trusted-signers`
+  requires listed hybrid (Ed25519-only never counts). Tauri
+  `evm_sign_receipt_command` (env/file refs; snake_case
+  `{receipt, signature_path, entry}`) + `TauriService.evmSignReceipt` + panel
+  **Sign deployment receipt** (env/file refs, classical-only, result card/no
+  seeds/RPC). 7 evm_deploy tests; CDP signed card, `valid_untrusted` offline,
+  trusted online 11 checks.
   `frontend/package.json` pins dev dependencies `solc@0.8.30`,
   `@ethereumjs/{evm,common,statemanager,tx,util,block}@10.1.3`,
   `@noble/hashes@2.5.0` and `@openzeppelin/contracts@5.6.1`;

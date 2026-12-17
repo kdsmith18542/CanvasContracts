@@ -263,6 +263,37 @@ export interface EvmVerifyReceiptRequest {
     confirmations: number | null
     finalized: boolean
     finalityTimeoutSeconds: number | null
+    trustedSigners: string | null
+}
+
+export interface EvmSignatureCheckResult {
+    status: 'unsigned' | 'valid_untrusted' | 'trusted'
+    signature_count: number
+    hybrid_count: number
+    trusted_signers: string[]
+}
+
+export interface EvmSignReceiptRequest {
+    receipt: string
+    keyEnv: string | null
+    keyFile: string | null
+    pqKeyEnv: string | null
+    pqKeyFile: string | null
+    classicalOnly: boolean
+}
+
+export interface EvmSignatureEntryResult {
+    algorithm: string
+    public_key: string
+    signature: string
+    pq_public_key?: string | null
+    pq_signature?: string | null
+}
+
+export interface EvmSignReceiptResult {
+    receipt: string
+    signature_path: string
+    entry: EvmSignatureEntryResult
 }
 
 export interface EvmReceiptRpcCheckResult {
@@ -297,6 +328,7 @@ export interface EvmVerifyReceiptReportResult {
     checks: string[]
     receipt: EvmDeploymentReceiptResult
     rpc?: EvmReceiptRpcCheckResult | null
+    signature?: EvmSignatureCheckResult | null
     notes: string[]
 }
 
@@ -657,6 +689,14 @@ export class TauriService {
             return await invoke<EvmVerifyReceiptReportResult>('evm_verify_receipt_command', { request })
         } catch (error) {
             throw new Error(`EVM receipt verification failed: ${error}`)
+        }
+    }
+
+    static async evmSignReceipt(request: EvmSignReceiptRequest): Promise<EvmSignReceiptResult> {
+        try {
+            return await invoke<EvmSignReceiptResult>('evm_sign_receipt_command', { request })
+        } catch (error) {
+            throw new Error(`EVM receipt signing failed: ${error}`)
         }
     }
 

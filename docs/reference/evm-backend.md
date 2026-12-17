@@ -37,7 +37,7 @@ This is a prototype backend for a narrow CoreIR subset, not a full production
 EVM toolchain; the CLI and desktop now include a real EIP-1559 JSON-RPC
 deployment path with verified receipts. It is available through the library API
 and the `evm compile`/`evm package`/`evm verify`/`evm build`/`evm verify-build`/
-`evm sign-build`/`evm deploy`/`evm verify-receipt`/`evm plan` CLI commands. `evm package` emits a verifiable
+`evm sign-build`/`evm deploy`/`evm sign-receipt`/`evm verify-receipt`/`evm plan` CLI commands. `evm package` emits a verifiable
 source artifact and `evm build` adds pinned-solc ABI/creation/runtime bytecode
 (see below). The desktop editor includes a Solidity preview, source artifact
 packaging/verification (`evm_compile_graph`, `evm_package_graph`,
@@ -45,11 +45,14 @@ packaging/verification (`evm_compile_graph`, `evm_package_graph`,
 creation/runtime bytecode build and `evm verify-build` recompilation
 (`evm_build_graph`, `evm_verify_build_command`), local deployment dry-run
 (`evm_plan_command`), a network deployment form (`evm_deploy_command`) and a
-receipt verification form (`evm_verify_receipt_command`).
+receipt verification/signing form (`evm_verify_receipt_command`,
+`evm_sign_receipt_command`).
 `evm plan` is local-only while CLI and desktop `evm deploy` broadcast a verified
 build and write a verified deployment receipt; `evm verify-receipt` and the
 desktop form re-check receipts offline against a freshly verified build and,
-when given an RPC URL, against live chain state. There is still no OpenZeppelin/
+when given an RPC URL, against live chain state, while `evm sign-receipt` and
+its desktop form add a detached hybrid Ed25519 + ML-DSA-65 signature sidecar
+that `--trusted-signers` can require. There is still no OpenZeppelin/
 ERC-7201 storage layout, proxy/UUPS wrapper, automatic retry/replacement or
 production EVM node integration. The
 local EVM execution harness and mock JSON-RPC server are test oracles only.
@@ -341,7 +344,10 @@ finalized-block wait, receipt/capture/privacy assertions and `spawn_blocking`
 runtime safety) and `evm_verify_receipt_command` through the same async wrapper
 (offline 4-check verification followed by online 11-check mock-RPC verification
 of the deployed finality receipt, including recorded finalized-block
-canonicality and code at receipt height)
+canonicality and code at receipt height), plus `evm_sign_receipt_command`
+(missing-key refusal, hybrid signing with generated keys, sidecar binding and
+seed non-persistence, IPC snake_case response shape, then trusted online
+11-check verification whose `signature` reports the listed `receipt-publisher`)
 (`cargo test --manifest-path frontend/src-tauri/Cargo.toml`, 7 tests; the
 build/plan/deploy tests skip if Node/solc/ethereumjs are unavailable). A live
 WebView2 CDP smoke test opened the Solidity panel for the editor's default
@@ -424,6 +430,27 @@ passed: 4` with "Offline checks only (no RPC URL supplied)." and left every RPC
 counter unchanged; there were no alerts. Neither result nor the receipt file
 contained the private key or mock RPC URL. The build folder and temp files were
 cleaned afterward.
+
+A seventh live CDP run deployed with the same finality settings and then signed
+and verified the receipt from the panel. Before signing, offline verification
+showed 4 checks and no signature line. Entering generated `ed25519.key` and
+`ml-dsa-65.key` paths and clicking **Sign deployment receipt** wrote
+`canvas.evm-deployment-receipt.sig.json` and showed **Receipt signed |
+ed25519+ml-dsa-65**, the Ed25519 public key, a truncated ML-DSA-65 public key
+and the sidecar path; the sidecar's schema, receipt hash, contract/transaction
+bindings and public keys matched, no seeds leaked, and RPC counters stayed at
+two receipt/head/finalized polls. Offline verification without a trust policy
+then produced **Receipt verified | CanvasMyContract**, `mode: offline | checks
+passed: 4`, `signature: valid_untrusted | valid 1 (1 hybrid)`, no alerts and no
+RPC calls. Supplying the generated `signer.json` as the trusted signers policy
+and restoring the mock RPC URL produced `mode: json-rpc | checks passed: 11`,
+`signature: trusted | valid 1 (1 hybrid) | trusted signers: receipt-publisher`,
+RPC block 17/hash, `confirmations: 5 (required 3) | finality verified: true`,
+finalized block 20/hash and `RPC code at 0x11: 106 B`; the capture showed
+`receiptPolls: 3`, `headPolls: 3`, `finalizedPolls: 3`,
+`receiptBlockLookups: 2`, `codeCalls: 2` and the appended seven calls. No seeds
+or mock URL appeared in result cards, the receipt or the sidecar; the build
+folder, generated signer directory and temp files were cleaned afterward.
 
 ## Artifact packaging and verification
 
@@ -732,12 +759,14 @@ and `--receipt-out` also produced a verified receipt.
 `evm verify-receipt --receipt <FILE> [--manifest <FILE>] [--rpc-url <URL>]
 [--chain-id <N>] [--confirmations <N>] [--finalized]
 [--finality-timeout-seconds <N>] [--solc-script <FILE>] [--tx-script <FILE>]
-[--json]` re-checks a persisted `canvas.evm-deployment-receipt.v1` receipt. It
-never needs a private key or broadcasts a transaction. Success emits
+[--trusted-signers <FILE>] [--json]` re-checks a persisted
+`canvas.evm-deployment-receipt.v1` receipt. It never needs a signing key,
+broadcasts a transaction or modifies files. Success emits
 `canvas.evm-receipt-verify.v1` with `verified: true`, `mode` (`"offline"` or
 `"json-rpc"`), both paths, `checks`, the echoed `receipt`, optional `rpc`
-observations and three limitations notes; any failed check exits with an error
-(no verified report is emitted).
+observations, optional `signature` (present when a sidecar exists or a trust
+policy was supplied) and three limitations notes; any failed check exits with
+an error (no verified report is emitted).
 
 Offline checks (always performed, even without an RPC URL):
 
@@ -765,9 +794,11 @@ Offline checks (always performed, even without an RPC URL):
    loadable through their serde defaults.
 
 The signed raw transaction is intentionally not persisted, so the transaction
-hash cannot be recomputed offline; receipts are also unsigned. Offline checks
-therefore bind the receipt to the freshly verified build, invariants and
-deployer+nonce address, not to publisher identity or chain state.
+hash cannot be recomputed offline. Receipts are unsigned by default. Offline
+checks therefore bind the receipt to the freshly verified build, invariants and
+deployer+nonce address, not to publisher identity or chain state; an optional
+detached signature sidecar and trust policy add that attestation separately
+(see below).
 
 With an explicit `--rpc-url` (no environment fallback; blank/absent means
 offline), online checks additionally:
@@ -797,25 +828,37 @@ offline), online checks additionally:
   receipt, block-by-number (including `finalized` when finality is checked) and
   historical `eth_getCode` support at the receipt block.
 
-Online verification trusts the configured RPC endpoint and pinned toolchain as
-reported; it is a point-in-time check and does not provide ongoing reorg
-monitoring.
+Online verification trusts the configured RPC endpoint, pinned toolchain and
+trust policy as reported; it is a point-in-time check and does not provide
+ongoing reorg monitoring.
 
 Desktop: Tauri `evm_verify_receipt_command(EvmVerifyReceiptRequest)` accepts
 camelCase `receipt`, optional `manifest`/`rpcUrl`/`chainId`/`confirmations`/
-`finalized`/`finalityTimeoutSeconds`/`solcScript`/`txScript`, needs no keys and
-runs the blocking RPC verification body on `tauri::async_runtime::
-spawn_blocking`. `TauriService.evmVerifyReceipt` wraps it. The panel's **Verify
-deployment receipt** section has receipt file, optional RPC URL (blank =
-offline) and chain id, plus collapsible advanced options for manifest path,
-required confirmations, finality timeout and **Require a finalized block**. A
-successful deployment prefills receipt path, build manifest, RPC URL, chain id,
-confirmations and finalized flag from the deploy result. The result card shows
-**Receipt verified**, mode and passed-check count, contract/transaction/build
-manifest and, for online verification, RPC chain/status/block, confirmations,
-finality and code at the receipt block; failures appear in `role="alert"`.
+`finalized`/`finalityTimeoutSeconds`/`solcScript`/`txScript`/`trustedSigners`,
+needs no keys and runs the blocking RPC verification body on
+`tauri::async_runtime::spawn_blocking`. `TauriService.evmVerifyReceipt` wraps
+it. The panel's **Verify deployment receipt** section has receipt file, optional
+RPC URL (blank = offline) and chain id, plus collapsible advanced options for
+manifest path, required confirmations, finality timeout, **Require a finalized
+block** and a trusted signers policy path. A successful deployment prefills
+receipt path, build manifest, RPC URL, chain id, confirmations and finalized
+flag from the deploy result. The result card shows **Receipt verified**, mode
+and passed-check count, contract/transaction/build manifest, optional signature
+status/counts/trusted signer names and, for online verification, RPC chain/
+status/block, confirmations, finality and code at the receipt block; failures
+appear in `role="alert"`.
 
-`tests/evm_deploy_tests.rs` now has 6 tests (4 deploy + 2 verify-receipt).
+The panel's separate **Sign deployment receipt** section accepts optionally
+exclusive Ed25519 and ML-DSA-65 key environment-variable names or key-file
+paths, an **Ed25519-only** checkbox and a **Sign deployment receipt** button. It
+calls Tauri `evm_sign_receipt_command(EvmSignReceiptRequest)` through
+`TauriService.evmSignReceipt`; the response `{receipt, signature_path, entry}`
+shows the algorithm, public key(s) and sidecar path and is serialized with
+snake_case fields for the frontend. Key material stays backend-side (only env
+names/paths cross IPC), and signing itself makes no RPC calls.
+
+`tests/evm_deploy_tests.rs` now has 7 tests (4 deploy + 2 verify-receipt + 1
+sign-receipt).
 `evm_cli_verify_receipt_offline_binds_verified_build_and_rejects_tampering`
 checks the offline report; invalid `--confirmations 0` and wrong `--chain-id`;
 and rejection of tampered contract address, source hash, build-manifest hash,
@@ -826,10 +869,79 @@ confirmations, recorded finalized block hash and code at block tag `0x11`),
 checks appended calls/counters, rejects a tampered RPC block hash and gas value,
 and deploys a receipt whose block hash is not canonical to prove online
 verification detects the mismatch. The Tauri deploy test also invokes
-`evm_verify_receipt_command` offline (4 checks) and online (11 checks) through
-its async wrapper. `evm_tx.cjs` also documents its offline `contract-address`
-action; `evm_mock_rpc.cjs` remembers finalized block hashes reported during
-polling so recorded finality can be re-checked at historical heights.
+`evm_verify_receipt_command` offline (4 checks) and online (11 checks), rejects
+an unsigned receipt under a trust policy, exercises `evm_sign_receipt_command`
+(missing-key refusal and hybrid signing with generated keys), asserts the
+serialized response shape and public keys and verifies online under the policy
+(`signature.status: "trusted"`, signer `receipt-publisher`), all through the
+async wrapper. `evm_cli_sign_receipt_hybrid_sidecar_trust_policy_and_tamper_rejection`
+covers trusted CLI signing and the cases below. `evm_tx.cjs` also documents its
+offline `contract-address` action; `evm_mock_rpc.cjs` remembers finalized block
+hashes reported during polling so recorded finality can be re-checked at
+historical heights.
+
+### Signed deployment receipts (`evm sign-receipt`)
+
+`evm sign-receipt --receipt <FILE> (--key-file <FILE>|--key-env <VAR>)
+[--pq-key-file <FILE>|--pq-key-env <VAR>] [--classical-only]` signs the exact
+canonical deployment receipt and writes or updates the detached sidecar
+`canvas.evm-deployment-receipt.sig.json` next to it (schema
+`canvas.evm-receipt.sig.v1`). With both keys it produces a hybrid Ed25519 +
+ML-DSA-65 signature; `--classical-only` signs with Ed25519 alone and never
+satisfies a trust policy. Keys are the same `artifact keygen` seed files/env
+variables used by `evm sign-build`; the deployment secp256k1 key is not needed.
+Signing never modifies the receipt, makes no RPC calls, does not broadcast and
+does not re-verify the build or chain state. It appends signatures to an
+existing sidecar for the same receipt and refuses to mix signatures when the
+sidecar belongs to a different receipt or schema.
+
+Library API: `evm::{evm_deployment_receipt_sha256,
+evm_deployment_receipt_signing_payload, sign_evm_deployment_receipt,
+verify_evm_deployment_receipt_signatures, EvmDeploymentReceiptSignatureFile}`;
+constants `EVM_RECEIPT_SIG_SCHEMA`, `EVM_RECEIPT_SIG_FILE`. The sidecar records
+`schema`, canonical `receipt_sha256`, `chain_id`, `contract_name`,
+`contract_address`, `transaction_hash`, `block_hash`,
+`build_manifest_sha256` and `signatures: Vec<SignatureEntry>`. The signed payload
+is the dedicated domain `canvas.evm.receipt.sig.v1\n` followed by the
+canonicalized receipt JSON; ML-DSA-65 uses context `canvas-evm-receipt-v1`.
+These domains/contexts are distinct from build, contract-manifest,
+safety-report and release signatures, so a receipt signature cannot be replayed
+elsewhere.
+
+`evm verify-receipt` always validates a present sidecar, even without a policy:
+any invalid signature, wrong schema, mismatched canonical receipt hash or
+mismatched bound field fails closed before address/build checks. The optional
+`signature` report field is omitted only when there is no sidecar and no trust
+policy. With a sidecar and no policy, valid signatures report
+`status: "valid_untrusted"` with counts and empty `trusted_signers`; a valid
+hybrid signature from a listed signer under `--trusted-signers <FILE>` (or
+`CANVAS_TRUSTED_SIGNERS`) reports `status: "trusted"` and the signer names.
+Classical-only signatures report `hybrid_count: 0` and never satisfy trust; a
+missing sidecar under a policy fails with `EVM deployment receipt is not signed:
+missing canvas.evm-deployment-receipt.sig.json; sign the receipt with \`evm
+sign-receipt\``; untrusted or no valid hybrid signature fails with `EVM
+deployment receipt has no valid Ed25519 + ML-DSA-65 signature from a trusted
+signer`. The four offline / eleven online verification checks are unchanged; a
+signature is additional attestation, not a replacement for build/RPC checks.
+
+Tauri `evm_sign_receipt_command(EvmSignReceiptRequest)` (camelCase `receipt`,
+optional `keyEnv`/`keyFile`/`pqKeyEnv`/`pqKeyFile`/`classicalOnly`) resolves key
+material backend-side only from env-var names or key-file paths, enforces
+exactly one source per half, refuses combining `classicalOnly` with a PQ key,
+and returns `{receipt, signature_path, entry}` for `TauriService.evmSignReceipt`.
+The verification command's optional `trustedSigners` path loads the policy with
+`TrustedSigners::load` and passes it into `EvmReceiptVerifyOptions`.
+
+`tests/evm_deploy_tests.rs` (7 tests) adds
+`evm_cli_sign_receipt_hybrid_sidecar_trust_policy_and_tamper_rejection`: policy
+missing-sidecar refusal, classical-only conflicts/validation/trust rejection,
+hybrid appending and sidecar bindings/public keys, no seed/RPC-URL leakage,
+offline untrusted/trusted/plain reports, wrong-signer policy rejection, moved
+receipt without sidecar, invalid signature and wrong receipt-hash sidecars,
+refusal to mix signatures after receipt tampering, and trusted verification
+after restoring the original. Signing does not require a trust policy, and a
+signature only attests that the signer signed the receipt's canonical content;
+it does not prove build correctness, RPC honesty or future chain state.
 
 ## Verification
 
@@ -1029,8 +1141,8 @@ callback events decode.
 
 Remaining EVM work is substantial: automatic retry/replacement transactions
 and deeper reorg/finality monitoring beyond node-reported confirmation checks,
-typed cross-contract arguments/return values and interface imports, signed
-receipts/trust-policy verification and independent publisher attestation,
+typed cross-contract arguments/return values and interface imports, automatic
+deploy-key-to-receipt/trust linkage beyond explicit optional receipt signing,
 signature
 parity (`VerifySignature` is still refused; no trusted Solidity Ed25519
 verifier is integrated), broader

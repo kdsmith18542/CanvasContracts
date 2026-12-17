@@ -1,4 +1,6 @@
-use canvas_contracts::evm::evm_build_manifest_sha256;
+use canvas_contracts::evm::{
+    evm_build_manifest_sha256, evm_deployment_receipt_sha256, EvmDeploymentReceipt,
+};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -1215,5 +1217,374 @@ fn evm_cli_verify_receipt_rpc_rechecks_receipt_and_canonicality() {
     assert_failure_contains(&out, "is no longer canonical");
     assert_failure_contains(&out, &format!("0x{}", "ab".repeat(32)));
     drop(mock2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evm_cli_sign_receipt_hybrid_sidecar_trust_policy_and_tamper_rejection() {
+    if !toolchain_ready() {
+        eprintln!("skipping EVM sign-receipt test: Node/solc/@ethereumjs dependencies unavailable");
+        return;
+    }
+    let root = temp_dir("sign-receipt");
+    let bundle = build_simple_fixture(&root);
+    let manifest_path = bundle.join("canvas.evm-build.json");
+    let manifest_arg = path_string(&manifest_path);
+    let runtime_code = read_trimmed(&bundle.join("contract.runtime.hex"));
+    let deploy_key = root.join("deploy.key");
+    std::fs::write(&deploy_key, TEST_PRIVATE_KEY).unwrap();
+    let receipt_path = bundle.join("canvas.evm-deployment-receipt.json");
+    let receipt_arg = path_string(&receipt_path);
+    let sidecar_path = bundle.join("canvas.evm-deployment-receipt.sig.json");
+    let (deploy_output, _) = run_deploy_against_mock(
+        &root,
+        "sign-receipt-deploy",
+        &manifest_path,
+        &deploy_key,
+        &runtime_code,
+        json!({}),
+        Some("31337"),
+        &[],
+    );
+    let deploy_report = parse_json(&deploy_output);
+    assert!(receipt_path.is_file());
+    assert!(!sidecar_path.exists());
+
+    let receipt_text = original_text(&receipt_path);
+    let receipt_value: Value = serde_json::from_str(&receipt_text).unwrap();
+    let receipt: EvmDeploymentReceipt = serde_json::from_value(receipt_value.clone()).unwrap();
+    let expected_receipt_hash = evm_deployment_receipt_sha256(&receipt).unwrap();
+    assert_eq!(receipt_value, deploy_report["receipt"]);
+
+    let publisher = canvas_contracts::artifact::generate_signer("release-publisher");
+    let ed_key_path = root.join("publisher-ed.key");
+    let pq_key_path = root.join("publisher-pq.key");
+    std::fs::write(&ed_key_path, format!("{}\n", publisher.ed25519_seed_hex)).unwrap();
+    std::fs::write(&pq_key_path, format!("{}\n", publisher.ml_dsa_65_seed_hex)).unwrap();
+    let policy_path = root.join("publisher-policy.json");
+    let policy = json!({
+        "signers": [{
+            "name": &publisher.trusted.name,
+            "ed25519": &publisher.trusted.ed25519,
+            "ml_dsa_65": &publisher.trusted.ml_dsa_65,
+        }]
+    });
+    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+    let policy_arg = path_string(&policy_path);
+
+    let other = canvas_contracts::artifact::generate_signer("other-publisher");
+    let other_policy_path = root.join("other-policy.json");
+    let other_policy = json!({
+        "signers": [{
+            "name": &other.trusted.name,
+            "ed25519": &other.trusted.ed25519,
+            "ml_dsa_65": &other.trusted.ml_dsa_65,
+        }]
+    });
+    std::fs::write(
+        &other_policy_path,
+        serde_json::to_string_pretty(&other_policy).unwrap(),
+    )
+    .unwrap();
+    let other_policy_arg = path_string(&other_policy_path);
+
+    // The policy requires a signature that does not exist yet.
+    let unsigned = run_verify(
+        &receipt_path,
+        &["--trusted-signers", policy_arg.as_str(), "--json"],
+    );
+    assert_failure_contains(
+        &unsigned,
+        "EVM deployment receipt is not signed: missing canvas.evm-deployment-receipt.sig.json",
+    );
+    assert_failure_contains(&unsigned, "sign the receipt with `evm sign-receipt`");
+    assert!(!sidecar_path.exists());
+
+    // A classical-only signature never satisfies a trust policy and cannot be
+    // silently combined with an ML-DSA-65 key.
+    let conflict = run_evm(
+        "sign-receipt",
+        &[
+            "--receipt",
+            receipt_arg.as_str(),
+            "--key-file",
+            &path_string(&ed_key_path),
+            "--pq-key-file",
+            &path_string(&pq_key_path),
+            "--classical-only",
+        ],
+    );
+    assert_failure_contains(&conflict, "cannot be combined with an ML-DSA-65 key");
+    assert!(!sidecar_path.exists());
+
+    let classical = run_evm(
+        "sign-receipt",
+        &[
+            "--receipt",
+            receipt_arg.as_str(),
+            "--key-file",
+            &path_string(&ed_key_path),
+            "--classical-only",
+        ],
+    );
+    assert!(
+        classical.status.success(),
+        "classical sign failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&classical.stdout),
+        String::from_utf8_lossy(&classical.stderr)
+    );
+    let classical_stderr = String::from_utf8_lossy(&classical.stderr);
+    assert!(
+        classical_stderr.contains("Algorithm: ed25519"),
+        "{classical_stderr}"
+    );
+    assert!(
+        classical_stderr.contains(
+            "Signed deployment receipt sidecar -> canvas.evm-deployment-receipt.sig.json"
+        ),
+        "{classical_stderr}"
+    );
+    let sidecar: Value = serde_json::from_str(&original_text(&sidecar_path)).unwrap();
+    assert_eq!(sidecar["signatures"].as_array().unwrap().len(), 1);
+    assert_eq!(sidecar["signatures"][0]["algorithm"], "ed25519");
+    assert!(sidecar["signatures"][0].get("pq_public_key").is_none());
+    let classical_untrusted = parse_json(&run_verify(&receipt_path, &["--json"]));
+    assert_eq!(
+        classical_untrusted["signature"]["status"],
+        "valid_untrusted"
+    );
+    assert_eq!(classical_untrusted["signature"]["signature_count"], 1);
+    assert_eq!(classical_untrusted["signature"]["hybrid_count"], 0);
+    assert_eq!(
+        classical_untrusted["signature"]["trusted_signers"],
+        json!([])
+    );
+    let classical_rejected = run_verify(
+        &receipt_path,
+        &["--trusted-signers", policy_arg.as_str(), "--json"],
+    );
+    assert_failure_contains(
+        &classical_rejected,
+        "EVM deployment receipt has no valid Ed25519 + ML-DSA-65 signature from a trusted signer",
+    );
+
+    // Appending a hybrid signature keeps both valid signatures and satisfies trust.
+    let hybrid = run_evm(
+        "sign-receipt",
+        &[
+            "--receipt",
+            receipt_arg.as_str(),
+            "--key-file",
+            &path_string(&ed_key_path),
+            "--pq-key-file",
+            &path_string(&pq_key_path),
+        ],
+    );
+    assert!(
+        hybrid.status.success(),
+        "hybrid sign failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hybrid.stdout),
+        String::from_utf8_lossy(&hybrid.stderr)
+    );
+    let hybrid_stderr = String::from_utf8_lossy(&hybrid.stderr);
+    assert!(
+        hybrid_stderr.contains("Algorithm: ed25519+ml-dsa-65"),
+        "{hybrid_stderr}"
+    );
+    assert!(
+        hybrid_stderr.contains("Signing does not verify build or chain state"),
+        "{hybrid_stderr}"
+    );
+    let sidecar_text = original_text(&sidecar_path);
+    let sidecar: Value = serde_json::from_str(&sidecar_text).unwrap();
+    assert_eq!(sidecar["schema"], "canvas.evm-receipt.sig.v1");
+    assert_eq!(sidecar["receipt_sha256"], expected_receipt_hash.as_str());
+    assert_eq!(sidecar["chain_id"], 31337);
+    assert_eq!(sidecar["contract_name"], receipt.contract_name.as_str());
+    assert_eq!(
+        sidecar["contract_address"],
+        receipt.contract_address.as_str()
+    );
+    assert_eq!(
+        sidecar["transaction_hash"],
+        receipt.transaction_hash.as_str()
+    );
+    assert_eq!(sidecar["block_hash"], receipt.block_hash.as_str());
+    assert_eq!(
+        sidecar["build_manifest_sha256"],
+        receipt.build_manifest_sha256.as_str()
+    );
+    let signatures = sidecar["signatures"].as_array().unwrap();
+    assert_eq!(signatures.len(), 2);
+    assert_eq!(signatures[0]["algorithm"], "ed25519");
+    assert_eq!(signatures[1]["algorithm"], "ed25519+ml-dsa-65");
+    assert_eq!(
+        signatures[1]["public_key"],
+        publisher.trusted.ed25519.as_str()
+    );
+    assert_eq!(
+        signatures[1]["pq_public_key"],
+        publisher.trusted.ml_dsa_65.as_str()
+    );
+    assert!(!sidecar_text.contains(&publisher.ed25519_seed_hex));
+    assert!(!sidecar_text.contains(&publisher.ml_dsa_65_seed_hex));
+    assert!(!sidecar_text.contains(TEST_PRIVATE_KEY.trim_start_matches("0x")));
+    assert!(!sidecar_text.contains("rawTransaction"));
+    assert!(!sidecar_text.contains("http://"));
+
+    let untrusted_output = run_verify(&receipt_path, &["--json"]);
+    let untrusted_text = String::from_utf8_lossy(&untrusted_output.stdout).into_owned();
+    let untrusted = parse_json(&untrusted_output);
+    assert_eq!(untrusted["schema"], "canvas.evm-receipt-verify.v1");
+    assert_eq!(untrusted["verified"], true);
+    assert_eq!(untrusted["mode"], "offline");
+    assert_eq!(untrusted["checks"].as_array().unwrap().len(), 4);
+    assert_eq!(untrusted["notes"].as_array().unwrap().len(), 3);
+    assert_eq!(untrusted["signature"]["status"], "valid_untrusted");
+    assert_eq!(untrusted["signature"]["signature_count"], 2);
+    assert_eq!(untrusted["signature"]["hybrid_count"], 1);
+    assert_eq!(untrusted["signature"]["trusted_signers"], json!([]));
+    assert!(!untrusted_text.contains(&publisher.ed25519_seed_hex));
+    assert!(!untrusted_text.contains(&publisher.ml_dsa_65_seed_hex));
+
+    let trusted_output = run_verify(
+        &receipt_path,
+        &["--trusted-signers", policy_arg.as_str(), "--json"],
+    );
+    let trusted_text = String::from_utf8_lossy(&trusted_output.stdout).into_owned();
+    let trusted = parse_json(&trusted_output);
+    assert_eq!(trusted["verified"], true);
+    assert_eq!(trusted["mode"], "offline");
+    assert_eq!(trusted["checks"].as_array().unwrap().len(), 4);
+    assert_eq!(trusted["signature"]["status"], "trusted");
+    assert_eq!(trusted["signature"]["signature_count"], 2);
+    assert_eq!(trusted["signature"]["hybrid_count"], 1);
+    assert_eq!(
+        trusted["signature"]["trusted_signers"],
+        json!(["release-publisher"])
+    );
+    assert!(!trusted_text.contains(&publisher.ed25519_seed_hex));
+    assert!(!trusted_text.contains(&publisher.ml_dsa_65_seed_hex));
+    let trusted_plain = run_verify(&receipt_path, &["--trusted-signers", policy_arg.as_str()]);
+    assert!(trusted_plain.status.success());
+    let trusted_plain_log = String::from_utf8_lossy(&trusted_plain.stderr);
+    assert!(
+        trusted_plain_log
+            .contains("Receipt signatures: trusted (Ed25519 + ML-DSA-65) from release-publisher"),
+        "{trusted_plain_log}"
+    );
+
+    // Valid signatures from another signer do not satisfy the policy.
+    let wrong_policy = run_verify(
+        &receipt_path,
+        &["--trusted-signers", other_policy_arg.as_str(), "--json"],
+    );
+    assert_failure_contains(
+        &wrong_policy,
+        "EVM deployment receipt has no valid Ed25519 + ML-DSA-65 signature from a trusted signer",
+    );
+
+    // A receipt copied away from its sidecar is unsigned under trust.
+    let moved_dir = root.join("moved-without-sidecar");
+    std::fs::create_dir_all(&moved_dir).unwrap();
+    let moved = moved_dir.join("receipt.json");
+    std::fs::write(&moved, &receipt_text).unwrap();
+    let moved_out = run_verify(
+        &moved,
+        &[
+            "--manifest",
+            manifest_arg.as_str(),
+            "--trusted-signers",
+            policy_arg.as_str(),
+            "--json",
+        ],
+    );
+    assert_failure_contains(
+        &moved_out,
+        "is not signed: missing canvas.evm-deployment-receipt.sig.json",
+    );
+
+    // Any present signature must verify even without a trust policy.
+    let mut tampered = sidecar.clone();
+    let original_signature = tampered["signatures"][1]["signature"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut bad_signature = original_signature.clone();
+    let last = bad_signature.pop().unwrap();
+    bad_signature.push(if last == '0' { '1' } else { '0' });
+    tampered["signatures"][1]["signature"] = json!(bad_signature);
+    std::fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let bad_sig_out = run_verify(&receipt_path, &["--json"]);
+    assert_failure_contains(&bad_sig_out, "EVM deployment receipt signature 1");
+    assert_failure_contains(&bad_sig_out, "Ed25519 verification failed");
+    std::fs::write(&sidecar_path, &sidecar_text).unwrap();
+
+    let mut wrong_binding = sidecar.clone();
+    wrong_binding["receipt_sha256"] = json!(format!("sha256:{}", "00".repeat(32)));
+    std::fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&wrong_binding).unwrap(),
+    )
+    .unwrap();
+    let wrong_binding_out = run_verify(&receipt_path, &["--json"]);
+    assert_failure_contains(
+        &wrong_binding_out,
+        "belongs to a different deployment receipt",
+    );
+    std::fs::write(&sidecar_path, &sidecar_text).unwrap();
+
+    // Signing a different receipt in the same directory refuses to mix
+    // signatures; verification detects the tampered receipt as well.
+    let mut changed_receipt = receipt_value.clone();
+    changed_receipt["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("tampered note"));
+    let changed_text = serde_json::to_string_pretty(&changed_receipt).unwrap();
+    std::fs::write(&receipt_path, &changed_text).unwrap();
+    let mix = run_evm(
+        "sign-receipt",
+        &[
+            "--receipt",
+            receipt_arg.as_str(),
+            "--key-file",
+            &path_string(&ed_key_path),
+            "--pq-key-file",
+            &path_string(&pq_key_path),
+        ],
+    );
+    assert_failure_contains(
+        &mix,
+        "belongs to a different deployment receipt; refusing to mix signatures",
+    );
+    assert_eq!(original_text(&sidecar_path), sidecar_text);
+    let tampered_out = run_verify(&receipt_path, &["--json"]);
+    assert_failure_contains(&tampered_out, "belongs to a different deployment receipt");
+    let tampered_trusted = run_verify(
+        &receipt_path,
+        &["--trusted-signers", policy_arg.as_str(), "--json"],
+    );
+    assert_failure_contains(
+        &tampered_trusted,
+        "belongs to a different deployment receipt",
+    );
+    std::fs::write(&receipt_path, &receipt_text).unwrap();
+
+    // With the restored receipt the signatures and trust policy pass again.
+    let restored = parse_json(&run_verify(
+        &receipt_path,
+        &["--trusted-signers", policy_arg.as_str(), "--json"],
+    ));
+    assert_eq!(restored["signature"]["status"], "trusted");
+    assert_eq!(
+        restored["signature"]["trusted_signers"],
+        json!(["release-publisher"])
+    );
+
     let _ = std::fs::remove_dir_all(root);
 }
