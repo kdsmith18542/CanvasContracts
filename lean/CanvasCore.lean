@@ -5,3 +5,4 @@ import CanvasCore.Checker
 import CanvasCore.Differential
 import CanvasCore.Examples
 import CanvasCore.Proofs
+import CanvasCore.Conservation

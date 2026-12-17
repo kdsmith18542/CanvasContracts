@@ -22,6 +22,11 @@ Phase 2 milestone 1 ("Lean spec and reference interpreter"):
   and the granted capability, `AssetBurn` returns `unit`, and `evalOperand`,
   `execSend` and `execSends` never change storage, typestate, events,
   capabilities or the contract (message evaluation cannot write state).
+- `CanvasCore/Conservation.lean` — asset-conservation proof foundations:
+  per-asset storage/live-linear/outgoing-send totals, minted/burned ledgers,
+  storage-map put/take delta lemmas, linear-value consumption/removal lemmas,
+  and an executable `HandlerAssetClean` static check for tracked linear asset
+  flows (send arguments included).
 - `CanvasCore/Examples.lean` — the design document's `Token` and `Escrow`
   contracts as CoreIR values; `#guard` checks run the scenarios at compile
   time (mint/transfer conservation, insufficient balance, role checks, actor

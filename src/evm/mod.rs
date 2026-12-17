@@ -987,6 +987,12 @@ fn emit_handler(
     }
     for send in &handler.sends {
         if send.route == "native" {
+            if !send.args.is_empty() {
+                return reject(format!(
+                    "handler `{}` sends arguments with a native payment; the `native` route pays a wallet, not a contract handler",
+                    handler.name
+                ));
+            }
             let Some(transfer) = &send.value else {
                 return reject(format!(
                     "handler `{}` sends a value-less native message; EVM native sends require a `Native` asset amount",
@@ -1040,10 +1046,26 @@ fn emit_handler(
                     recipient_ty.base()
                 ));
             }
-            body.push_str(&format!(
-                "        _canvasCallRoute({recipient_code}, bytes4(keccak256({})));\n",
-                sol_string_literal(&format!("{}()", send.route))
-            ));
+            if send.args.is_empty() {
+                body.push_str(&format!(
+                    "        _canvasCallRoute({recipient_code}, bytes4(keccak256({})));\n",
+                    sol_string_literal(&format!("{}()", send.route))
+                ));
+            } else {
+                let mut argument_codes = Vec::with_capacity(send.args.len());
+                let mut argument_types = Vec::with_capacity(send.args.len());
+                for argument in &send.args {
+                    let (argument_code, argument_ty) = ctx.operand(argument)?;
+                    argument_codes.push(argument_code);
+                    argument_types.push(argument_ty.base().to_string());
+                }
+                let signature = format!("{}({})", send.route, argument_types.join(","));
+                body.push_str(&format!(
+                    "        _canvasCallRouteWithArgs({recipient_code}, abi.encodeWithSelector(bytes4(keccak256({})), {}));\n",
+                    sol_string_literal(&signature),
+                    argument_codes.join(", ")
+                ));
+            }
         }
     }
     let payable = if payable_contract { " payable" } else { "" };
@@ -1195,6 +1217,12 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
         .handlers
         .iter()
         .any(|handler| handler.sends.iter().any(|send| send.route != "native"));
+    let uses_route_call_args = contract.handlers.iter().any(|handler| {
+        handler
+            .sends
+            .iter()
+            .any(|send| send.route != "native" && !send.args.is_empty())
+    });
     for handler in &contract.handlers {
         functions.push_str(&emit_handler(
             &mut generator,
@@ -1275,6 +1303,11 @@ pub fn compile_core_to_solidity(contract: &CoreContract) -> CanvasResult<EvmComp
     if uses_route_calls {
         source.push_str(
             "\n    function _canvasCallRoute(address recipient, bytes4 selector) internal {\n        (bool ok, ) = recipient.call(abi.encodePacked(selector));\n        require(ok, \"call failed\");\n    }\n",
+        );
+    }
+    if uses_route_call_args {
+        source.push_str(
+            "\n    function _canvasCallRouteWithArgs(address recipient, bytes memory callData) internal {\n        (bool ok, ) = recipient.call(callData);\n        require(ok, \"call failed\");\n    }\n",
         );
     }
     source.push_str(

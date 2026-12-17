@@ -2858,3 +2858,82 @@ fn typestate_guards_transitions_and_set_state_match_evm() {
     assert_eq!(interpreter.state(), Some("Closed"));
     assert_eq!(evm["storage"][0]["value"], "1");
 }
+
+#[test]
+fn ccl_route_call_arguments_are_abi_encoded_and_match_coreir() {
+    const CALLER_CCL: &str = r#"
+contract ArgCaller {
+  handler relay(target: Address, amount: u128, who: Address, flag: bool, label: text, data: bytes)
+    by anyone
+    uses send(deliver)
+  {
+    send deliver(amount, who, flag, label, data) to target
+  }
+}
+"#;
+    const TARGET_SOURCE: &str = r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+contract ArgTarget {
+    event Received(uint128 amount, address who, bool flag, string label, bytes data);
+
+    function deliver(uint128 amount, address who, bool flag, string memory label, bytes memory data) external {
+        emit Received(amount, who, flag, label, data);
+    }
+}
+"#;
+    let contract = parse_contract(CALLER_CCL).expect("caller CCL must parse");
+    let core = contract.to_core().expect("caller CCL must lower");
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(compiled.source.contains(
+        "abi.encodeWithSelector(bytes4(keccak256(\"deliver(uint128,address,bool,string,bytes)\")), p1, p2, p3, p4, p5)"
+    ));
+    let calls = json!([
+        {
+            "name": "relay",
+            "args": ["$aux", "42", ALICE, "true", "hello", "0x0a0b"],
+            "caller": DEPLOYER
+        },
+    ]);
+    let request = json!({
+        "source": compiled.source,
+        "deployCaller": DEPLOYER,
+        "calls": calls,
+        "storageReads": [],
+        "auxSource": TARGET_SOURCE,
+    });
+    let Some(evm) = run_evm_request(&request) else {
+        return;
+    };
+    assert_eq!(evm["calls"][0]["ok"], true, "relay call: {evm}");
+    let logs = evm["calls"][0]["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 1, "logs: {logs:?}");
+    assert_eq!(logs[0]["name"], "Received");
+    assert_eq!(logs[0]["values"][0], "42");
+    assert_eq!(
+        logs[0]["values"][1].as_str().unwrap().to_lowercase(),
+        ALICE.to_lowercase()
+    );
+    assert_eq!(logs[0]["values"][2], true);
+    assert_eq!(logs[0]["values"][3], "hello");
+    assert_eq!(logs[0]["values"][4], "0x0a0b");
+
+    let mut interpreter = Interpreter::new(core);
+    let outcome = interpreter
+        .call(
+            "relay",
+            &[
+                Value::Text("0xtarget".to_string()),
+                Value::UInt(42),
+                Value::Text(ALICE.to_string()),
+                Value::Bool(true),
+                Value::Text("hello".to_string()),
+                Value::Bytes(vec![0x0a, 0x0b]),
+            ],
+            &Caller::anyone().with_address(DEPLOYER),
+        )
+        .expect("coreir relay must succeed");
+    assert_eq!(outcome.sends[0].args.len(), 5);
+    assert_eq!(outcome.sends[0].args[0], Value::UInt(42));
+}

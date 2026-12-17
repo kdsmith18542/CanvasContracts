@@ -812,6 +812,32 @@ fn verify_contract() -> CoreContract {
     })
 }
 
+fn send_args_contract() -> CoreContract {
+    CoreContract::new("SendArgs").with_handler(Handler {
+        name: "relay".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Send("deliver".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![param("target", addr_ty()), param("amount", uint_ty())],
+        body: vec![bind(
+            0,
+            false,
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Add,
+                left: param_op(1),
+                right: lit(Literal::UInt(1)),
+            },
+        )],
+        sends: vec![SendMessage {
+            args: vec![param_op(1), var(0)],
+            route: "deliver".to_string(),
+            recipient: param_op(0),
+            value: None,
+        }],
+    })
+}
+
 #[test]
 fn valid_contracts_pass_the_lean_checker() {
     let Some(cli) = require_cli("valid_contracts_pass_the_lean_checker") else {
@@ -826,6 +852,26 @@ fn valid_contracts_pass_the_lean_checker() {
     expect_valid(&cli, "Events", &events_contract());
     expect_valid(&cli, "Hashing", &hash_contract());
     expect_valid(&cli, "Signature", &verify_contract());
+    expect_valid(&cli, "SendArgs", &send_args_contract());
+}
+
+#[test]
+fn send_arguments_are_checked_for_bound_values() {
+    let Some(cli) = require_cli("send_arguments_are_checked_for_bound_values") else {
+        return;
+    };
+    let mut bad_send_args = send_args_contract();
+    bad_send_args.handlers[0].sends[0].args = vec![param_op(1), var(9)];
+    expect_violation(
+        &cli,
+        "send_args_missing_operand",
+        &bad_send_args,
+        ExpectedViolation {
+            code: "missing_value",
+            handler: Some("relay"),
+            detail_contains: "9",
+        },
+    );
 }
 
 #[test]

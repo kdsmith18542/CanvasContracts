@@ -144,9 +144,8 @@ theorem evalExpr_assetBurn_returns_unit (frame : Frame) (asset cap : String)
           simp [hres, bind, Except.bind] at h
           cases v with
           | uint _ =>
-              change Except.ok (Value.unit, f) = Except.ok (value, frame') at h
-              cases h
-              rfl
+              simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+              exact h.1.symm
           | unit => simp at h
           | bool _ => simp at h
           | int _ => simp at h
@@ -182,6 +181,42 @@ theorem evalOperand_preserves_world (frame : Frame) (operand : Operand)
         · cases h; simp
         · cases h
 
+theorem evalOperands_preserves_world (frame : Frame) (operands : List Operand)
+    (values : List Value) (frame' : Frame)
+    (h : evalOperands frame operands = .ok (values, frame')) :
+    frame'.contract = frame.contract ∧
+    frame'.capabilities = frame.capabilities ∧
+    frame'.storage = frame.storage ∧
+    frame'.state = frame.state ∧
+    frame'.events = frame.events ∧
+    frame'.sends = frame.sends := by
+  revert frame values frame'
+  induction operands with
+  | nil =>
+      intro frame values frame' h
+      simp [evalOperands] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | cons operand rest ih =>
+      intro frame values frame' h
+      simp only [evalOperands, bind, Except.bind] at h
+      cases ho : evalOperand frame operand with
+      | error e => simp [ho] at h
+      | ok pair =>
+          rcases pair with ⟨value, frame1⟩
+          simp only [ho] at h
+          have p1 := evalOperand_preserves_world frame operand value frame1 ho
+          cases hrest : evalOperands frame1 rest with
+          | error e => simp [hrest] at h
+          | ok restPair =>
+              rcases restPair with ⟨restValues, frame2⟩
+              simp only [hrest] at h
+              have p2 := ih frame1 restValues frame2 hrest
+              cases h
+              simp [p2.1, p1.1, p2.2.1, p1.2.1, p2.2.2.1, p1.2.2.1,
+                p2.2.2.2.1, p1.2.2.2.1, p2.2.2.2.2.1, p1.2.2.2.2.1,
+                p2.2.2.2.2.2, p1.2.2.2.2.2]
+
 theorem execSend_preserves_world (frame : Frame) (send : SendMessage)
     (frame' : Frame) (h : execSend frame send = .ok frame') :
     frame'.contract = frame.contract ∧
@@ -195,25 +230,41 @@ theorem execSend_preserves_world (frame : Frame) (send : SendMessage)
   | ok pair =>
       rcases pair with ⟨recipient, frame1⟩
       have p1 := evalOperand_preserves_world frame send.recipient recipient frame1 hrecip
-      simp [hrecip, bind, Except.bind] at h
+      simp only [hrecip, bind, Except.bind] at h
       cases hsvalue : send.value with
       | none =>
-          simp [hsvalue] at h
-          cases h
-          simp [p1.1, p1.2.1, p1.2.2.1, p1.2.2.2.1, p1.2.2.2.2.1]
+          simp only [hsvalue, pure, Except.pure] at h
+          cases hargs : evalOperands frame1 send.args with
+          | error e => simp [hargs] at h
+          | ok apair =>
+              rcases apair with ⟨argsValues, frame2⟩
+              simp only [hargs] at h
+              have p2 := evalOperands_preserves_world frame1 send.args argsValues frame2 hargs
+              cases h
+              simp [p2.1, p1.1, p2.2.1, p1.2.1, p2.2.2.1, p1.2.2.1,
+                    p2.2.2.2.1, p1.2.2.2.1, p2.2.2.2.2.1, p1.2.2.2.2.1]
       | some transfer =>
-          simp [hsvalue] at h
+          simp only [hsvalue] at h
           cases hval : evalOperand frame1 transfer.amount with
           | error e => simp [hval] at h
           | ok vpair =>
               rcases vpair with ⟨amountValue, frame2⟩
               have p2 := evalOperand_preserves_world frame1 transfer.amount amountValue frame2 hval
-              simp [hval] at h
+              simp only [hval] at h
               cases amountValue with
               | uint amount =>
-                  cases h
-                  simp [p2.1, p1.1, p2.2.1, p1.2.1, p2.2.2.1, p1.2.2.1,
-                        p2.2.2.2.1, p1.2.2.2.1, p2.2.2.2.2.1, p1.2.2.2.2.1]
+                  simp only [pure, Except.pure] at h
+                  cases hargs : evalOperands frame2 send.args with
+                  | error e => simp [hargs] at h
+                  | ok apair =>
+                      rcases apair with ⟨argsValues, frame3⟩
+                      simp only [hargs] at h
+                      have p3 := evalOperands_preserves_world frame2 send.args argsValues frame3 hargs
+                      cases h
+                      simp [p3.1, p2.1, p1.1, p3.2.1, p2.2.1, p1.2.1,
+                        p3.2.2.1, p2.2.2.1, p1.2.2.1,
+                        p3.2.2.2.1, p2.2.2.2.1, p1.2.2.2.1,
+                        p3.2.2.2.2.1, p2.2.2.2.2.1, p1.2.2.2.2.1]
               | unit => simp at h
               | bool _ => simp at h
               | int _ => simp at h
@@ -298,7 +349,7 @@ theorem evalExpr_assetMint_result (frame : Frame) (asset cap : String) (amount :
     (hcap : frame.capabilities.contains cap = true)
     (h : evalExpr frame (.assetMint asset cap amount) = .ok (value, frame')) :
     ∃ n frame1, evalOperand frame amount = .ok (.uint n, frame1) ∧
-      value = .uint n ∧ frame' = frame1 := by
+      value = .uint n ∧ frame' = { frame1 with minted := frame1.minted ++ [(asset, n)] } := by
   have hcapMem : cap ∈ frame.capabilities := List.contains_iff_mem.mp hcap
   unfold evalExpr at h
   simp [hdecl, hcapMem] at h
@@ -309,9 +360,7 @@ theorem evalExpr_assetMint_result (frame : Frame) (asset cap : String) (amount :
       simp [hval, bind, Except.bind] at h
       cases amountValue with
       | uint n =>
-          dsimp at h
-          change Except.ok (Value.uint n, frame1) = Except.ok (value, frame') at h
-          simp only [Except.ok.injEq, Prod.mk.injEq] at h
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
           exact ⟨n, frame1, rfl, h.1.symm, h.2.symm⟩
       | unit => simp at h
       | bool _ => simp at h
@@ -599,29 +648,44 @@ theorem execSend_appends_sends (frame : Frame) (send : SendMessage) (frame' : Fr
   | error e => simp [hrec, bind, Except.bind] at h
   | ok pair =>
       rcases pair with ⟨recipient, frame1⟩
-      simp [hrec, bind, Except.bind] at h
+      simp only [hrec, bind, Except.bind] at h
       have p1 := evalOperand_preserves_world frame send.recipient recipient frame1 hrec
       cases hsvalue : send.value with
       | none =>
-          simp [hsvalue] at h
-          cases h
-          exact ⟨[{ route := send.route, recipient := recipient, asset := none, amount := none }],
-            by simp [p1.2.2.2.2.2]⟩
+          simp only [hsvalue, pure, Except.pure] at h
+          cases hargs : evalOperands frame1 send.args with
+          | error e => simp [hargs] at h
+          | ok apair =>
+              rcases apair with ⟨argsValues, frame2⟩
+              simp only [hargs] at h
+              have p2 := evalOperands_preserves_world frame1 send.args argsValues frame2 hargs
+              cases h
+              exact ⟨[{ route := send.route, recipient := recipient, asset := none,
+                        amount := none, args := argsValues }],
+                by simp [p2.2.2.2.2.2, p1.2.2.2.2.2]⟩
       | some transfer =>
-          simp [hsvalue] at h
+          simp only [hsvalue] at h
           cases hamount : evalOperand frame1 transfer.amount with
           | error e => simp [hamount] at h
           | ok apair =>
               rcases apair with ⟨amountValue, frame2⟩
-              simp [hamount] at h
+              simp only [hamount] at h
               cases amountValue with
               | uint amount =>
-                  simp at h
-                  cases h
-                  have p2 := evalOperand_preserves_world frame1 transfer.amount
-                    (.uint amount) frame2 hamount
-                  refine ⟨[{ route := send.route, recipient := recipient, asset := some transfer.asset, amount := some amount }], ?_⟩
-                  simp [p2.2.2.2.2.2, p1.2.2.2.2.2]
+                  simp only [pure, Except.pure] at h
+                  cases hargs : evalOperands frame2 send.args with
+                  | error e => simp [hargs] at h
+                  | ok apair2 =>
+                      rcases apair2 with ⟨argsValues, frame3⟩
+                      simp only [hargs] at h
+                      have p2 := evalOperand_preserves_world frame1 transfer.amount
+                        (.uint amount) frame2 hamount
+                      have p3 := evalOperands_preserves_world frame2 send.args argsValues frame3 hargs
+                      cases h
+                      refine ⟨[{ route := send.route, recipient := recipient,
+                                 asset := some transfer.asset, amount := some amount,
+                                 args := argsValues }], ?_⟩
+                      simp [p3.2.2.2.2.2, p2.2.2.2.2.2, p1.2.2.2.2.2]
               | unit => simp at h
               | bool _ => simp at h
               | int _ => simp at h
@@ -950,7 +1014,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
           simp only [hm, bind, Except.bind] at h
           cases mv with
           | bytes raw =>
-              simp only [pure, Except.pure, bind, Except.bind] at h
+              simp only [pure, Except.pure] at h
               cases hs : evalOperand f1 signature with
               | error e => simp [hs, bind, Except.bind] at h
               | ok spair =>
@@ -958,7 +1022,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
                   simp only [hs, bind, Except.bind] at h
                   cases sv with
                   | bytes raw2 =>
-                      simp only [pure, Except.pure, bind, Except.bind] at h
+                      simp only [pure, Except.pure] at h
                       cases hp : evalOperand f2 publicKey with
                       | error e => simp [hp, bind, Except.bind] at h
                       | ok ppair =>
@@ -982,7 +1046,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
                   | int _ => simp at h
                   | text _ => simp at h
           | text text =>
-              simp only [pure, Except.pure, bind, Except.bind] at h
+              simp only [pure, Except.pure] at h
               cases hs : evalOperand f1 signature with
               | error e => simp [hs, bind, Except.bind] at h
               | ok spair =>
@@ -990,7 +1054,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
                   simp only [hs, bind, Except.bind] at h
                   cases sv with
                   | bytes raw2 =>
-                      simp only [pure, Except.pure, bind, Except.bind] at h
+                      simp only [pure, Except.pure] at h
                       cases hp : evalOperand f2 publicKey with
                       | error e => simp [hp, bind, Except.bind] at h
                       | ok ppair =>
@@ -1126,9 +1190,7 @@ theorem evalExpr_preserves_world_fields (frame : Frame) (expr : ExprKind)
               simp [hv, bind, Except.bind] at h
               cases vv with
               | uint n =>
-                  dsimp at h
-                  change Except.ok (Value.unit, f1) = Except.ok (value, frame') at h
-                  simp only [Except.ok.injEq, Prod.mk.injEq, bind, Except.bind] at h
+                  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
                   rw [← h.2]
                   exact evalOperand_preserves_world_fields frame burnValue (.uint n) f1 hv
               | unit => simp at h
@@ -1562,22 +1624,42 @@ theorem checkStmts_preserves_violations (stmts : List Stmt) (state : HandlerChec
 theorem checkSend_preserves_violations (state : HandlerCheck) (send : SendMessage)
     (v : Violation) (hv : v ∈ state.violations) :
     v ∈ (checkSend state send).violations := by
-  cases hval : send.value with
-  | none =>
-      simp only [checkSend, hval]
-      cases hs : usesSend state.handler send.route <;>
-        simp [hs, useOperand_preserves_violations, mem_addViolation, hv]
-  | some transfer =>
-      simp only [checkSend, hval]
-      apply useOperand_preserves_violations
-      cases hs : usesSend state.handler send.route <;>
+  have hstate1 : v ∈ (if usesSend state.handler send.route then state
+      else addViolation state (.missingEffect state.handler.name s!"send({send.route})")).violations := by
+    cases hs : usesSend state.handler send.route <;>
+      simp [hs, mem_addViolation, hv]
+  have hstate2 : v ∈ (useOperand
+      (if usesSend state.handler send.route then state
+      else addViolation state (.missingEffect state.handler.name s!"send({send.route})"))
+      send.recipient).violations :=
+    useOperand_preserves_violations _ _ _ hstate1
+  have hstate3 : v ∈ (match send.value with
+      | none => useOperand
+          (if usesSend state.handler send.route then state
+          else addViolation state (.missingEffect state.handler.name s!"send({send.route})"))
+          send.recipient
+      | some transfer =>
+          useOperand
+            (if isDeclaredAsset state.contract transfer.asset then
+              useOperand
+                (if usesSend state.handler send.route then state
+                else addViolation state (.missingEffect state.handler.name s!"send({send.route})"))
+                send.recipient
+            else
+              addViolation
+                (useOperand
+                  (if usesSend state.handler send.route then state
+                  else addViolation state (.missingEffect state.handler.name s!"send({send.route})"))
+                  send.recipient)
+                (.undeclaredAsset state.handler.name transfer.asset))
+            transfer.amount).violations := by
+    cases hval : send.value with
+    | none => simpa [hval] using hstate2
+    | some transfer =>
         cases ha : isDeclaredAsset state.contract transfer.asset <;>
-          first
-          | (simp [hs, ha, useOperand_preserves_violations, mem_addViolation, hv]; done)
-          | (apply mem_addViolation
-             apply useOperand_preserves_violations
-             apply mem_addViolation
-             exact hv)
+          simp [hval, ha, useOperand_preserves_violations, mem_addViolation, hstate2]
+  unfold checkSend
+  exact foldl_useOperand_preserves_violations send.args _ _ hstate3
 
 theorem foldl_checkStmt_preserves_violations (stmts : List Stmt) (state : HandlerCheck)
     (v : Violation) (hv : v ∈ state.violations) :
@@ -1870,13 +1952,13 @@ theorem foldl_checkStmt_handler (stmts : List Stmt) (state : HandlerCheck) :
 theorem checkSend_contract (state : HandlerCheck) (send : SendMessage) :
     (checkSend state send).contract = state.contract := by
   unfold checkSend
+  rw [foldl_useOperand_contract]
   cases hval : send.value with
   | none =>
-      simp only [hval, useOperand_contract]
+      simp only [useOperand_contract]
       split <;> simp [addViolation_contract]
   | some transfer =>
-      simp only [hval]
-      rw [useOperand_contract]
+      simp only [useOperand_contract]
       split
       · split <;> simp [useOperand_contract, addViolation_contract]
       · split <;> simp [useOperand_contract, addViolation_contract]
@@ -1884,13 +1966,13 @@ theorem checkSend_contract (state : HandlerCheck) (send : SendMessage) :
 theorem checkSend_handler (state : HandlerCheck) (send : SendMessage) :
     (checkSend state send).handler = state.handler := by
   unfold checkSend
+  rw [foldl_useOperand_handler]
   cases hval : send.value with
   | none =>
-      simp only [hval, useOperand_handler]
+      simp only [useOperand_handler]
       split <;> simp [addViolation_handler]
   | some transfer =>
-      simp only [hval]
-      rw [useOperand_handler]
+      simp only [useOperand_handler]
       split
       · split <;> simp [useOperand_handler, addViolation_handler]
       · split <;> simp [useOperand_handler, addViolation_handler]
@@ -1915,31 +1997,96 @@ theorem checkSend_missing_effect (state : HandlerCheck) (send : SendMessage)
     (huse : usesSend state.handler send.route = false) :
     Violation.missingEffect state.handler.name s!"send({send.route})" ∈
       (checkSend state send).violations := by
+  have hadded : Violation.missingEffect state.handler.name s!"send({send.route})" ∈
+      (if usesSend state.handler send.route then state
+        else addViolation state
+          (.missingEffect state.handler.name s!"send({send.route})")).violations := by
+    simp [huse, addViolation]
+  have hrec := useOperand_preserves_violations _ send.recipient _ hadded
+  have hval : Violation.missingEffect state.handler.name s!"send({send.route})" ∈
+      (match send.value with
+        | none => useOperand
+            (if usesSend state.handler send.route then state
+            else addViolation state
+              (.missingEffect state.handler.name s!"send({send.route})"))
+            send.recipient
+        | some transfer =>
+            useOperand
+              (if isDeclaredAsset state.contract transfer.asset then
+                useOperand
+                  (if usesSend state.handler send.route then state
+                  else addViolation state
+                    (.missingEffect state.handler.name s!"send({send.route})"))
+                  send.recipient
+              else
+                addViolation
+                  (useOperand
+                    (if usesSend state.handler send.route then state
+                    else addViolation state
+                      (.missingEffect state.handler.name s!"send({send.route})"))
+                    send.recipient)
+                  (.undeclaredAsset state.handler.name transfer.asset))
+              transfer.amount).violations := by
+    cases hv : send.value with
+    | none => simpa [hv] using hrec
+    | some transfer =>
+        cases ha : isDeclaredAsset state.contract transfer.asset <;>
+          simp [hv, ha, useOperand_preserves_violations, mem_addViolation, hrec]
   unfold checkSend
-  cases hval : send.value with
-  | none =>
-      simp only [hval, huse, Bool.not_false, ite_true]
-      apply useOperand_preserves_violations
-      simp [addViolation]
-  | some transfer =>
-      simp only [hval, huse, Bool.not_false, ite_true]
-      apply useOperand_preserves_violations
-      split
-      · apply useOperand_preserves_violations
-        simp [addViolation]
-      · apply mem_addViolation
-        apply useOperand_preserves_violations
-        simp [addViolation]
+  exact foldl_useOperand_preserves_violations send.args _ _ hval
 
 theorem checkSend_undeclared_asset (state : HandlerCheck) (send : SendMessage)
     (transfer : AssetTransfer) (hval : send.value = some transfer)
     (hdecl : isDeclaredAsset state.contract transfer.asset = false) :
     Violation.undeclaredAsset state.handler.name transfer.asset ∈
       (checkSend state send).violations := by
+  have huse : Violation.undeclaredAsset state.handler.name transfer.asset ∈
+      (useOperand
+        (if isDeclaredAsset state.contract transfer.asset then
+          useOperand
+            (if usesSend state.handler send.route then state
+            else addViolation state
+              (.missingEffect state.handler.name s!"send({send.route})"))
+            send.recipient
+        else
+          addViolation
+            (useOperand
+              (if usesSend state.handler send.route then state
+              else addViolation state
+                (.missingEffect state.handler.name s!"send({send.route})"))
+              send.recipient)
+            (.undeclaredAsset state.handler.name transfer.asset))
+        transfer.amount).violations := by
+    simp only [hdecl, Bool.false_eq_true, ite_false]
+    cases hs : usesSend state.handler send.route <;>
+      (apply useOperand_preserves_violations; simp [hs, addViolation])
+  have hval' : Violation.undeclaredAsset state.handler.name transfer.asset ∈
+      (match send.value with
+        | none => useOperand
+            (if usesSend state.handler send.route then state
+            else addViolation state
+              (.missingEffect state.handler.name s!"send({send.route})"))
+            send.recipient
+        | some transfer =>
+            useOperand
+              (if isDeclaredAsset state.contract transfer.asset then
+                useOperand
+                  (if usesSend state.handler send.route then state
+                  else addViolation state
+                    (.missingEffect state.handler.name s!"send({send.route})"))
+                  send.recipient
+              else
+                addViolation
+                  (useOperand
+                    (if usesSend state.handler send.route then state
+                    else addViolation state
+                      (.missingEffect state.handler.name s!"send({send.route})"))
+                    send.recipient)
+                  (.undeclaredAsset state.handler.name transfer.asset))
+              transfer.amount).violations := by
+    simpa [hval] using huse
   unfold checkSend
-  simp only [hval, hdecl]
-  apply useOperand_preserves_violations
-  simp [addViolation]
+  exact foldl_useOperand_preserves_violations send.args _ _ hval'
 
 theorem foldl_checkSend_missing_effect (sends : List SendMessage) (state : HandlerCheck)
     (send : SendMessage) (hmem : send ∈ sends)

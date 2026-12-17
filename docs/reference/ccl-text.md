@@ -166,6 +166,11 @@ contract <Name> {
     though several `send`s may follow each other;
   - `send <route> to <recipient>` — queues a value-less outgoing message
     (`value = None`, for example a contract call);
+  - `send <route>(<arg>, ...) to <recipient>` — passes typed call arguments
+    (`SendMessage.args`), lowered/evaluated in order after the recipient and
+    value and encoded as the callee handler parameters. The canonical printer
+    emits parentheses only when arguments are present; `send <route> to
+    <recipient>(<arg>, ...)` is accepted as an equivalent input form;
   - `send <route> to <recipient> asset <Asset>(<amount>)` — queues an outgoing
     message transferring an explicit `u128` amount of a declared asset;
     `<amount>` may be any non-linear `u128` expression;

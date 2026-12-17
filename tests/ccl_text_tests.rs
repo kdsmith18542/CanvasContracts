@@ -4307,3 +4307,116 @@ contract Verifier {
         "{bad_arity}"
     );
 }
+
+#[test]
+fn send_arguments_parse_print_lower_roundtrip_and_execute() {
+    const SEND_ARGS_CCL: &str = r#"
+contract SendArgs {
+  handler relay(target: Address, amount: u128, flag: bool, label: text)
+    by anyone
+    uses send(deliver)
+  {
+    let next = amount + 1
+    send deliver(amount, flag, label, sender, next, b"0a0b") to target
+  }
+
+  handler alternate(target: Address, amount: u128)
+    by anyone
+    uses send(deliver)
+  {
+    send deliver to target(amount)
+  }
+}
+"#;
+    let contract = parse_contract(SEND_ARGS_CCL).expect("send args CCL must parse");
+    let canonical = contract.canonical_text();
+    assert!(
+        canonical
+            .contains("    send deliver(amount, flag, label, sender, next, b\"0a0b\") to target\n"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("    send deliver(amount) to target\n"),
+        "{canonical}"
+    );
+    assert_eq!(parse_contract(&canonical).unwrap(), contract);
+
+    let mut core = contract.to_core().expect("send args CCL must lower");
+    let relay = core.handler("relay").unwrap();
+    let send = &relay.sends[0];
+    assert_eq!(send.route, "deliver");
+    assert_eq!(send.recipient, param_op(0));
+    assert_eq!(send.args.len(), 6);
+    assert_eq!(send.args[0], param_op(1));
+    assert_eq!(send.args[1], param_op(2));
+    assert_eq!(send.args[2], param_op(3));
+    assert!(matches!(send.args[3], Operand::Var(_)));
+    assert!(matches!(send.args[4], Operand::Var(_)));
+    assert_eq!(send.args[5], Operand::Lit(Literal::Bytes(vec![0x0a, 0x0b])));
+    let alternate = core.handler("alternate").unwrap();
+    assert_eq!(alternate.sends[0].args, vec![param_op(1)]);
+
+    let printed = core_to_text(&core).expect("send args core must print");
+    assert!(
+        printed.contains("    let v0 = amount + 1\n")
+            && printed.contains("    let v1 = sender\n")
+            && printed
+                .contains("    send deliver(amount, flag, label, v1, v0, b\"0a0b\") to target\n"),
+        "{printed}"
+    );
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+    assert_lean_accepts("SendArgs", &core);
+
+    let address = Value::Text("0xtarget".to_string());
+    let caller = Caller::anyone().with_address("0xcaller");
+    let outcome = Interpreter::new(core.clone())
+        .call(
+            "relay",
+            &[
+                address.clone(),
+                Value::UInt(5),
+                Value::Bool(true),
+                Value::Text("note".to_string()),
+            ],
+            &caller,
+        )
+        .expect("relay must succeed");
+    assert_eq!(outcome.sends.len(), 1);
+    assert_eq!(outcome.sends[0].route, "deliver");
+    assert_eq!(outcome.sends[0].recipient, address);
+    assert_eq!(
+        outcome.sends[0].args,
+        vec![
+            Value::UInt(5),
+            Value::Bool(true),
+            Value::Text("note".to_string()),
+            Value::Text("0xcaller".to_string()),
+            Value::UInt(6),
+            Value::Bytes(vec![0x0a, 0x0b]),
+        ]
+    );
+
+    let duplicate = SEND_ARGS_CCL.replace(
+        "send deliver(amount, flag, label, sender, next, b\"0a0b\") to target",
+        "send deliver(amount) to target(amount)",
+    );
+    let error = parse_contract(&duplicate).unwrap_err().to_string();
+    assert!(error.contains("not both"), "{error}");
+
+    // The CoreIR -> CCL path also preserves arguments on existing sends.
+    core.handlers
+        .iter_mut()
+        .find(|handler| handler.name == "relay")
+        .unwrap()
+        .sends[0]
+        .args = vec![
+        Operand::Lit(Literal::UInt(7)),
+        Operand::Lit(Literal::Text("ok".to_string())),
+    ];
+    let printed = core_to_text(&core).expect("argument send must print");
+    assert!(
+        printed.contains("    send deliver(7, \"ok\") to target\n"),
+        "{printed}"
+    );
+    assert_eq!(parse_contract(&printed).unwrap().to_core().unwrap(), core);
+}

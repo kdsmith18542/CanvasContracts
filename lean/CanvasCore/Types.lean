@@ -146,6 +146,7 @@ structure SendMessage where
   route : String
   recipient : Operand
   value : Option AssetTransfer := none
+  args : List Operand := []
   deriving Repr, DecidableEq
 
 structure Handler where

@@ -124,6 +124,8 @@ pub enum Stmt {
     },
     Send {
         route: String,
+        /// Typed call arguments passed to the callee handler, in parameter order.
+        args: Vec<Expr>,
         recipient: Expr,
         value: SendValue,
     },

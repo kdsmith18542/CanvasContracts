@@ -856,6 +856,7 @@ impl LowerCtx<'_> {
             }
             Stmt::Send {
                 route,
+                args,
                 recipient,
                 value,
             } => {
@@ -869,15 +870,8 @@ impl LowerCtx<'_> {
                 self.seen_send = true;
                 let recipient_operand = self.lower_expr(recipient)?;
                 self.consume(&recipient_operand)?;
-                match value {
-                    SendValue::NoValue => {
-                        self.sends.push(SendMessage {
-                            args: vec![],
-                            route: route.clone(),
-                            recipient: recipient_operand,
-                            value: None,
-                        });
-                    }
+                let value = match value {
+                    SendValue::NoValue => None,
                     SendValue::Linear(expr) => {
                         let value_operand = self.lower_expr(expr)?;
                         let Operand::Var(id) = &value_operand else {
@@ -900,15 +894,10 @@ impl LowerCtx<'_> {
                             ));
                         };
                         self.linear_consumed.insert(id, entry.name);
-                        self.sends.push(SendMessage {
-                            args: vec![],
-                            route: route.clone(),
-                            recipient: recipient_operand,
-                            value: Some(AssetTransfer {
-                                asset: entry.asset,
-                                amount: Operand::Var(id),
-                            }),
-                        });
+                        Some(AssetTransfer {
+                            asset: entry.asset,
+                            amount: Operand::Var(id),
+                        })
                     }
                     SendValue::Asset { asset, amount } => {
                         if !self.is_asset(asset) {
@@ -919,17 +908,24 @@ impl LowerCtx<'_> {
                         }
                         let amount_operand = self.lower_expr(amount)?;
                         self.consume(&amount_operand)?;
-                        self.sends.push(SendMessage {
-                            args: vec![],
-                            route: route.clone(),
-                            recipient: recipient_operand,
-                            value: Some(AssetTransfer {
-                                asset: asset.clone(),
-                                amount: amount_operand,
-                            }),
-                        });
+                        Some(AssetTransfer {
+                            asset: asset.clone(),
+                            amount: amount_operand,
+                        })
                     }
+                };
+                let mut send_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    let operand = self.lower_expr(arg)?;
+                    self.consume(&operand)?;
+                    send_args.push(operand);
                 }
+                self.sends.push(SendMessage {
+                    args: send_args,
+                    route: route.clone(),
+                    recipient: recipient_operand,
+                    value,
+                });
                 Ok(())
             }
         }

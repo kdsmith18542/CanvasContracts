@@ -99,6 +99,7 @@ structure OutgoingMessage where
   recipient : Value
   asset : Option String := none
   amount : Option Nat := none
+  args : List Value := []
   deriving Repr, DecidableEq
 
 structure EmittedEvent where
@@ -362,6 +363,25 @@ def defaultStorageValue : CoreType → Option Value
 
 /-! ## Handler execution -/
 
+/-- The asset name of a declared amount map (`Map<K, Asset A>`), if any. -/
+def contractMapAsset? (contract : CoreContract) (map : String) : Option String :=
+  match contract.storage.find? (fun field => field.name == map) with
+  | some field =>
+      match field.ty with
+      | .map _ (.asset asset) _ => some asset
+      | _ => none
+  | none => none
+
+/-- Static asset provenance of a binding expression, used to tag live linear
+values for the asset-conservation proof. -/
+def exprAssetTag (contract : CoreContract) (_handler : Handler) (expr : ExprKind) :
+    Option String :=
+  match expr with
+  | .assetMint asset _ _ => some asset
+  | .assetMerge asset _ _ => some asset
+  | .storageTake map _ _ => contractMapAsset? contract map
+  | _ => none
+
 structure Frame where
   contract : CoreContract
   handler : Handler
@@ -375,6 +395,13 @@ structure Frame where
   state : Option String := none
   sends : List OutgoingMessage := []
   events : List EmittedEvent := []
+  /-- Asset tag of each linear binding (proof bookkeeping; never affects
+  execution results). -/
+  linearAssets : List (Nat × String) := []
+  /-- Assets minted by successful `assetMint` expressions, in order. -/
+  minted : List (String × Nat) := []
+  /-- Assets burned by successful `assetBurn` expressions, in order. -/
+  burned : List (String × Nat) := []
 
 def lookupEnv (env : List (Nat × Value)) (id : Nat) : Option Value :=
   match env.find? (fun entry => entry.1 == id) with
@@ -659,7 +686,8 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       else do
         let (amountValue, frame1) ← evalOperand frame amount
         match amountValue with
-        | .uint value => pure (.uint value, frame1)
+        | .uint value =>
+            pure (.uint value, { frame1 with minted := frame1.minted ++ [(asset, value)] })
         | other => .error (.typeMismatch "uint" other.typeName)
   | .assetMerge asset left right =>
       if !(frame.contract.assets.any (fun declaration => declaration.name == asset)) then
@@ -682,7 +710,8 @@ def evalExpr (frame : Frame) (expr : ExprKind) : Run (Value × Frame) :=
       else do
         let (valueResult, frame1) ← evalOperand frame value
         match valueResult with
-        | .uint _ => pure (.unit, frame1)
+        | .uint amount =>
+            pure (.unit, { frame1 with burned := frame1.burned ++ [(asset, amount)] })
         | other => .error (.typeMismatch "uint" other.typeName)
 
 mutual
@@ -697,7 +726,13 @@ def execStmt (frame : Frame) (stmt : Stmt) : Run Frame :=
         | .ok (value, frame1) =>
             let env' := (result, value) :: frame1.env
             let live' := if linear then result :: frame1.linearLive else frame1.linearLive
-            .ok { frame1 with env := env', linearLive := live' }
+            let tags' :=
+              if linear then
+                match exprAssetTag frame1.contract frame1.handler expr with
+                | some asset => (result, asset) :: frame1.linearAssets
+                | none => frame1.linearAssets
+              else frame1.linearAssets
+            .ok { frame1 with env := env', linearLive := live', linearAssets := tags' }
   | .putStorage map key value => do
       ensureMap frame.contract map
       let (keyValue, frame1) ← evalOperand frame key
@@ -752,18 +787,18 @@ end
 
 def execSend (frame : Frame) (send : SendMessage) : Run Frame := do
   let (recipient, frame1) ← evalOperand frame send.recipient
-  match send.value with
-  | none =>
-      pure { frame1 with sends := frame1.sends ++
-        [{ route := send.route, recipient := recipient, asset := none, amount := none }] }
-  | some transfer => do
-      let (amountValue, frame2) ← evalOperand frame1 transfer.amount
-      match amountValue with
-      | .uint amount =>
-          pure { frame2 with sends := frame2.sends ++
-            [{ route := send.route, recipient := recipient,
-               asset := some transfer.asset, amount := some amount }] }
-      | other => .error (.typeMismatch "uint" other.typeName)
+  let (asset, amount, frame2) ←
+    match send.value with
+    | none => pure ((none : Option String), (none : Option Nat), frame1)
+    | some transfer => do
+        let (amountValue, frame2) ← evalOperand frame1 transfer.amount
+        match amountValue with
+        | .uint amount => pure (some transfer.asset, some amount, frame2)
+        | other => .error (.typeMismatch "uint" other.typeName)
+  let (args, frame3) ← evalOperands frame2 send.args
+  pure { frame3 with sends := frame3.sends ++
+    [{ route := send.route, recipient := recipient, asset := asset, amount := amount,
+       args := args }] }
 
 def execSends (frame : Frame) (sends : List SendMessage) : Run Frame :=
   match sends with

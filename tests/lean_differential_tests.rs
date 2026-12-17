@@ -669,6 +669,53 @@ fn messages_scenario() -> Scenario {
     }
 }
 
+/// Contract exercising typed send arguments: values are evaluated after the
+/// recipient/value and queued as the callee handler parameters.
+fn send_args_scenario() -> Scenario {
+    let contract = CoreContract::new("SendArgs").with_handler(Handler {
+        name: "relay".to_string(),
+        by: CallerSpec::Anyone,
+        uses: vec![Effect::Send("deliver".to_string())],
+        in_state: None,
+        next_state: None,
+        params: vec![
+            param("target", CoreType::Text),
+            param("amount", uint_ty()),
+            param("flag", CoreType::Bool),
+            param("label", CoreType::Text),
+        ],
+        body: vec![bind(
+            0,
+            false,
+            ExprKind::CheckedBinOp {
+                op: BinaryOp::Add,
+                left: param_op(1),
+                right: lit(Literal::UInt(1)),
+            },
+        )],
+        sends: vec![SendMessage {
+            route: "deliver".to_string(),
+            recipient: param_op(0),
+            value: None,
+            args: vec![param_op(1), param_op(2), param_op(3), var(0)],
+        }],
+    });
+    Scenario {
+        contract,
+        initial_balances: vec![],
+        calls: vec![call(
+            "relay",
+            vec![
+                text("0xtarget"),
+                Value::UInt(41),
+                Value::Bool(true),
+                text("note"),
+            ],
+            caller(Some("0xcaller"), &[], &[]),
+        )],
+    }
+}
+
 /// Contract exercising runtime environment reads: `ContractId`, `BlockHeight`
 /// and `Now` (with its `Effect::Now`), environment-dependent branching and
 /// `missing_env` aborts.
@@ -2176,6 +2223,23 @@ fn conditional_scenario_agrees_between_rust_and_lean() {
 #[test]
 fn messages_scenario_agrees_between_rust_and_lean() {
     assert_matches_lean("messages", &messages_scenario());
+}
+
+#[test]
+fn send_args_scenario_agrees_between_rust_and_lean() {
+    let scenario = send_args_scenario();
+    let outcome = run_scenario(&scenario).unwrap();
+    assert!(outcome.results[0].ok);
+    assert_eq!(
+        outcome.results[0].sends[0].args,
+        vec![
+            Value::UInt(41),
+            Value::Bool(true),
+            text("note"),
+            Value::UInt(42),
+        ]
+    );
+    assert_matches_lean("send_args", &scenario);
 }
 
 #[test]

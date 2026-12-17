@@ -46,6 +46,11 @@ def fieldOpt (j : Json) (key : String) : Decode (Option Json) := do
   let v ← field j key
   if v.isNull then pure none else pure (some v)
 
+def fieldOptMissing (j : Json) (key : String) : Decode (Option Json) := do
+  match j.getObjVal? key with
+  | .error _ => pure none
+  | .ok v => if v.isNull then pure none else pure (some v)
+
 def fieldOptStr (j : Json) (key : String) : Decode (Option String) := do
   match ← fieldOpt j key with
   | none => pure none
@@ -320,7 +325,13 @@ def decodeSendMessage (j : Json) : Decode SendMessage := do
         let asset ← fieldStr v "asset"
         let amount ← decodeOperand (← field v "amount")
         pure (some { asset := asset, amount := amount })
-  pure { route := route, recipient := recipient, value := value }
+  let args ←
+    match ← fieldOptMissing j "args" with
+    | none => pure []
+    | some argsJson => do
+        let arr ← argsJson.getArr?
+        arr.toList.mapM (fun item => decodeOperand item)
+  pure { route := route, recipient := recipient, value := value, args := args }
 
 def decodeHandler (j : Json) : Decode Handler := do
   let name ← fieldStr j "name"
@@ -497,7 +508,8 @@ def sendToJson (message : OutgoingMessage) : Json :=
     ("route", toJson message.route),
     ("recipient", valueToJson message.recipient),
     ("asset", optStrJson message.asset),
-    ("amount", optNatStringJson message.amount)
+    ("amount", optNatStringJson message.amount),
+    ("args", toJson (message.args.map valueToJson))
   ]
 
 def eventToJson (event : EmittedEvent) : Json :=

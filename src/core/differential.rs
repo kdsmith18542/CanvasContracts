@@ -133,6 +133,7 @@ pub struct SendJson {
     pub asset: Option<String>,
     #[serde(with = "super::serde_decimal::opt_u128_decimal")]
     pub amount: Option<u128>,
+    pub args: Vec<Value>,
 }
 
 impl From<&OutgoingMessage> for SendJson {
@@ -142,6 +143,7 @@ impl From<&OutgoingMessage> for SendJson {
             recipient: message.recipient.clone(),
             asset: message.asset.clone(),
             amount: message.amount,
+            args: message.args.clone(),
         }
     }
 }

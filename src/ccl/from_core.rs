@@ -771,37 +771,78 @@ impl HandlerConverter<'_> {
                             if binding.asset == transfer.asset && !self.consumed_linear.contains(id)
                             {
                                 self.consume_operand(&Operand::Var(*id), "send value")?;
-                                self.statements.push(Stmt::Send {
-                                    route: send.route.clone(),
-                                    recipient,
-                                    value: SendValue::Linear(Expr::Ident(binding.name)),
-                                });
-                                continue;
+                                SendValue::Linear(Expr::Ident(binding.name))
+                            } else {
+                                ensure_identifier("asset", &transfer.asset)?;
+                                if !self
+                                    .contract
+                                    .assets
+                                    .iter()
+                                    .any(|asset| asset.name == transfer.asset)
+                                {
+                                    return self.error(format!(
+                                        "send declares asset `{}` which is not declared by the contract",
+                                        transfer.asset
+                                    ));
+                                }
+                                let amount = self.operand_expr(&transfer.amount)?;
+                                self.consume_operand(&transfer.amount, "send value")?;
+                                SendValue::Asset {
+                                    asset: transfer.asset.clone(),
+                                    amount,
+                                }
+                            }
+                        } else {
+                            ensure_identifier("asset", &transfer.asset)?;
+                            if !self
+                                .contract
+                                .assets
+                                .iter()
+                                .any(|asset| asset.name == transfer.asset)
+                            {
+                                return self.error(format!(
+                                    "send declares asset `{}` which is not declared by the contract",
+                                    transfer.asset
+                                ));
+                            }
+                            let amount = self.operand_expr(&transfer.amount)?;
+                            self.consume_operand(&transfer.amount, "send value")?;
+                            SendValue::Asset {
+                                asset: transfer.asset.clone(),
+                                amount,
                             }
                         }
-                    }
-                    ensure_identifier("asset", &transfer.asset)?;
-                    if !self
-                        .contract
-                        .assets
-                        .iter()
-                        .any(|asset| asset.name == transfer.asset)
-                    {
-                        return self.error(format!(
-                            "send declares asset `{}` which is not declared by the contract",
-                            transfer.asset
-                        ));
-                    }
-                    let amount = self.operand_expr(&transfer.amount)?;
-                    self.consume_operand(&transfer.amount, "send value")?;
-                    SendValue::Asset {
-                        asset: transfer.asset.clone(),
-                        amount,
+                    } else {
+                        ensure_identifier("asset", &transfer.asset)?;
+                        if !self
+                            .contract
+                            .assets
+                            .iter()
+                            .any(|asset| asset.name == transfer.asset)
+                        {
+                            return self.error(format!(
+                                "send declares asset `{}` which is not declared by the contract",
+                                transfer.asset
+                            ));
+                        }
+                        let amount = self.operand_expr(&transfer.amount)?;
+                        self.consume_operand(&transfer.amount, "send value")?;
+                        SendValue::Asset {
+                            asset: transfer.asset.clone(),
+                            amount,
+                        }
                     }
                 }
             };
+            let mut args = Vec::with_capacity(send.args.len());
+            for arg in &send.args {
+                let expr = self.operand_expr(arg)?;
+                self.consume_operand(arg, "send argument")?;
+                args.push(expr);
+            }
             self.statements.push(Stmt::Send {
                 route: send.route.clone(),
+                args,
                 recipient,
                 value,
             });

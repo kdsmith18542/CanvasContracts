@@ -791,3 +791,48 @@ fn graph_compile_helper_validates_lowers_hashes_and_exposes_desktop_source() {
         "graph validation errors must be reported by the helper: {error}"
     );
 }
+
+#[test]
+fn route_calls_with_typed_arguments_use_abi_encoded_selector() {
+    const CALLER_CCL: &str = r#"
+contract ArgCaller {
+  handler relay(target: Address, amount: u128, who: Address, flag: bool, label: text, data: bytes)
+    by anyone
+    uses send(deliver)
+  {
+    send deliver(amount, who, flag, label, data) to target
+  }
+}
+"#;
+    let contract = canvas_contracts::ccl::parse_contract(CALLER_CCL).unwrap();
+    let core = contract.to_core().unwrap();
+    let compiled = compile_core_to_solidity(&core).unwrap();
+    assert!(
+        compiled.source.contains(
+            "_canvasCallRouteWithArgs(p0, abi.encodeWithSelector(bytes4(keccak256(\"deliver(uint128,address,bool,string,bytes)\")), p1, p2, p3, p4, p5));"
+        ),
+        "{}",
+        compiled.source
+    );
+    assert!(compiled.source.contains(
+        "function _canvasCallRouteWithArgs(address recipient, bytes memory callData) internal"
+    ));
+    assert_solc_compiles("route call args", &compiled.source);
+
+    // Native payments pay wallets and cannot carry handler arguments.
+    let mut bad = core.clone();
+    let handler = bad.handlers.iter_mut().find(|h| h.name == "relay").unwrap();
+    handler.uses = vec![Effect::Send("native".to_string())];
+    handler.sends[0].route = "native".to_string();
+    handler.sends[0].value = Some(AssetTransfer {
+        asset: "Native".to_string(),
+        amount: Operand::Param(1),
+    });
+    let error = compile_core_to_solidity(&bad.with_assets(vec![AssetDecl {
+        name: "Native".to_string(),
+        kind: AssetKind::Coin,
+    }]))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("native payment"), "{error}");
+}

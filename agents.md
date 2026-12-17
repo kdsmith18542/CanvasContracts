@@ -441,7 +441,8 @@ signatures never satisfy `--trusted-signers`.
   "Native", amount }` (amount from `resolve_int_input`, recipient from
   `resolve_text_input`, `Native` declared as a `Coin`) plus
   `Effect::Send("native")`. CCL supports `send route to recipient` (no value),
-  `send route to recipient asset Asset(amount)` and the linear `<-` form, with
+  `send route(args) to recipient`, `send route to recipient asset Asset(amount)`
+  and the linear `<-` form, with
   `sender`/identifier/text-literal recipients and empty `uses` for pure
   handlers; `core_to_text` round-trips all variants.
 - **CoreIR WASM back end**: `src/core/wasm_backend.rs` compiles the lowerable

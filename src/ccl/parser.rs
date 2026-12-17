@@ -525,9 +525,16 @@ impl Parser {
             "send" => {
                 self.bump();
                 let route = self.expect_ident()?;
+                let mut args = Vec::new();
+                let mut args_before_recipient = false;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    args = self.parse_args()?;
+                    args_before_recipient = true;
+                }
                 if !self.is_ident("to") {
                     return self.error(
-                        "expected `to` in `send <route> to <recipient> [<- <asset expression> | asset <Asset>(<amount>)]`",
+                        "expected `to` in `send <route>[(<args>)] to <recipient> [<- <asset expression> | asset <Asset>(<amount>)]`",
                     );
                 }
                 self.bump();
@@ -540,6 +547,15 @@ impl Parser {
                 } else {
                     Expr::Ident(self.expect_ident()?)
                 };
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    if args_before_recipient {
+                        return self.error(
+                            "send arguments may be written either after the route or after the recipient, not both",
+                        );
+                    }
+                    self.bump();
+                    args = self.parse_args()?;
+                }
                 let value = if matches!(self.peek_kind(), TokenKind::LeftArrow) {
                     self.bump();
                     SendValue::Linear(self.parse_expr()?)
@@ -555,6 +571,7 @@ impl Parser {
                 };
                 Ok(Stmt::Send {
                     route,
+                    args,
                     recipient,
                     value,
                 })

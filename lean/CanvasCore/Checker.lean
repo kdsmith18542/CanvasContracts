@@ -330,7 +330,11 @@ def decodeSendMessage (item : Cbor) : Decode SendMessage := do
     match ← optField? entries "value" with
     | none => pure none
     | some transfer => pure (some (← decodeAssetTransfer transfer))
-  pure { route := route, recipient := recipient, value := value }
+  let args ←
+    match ← optField? entries "args" with
+    | none => pure []
+    | some argsJson => (← asArray argsJson).mapM (fun operand => decodeOperand operand)
+  pure { route := route, recipient := recipient, value := value, args := args }
 
 def decodeHandler (item : Cbor) : Decode Handler := do
   let entries ← asMap item
@@ -689,13 +693,15 @@ def checkSend (state : HandlerCheck) (send : SendMessage) : HandlerCheck :=
     if usesSend state.handler send.route then state
     else addViolation state (.missingEffect state.handler.name s!"send({send.route})")
   let state2 := useOperand state1 send.recipient
-  match send.value with
-  | none => state2
-  | some transfer =>
-      let state3 :=
-        if isDeclaredAsset state.contract transfer.asset then state2
-        else addViolation state2 (.undeclaredAsset state.handler.name transfer.asset)
-      useOperand state3 transfer.amount
+  let state3 :=
+    match send.value with
+    | none => state2
+    | some transfer =>
+        let state2' :=
+          if isDeclaredAsset state.contract transfer.asset then state2
+          else addViolation state2 (.undeclaredAsset state.handler.name transfer.asset)
+        useOperand state2' transfer.amount
+  send.args.foldl useOperand state3
 
 def handlerStart (contract : CoreContract) (handler : Handler) : HandlerCheck :=
   let capabilities : List String :=

@@ -292,6 +292,7 @@ pub fn format_stmt(stmt: &Stmt) -> String {
         Stmt::SetState { state } => format!("state <- {state}"),
         Stmt::Send {
             route,
+            args,
             recipient,
             value,
         } => {
@@ -300,13 +301,20 @@ pub fn format_stmt(stmt: &Stmt) -> String {
                 Expr::Ident(name) => name.clone(),
                 other => format_expr(other, 0),
             };
+            let args = if args.is_empty() {
+                String::new()
+            } else {
+                let args: Vec<String> = args.iter().map(|arg| format_expr(arg, 0)).collect();
+                format!("({})", args.join(", "))
+            };
             match value {
-                SendValue::NoValue => format!("send {route} to {recipient}"),
-                SendValue::Linear(expr) => {
-                    format!("send {route} to {recipient} <- {}", format_expr(expr, 0))
-                }
+                SendValue::NoValue => format!("send {route}{args} to {recipient}"),
+                SendValue::Linear(expr) => format!(
+                    "send {route}{args} to {recipient} <- {}",
+                    format_expr(expr, 0)
+                ),
                 SendValue::Asset { asset, amount } => format!(
-                    "send {route} to {recipient} asset {asset}({})",
+                    "send {route}{args} to {recipient} asset {asset}({})",
                     format_expr(amount, 0)
                 ),
             }
