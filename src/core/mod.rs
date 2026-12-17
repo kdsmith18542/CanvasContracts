@@ -934,6 +934,10 @@ pub struct SendMessage {
     pub recipient: Operand,
     #[serde(default)]
     pub value: Option<AssetTransfer>,
+    /// Typed call arguments, encoded as the callee's handler parameters.
+    /// Omitted from JSON and CBOR when empty, so existing hashes hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Operand>,
 }
 
 impl SendMessage {
@@ -944,6 +948,12 @@ impl SendMessage {
         ];
         if let Some(value) = &self.value {
             entries.push(("value", value.to_cbor()));
+        }
+        if !self.args.is_empty() {
+            entries.push((
+                "args",
+                Cbor::Array(self.args.iter().map(Operand::to_cbor).collect()),
+            ));
         }
         Cbor::text_map(entries)
     }

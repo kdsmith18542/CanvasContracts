@@ -331,6 +331,7 @@ fn escrow_contract() -> CoreContract {
                 },
             ],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: param_op(0),
                 value: Some(AssetTransfer {
@@ -577,6 +578,7 @@ fn messages_scenario() -> Scenario {
             params: vec![],
             body: vec![],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "ping".to_string(),
                 recipient: lit(Literal::Text("0xcontract".to_string())),
                 value: None,
@@ -591,6 +593,7 @@ fn messages_scenario() -> Scenario {
             params: vec![param("to", CoreType::Text), param("amount", uint_ty())],
             body: vec![],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: param_op(0),
                 value: Some(AssetTransfer {
@@ -619,6 +622,7 @@ fn messages_scenario() -> Scenario {
                 ),
             ],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: var(0),
                 value: Some(AssetTransfer {
@@ -636,6 +640,7 @@ fn messages_scenario() -> Scenario {
             params: vec![param("amount", CoreType::Text)],
             body: vec![],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: lit(Literal::Text("0xrecipient".to_string())),
                 value: Some(AssetTransfer {

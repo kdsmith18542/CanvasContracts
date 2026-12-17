@@ -936,14 +936,13 @@ fn cli_ccl_compile_emits_runnable_wasm_for_handlers_params_and_typestate() {
         ])
         .output()
         .unwrap();
-    assert!(!refused_run.status.success());
-    let stderr = String::from_utf8_lossy(&refused_run.stderr);
+    // Role guards compile: the module exports the access-control entries.
     assert!(
-        stderr.contains("CoreIR WASM back end failed")
-            && stderr.contains("only supports handler guards"),
-        "unexpected stderr: {stderr}"
+        refused_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refused_run.stderr)
     );
-    assert!(!refused_wasm.exists());
+    assert!(std::fs::read(&refused_wasm).unwrap().starts_with(b"\0asm"));
 
     let _ = std::fs::remove_file(&ccl_path);
     let _ = std::fs::remove_file(&wasm_path);

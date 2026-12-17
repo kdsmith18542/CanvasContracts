@@ -1347,6 +1347,7 @@ impl Lowerer<'_> {
                 }
                 let recipient = self.resolve_text_input(node, "contract_address")?;
                 self.sends.push(SendMessage {
+                    args: vec![],
                     route: route.clone(),
                     recipient,
                     value: None,
@@ -1373,6 +1374,7 @@ impl Lowerer<'_> {
                     });
                 }
                 self.sends.push(SendMessage {
+                    args: vec![],
                     route: "native".to_string(),
                     recipient,
                     value: Some(AssetTransfer {

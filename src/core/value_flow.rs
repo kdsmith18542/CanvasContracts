@@ -545,6 +545,7 @@ mod tests {
 
     fn send_native(route: &str, amount: Operand) -> SendMessage {
         SendMessage {
+            args: vec![],
             route: route.to_string(),
             recipient: Operand::Param(0),
             value: Some(AssetTransfer {
@@ -713,6 +714,7 @@ mod tests {
                 send_native("native", Operand::Param(1)),
                 send_native("native", Operand::Lit(Literal::UInt(5))),
                 SendMessage {
+                    args: vec![],
                     route: "notify".to_string(),
                     recipient: Operand::Param(0),
                     value: None,

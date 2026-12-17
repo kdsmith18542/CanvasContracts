@@ -872,6 +872,7 @@ impl LowerCtx<'_> {
                 match value {
                     SendValue::NoValue => {
                         self.sends.push(SendMessage {
+                            args: vec![],
                             route: route.clone(),
                             recipient: recipient_operand,
                             value: None,
@@ -900,6 +901,7 @@ impl LowerCtx<'_> {
                         };
                         self.linear_consumed.insert(id, entry.name);
                         self.sends.push(SendMessage {
+                            args: vec![],
                             route: route.clone(),
                             recipient: recipient_operand,
                             value: Some(AssetTransfer {
@@ -918,6 +920,7 @@ impl LowerCtx<'_> {
                         let amount_operand = self.lower_expr(amount)?;
                         self.consume(&amount_operand)?;
                         self.sends.push(SendMessage {
+                            args: vec![],
                             route: route.clone(),
                             recipient: recipient_operand,
                             value: Some(AssetTransfer {

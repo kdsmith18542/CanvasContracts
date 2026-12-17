@@ -75,8 +75,8 @@
 
 use super::interp::CHRONO_QUERY_FAILED;
 use super::{
-    CallerSpec, ChronoOp, CoreContract, CoreType, ExprKind, Literal, Operand, SendMessage, Stmt,
-    ValueId,
+    CallerSpec, ChronoOp, CoreContract, CoreType, ExprKind, Handler, Literal, Operand, SendMessage,
+    Stmt, ValueId,
 };
 use crate::core::graph_lowering::RESULT_EVENT;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,6 +95,99 @@ const NATIVE_ASSET: &str = "Native";
 const NATIVE_ROUTE: &str = "native";
 
 /// Whether a send is a plain native payment to a wallet.
+/// `$send_arg_size(slot)` and `$send_arg_write(slot, pos) -> pos'`: one
+/// bincode call argument (u64 length, then 16-byte LE integers, a 0/1 byte
+/// for bools, or the raw text/bytes). Unit values cannot be passed.
+fn send_args_wat() -> String {
+    format!(
+        r#"  (func $send_arg_size (param $slot i32) (result i32)
+    (local $tag i32)
+    local.get $slot
+    i32.load offset=16
+    local.tee $tag
+    i32.const {TAG_BOOL}
+    i32.eq
+    if
+      i32.const 1
+      return
+    end
+    local.get $tag
+    i32.const {TAG_UINT}
+    i32.eq
+    local.get $tag
+    i32.const {TAG_INT}
+    i32.eq
+    i32.or
+    if
+      i32.const 16
+      return
+    end
+    local.get $tag
+    i32.const {TAG_TEXT}
+    i32.eq
+    local.get $tag
+    i32.const {TAG_BYTES}
+    i32.eq
+    i32.or
+    if
+      local.get $slot
+      i32.load offset=4
+      return
+    end
+    unreachable
+  )
+  (func $send_arg_write (param $slot i32) (param $pos i32) (result i32)
+    (local $len i32) (local $tag i32)
+    local.get $slot
+    call $send_arg_size
+    local.set $len
+    local.get $pos
+    local.get $len
+    i64.extend_i32_u
+    i64.store
+    local.get $pos
+    i32.const 8
+    i32.add
+    local.set $pos
+    local.get $slot
+    i32.load offset=16
+    local.tee $tag
+    i32.const {TAG_BOOL}
+    i32.eq
+    if
+      local.get $pos
+      local.get $slot
+      i64.load
+      i64.store8
+    else
+      local.get $tag
+      i32.const {TAG_TEXT}
+      i32.eq
+      local.get $tag
+      i32.const {TAG_BYTES}
+      i32.eq
+      i32.or
+      if
+        local.get $pos
+        local.get $slot
+        i32.load
+        local.get $len
+        call $copy
+      else
+        local.get $pos
+        local.get $slot
+        i32.const 16
+        call $copy
+      end
+    end
+    local.get $pos
+    local.get $len
+    i32.add
+  )
+"#
+    )
+}
+
 fn is_native_payment(send: &SendMessage) -> bool {
     send.route == NATIVE_ROUTE && send.value.is_some()
 }
@@ -413,10 +506,13 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
                 handler.name
             ));
         }
-        if !matches!(handler.by, CallerSpec::Anyone) {
-            return Err(
-                "CoreIR WASM back end only supports handler guards `by anyone` yet".to_string(),
-            );
+        if let CallerSpec::Role(role) = &handler.by {
+            if !contract.roles.iter().any(|known| known == role) {
+                return Err(format!(
+                    "handler `{}` is guarded by undeclared role `{role}`",
+                    handler.name
+                ));
+            }
         }
         for send in &handler.sends {
             if let Some(value) = &send.value {
@@ -427,6 +523,12 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
                     ));
                 }
             }
+            if is_native_payment(send) && !send.args.is_empty() {
+                return Err(format!(
+                    "CoreIR WASM back end cannot pass arguments with a `{NATIVE_ROUTE}` payment (handler `{}`): it pays a wallet, not a contract handler",
+                    handler.name
+                ));
+            }
             if send.route.is_empty() || send.route.len() > 256 {
                 return Err(format!(
                     "CoreIR WASM back end needs a 1 to 256 byte send route (handler `{}`)",
@@ -436,9 +538,72 @@ pub fn compile_core_contract(contract: &CoreContract) -> Result<CoreWasmModule, 
         }
     }
 
+    if uses_access_control(contract) {
+        for handler in &contract.handlers {
+            if ACCESS_EXPORTS.contains(&handler.name.as_str()) {
+                return Err(format!(
+                    "CoreIR WASM back end refuses handler named `{}`: contracts with role or actor guards export it for access control",
+                    handler.name
+                ));
+            }
+        }
+        for name in contract.roles.iter().chain(actor_names(contract).iter()) {
+            if name.is_empty() || name.len() > MAX_ROLE_NAME {
+                return Err(format!(
+                    "role or actor name `{name}` must be 1 to {MAX_ROLE_NAME} bytes"
+                ));
+            }
+        }
+    }
     let mut compiler = Backend::new(contract);
     compiler.scan_contract()?;
     compiler.generate()
+}
+
+/// Exports generated for contracts with `by role`/`by actor` guards: the
+/// deployer becomes admin in `init` (BaaLS runs it at deploy when the deploy
+/// carries an init payload), and the admin grants and revokes roles.
+const ACCESS_EXPORTS: [&str; 3] = ["init", "grant_role", "revoke_role"];
+/// Storage key holding the admin's 32-byte key.
+const ADMIN_KEY: &[u8] = b"\0canvas:admin";
+/// Role membership keys: prefix || role || 0x00 || 32-byte account.
+const ROLE_KEY_PREFIX: &[u8] = b"\0canvas:role:";
+/// Actors are roles named `actor:<name>`, granted like roles.
+const ACTOR_ROLE_PREFIX: &str = "actor:";
+const MAX_ROLE_NAME: usize = 256;
+const UNAUTHORIZED: &str = "UNAUTHORIZED";
+const NOT_ADMIN: &str = "NOT_ADMIN";
+const ALREADY_INITIALIZED: &str = "ALREADY_INITIALIZED";
+const BAD_ROLE_ARGS: &str = "BAD_ROLE_ARGS";
+
+fn uses_access_control(contract: &CoreContract) -> bool {
+    contract
+        .handlers
+        .iter()
+        .any(|handler| !matches!(handler.by, CallerSpec::Anyone))
+}
+
+fn actor_names(contract: &CoreContract) -> Vec<String> {
+    let mut names: Vec<String> = contract
+        .handlers
+        .iter()
+        .filter_map(|handler| match &handler.by {
+            CallerSpec::Actor(actor) => Some(format!("{ACTOR_ROLE_PREFIX}{actor}")),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The stored role a handler guard requires, if any.
+fn guard_role(handler: &Handler) -> Option<String> {
+    match &handler.by {
+        CallerSpec::Anyone => None,
+        CallerSpec::Role(role) => Some(role.clone()),
+        CallerSpec::Actor(actor) => Some(format!("{ACTOR_ROLE_PREFIX}{actor}")),
+    }
 }
 
 fn param_type_supported(ty: &CoreType) -> bool {
@@ -485,6 +650,13 @@ struct Backend<'a> {
     sends_used: bool,
     /// 32-byte buffer for a decoded send recipient (BaaLS contract id).
     callee_buf: u32,
+    /// Some send passes arguments: emit `$send_arg_size`/`$send_arg_write`.
+    send_args_used: bool,
+    access_control: bool,
+    /// Buffer for role membership keys.
+    role_key_buf: u32,
+    /// 32-byte buffer for an account decoded by `grant_role`/`revoke_role`.
+    account_buf: u32,
 }
 
 impl<'a> Backend<'a> {
@@ -520,6 +692,10 @@ impl<'a> Backend<'a> {
             initial_state_len: 0,
             sends_used: false,
             callee_buf: 0,
+            send_args_used: false,
+            access_control: false,
+            role_key_buf: 0,
+            account_buf: 0,
         }
     }
 
@@ -720,6 +896,41 @@ impl<'a> Backend<'a> {
                 },
             );
         }
+        if uses_access_control(self.contract) {
+            self.access_control = true;
+            // `$bytes_eq` compares the sender with the admin.
+            self.compare_used = true;
+            for host in [
+                HostFn::GetSender,
+                HostFn::StorageRead,
+                HostFn::StorageWrite,
+                HostFn::StorageRemove,
+                HostFn::Revert,
+            ] {
+                self.hosts.insert(host);
+            }
+            let prefix_len = ROLE_KEY_PREFIX.len() as u32;
+            self.role_key_buf = self.alloc_static(prefix_len + MAX_ROLE_NAME as u32 + 33, 8)?;
+            self.writes
+                .push((self.role_key_buf, ROLE_KEY_PREFIX.to_vec()));
+            self.account_buf = self.alloc_static(32, 8)?;
+            for blob in [
+                ADMIN_KEY,
+                &[1u8][..],
+                UNAUTHORIZED.as_bytes(),
+                NOT_ADMIN.as_bytes(),
+                ALREADY_INITIALIZED.as_bytes(),
+                BAD_ROLE_ARGS.as_bytes(),
+            ] {
+                self.intern_blob(blob)?;
+            }
+            let handlers = self.contract.handlers.clone();
+            for handler in &handlers {
+                if let Some(role) = guard_role(handler) {
+                    self.intern_blob(role.as_bytes())?;
+                }
+            }
+        }
         let handlers = self.contract.handlers.clone();
         for (index, handler) in handlers.iter().enumerate() {
             self.handler_index = index;
@@ -750,6 +961,10 @@ impl<'a> Backend<'a> {
             }
             for send in &handler.sends {
                 self.scan_operand(&send.recipient)?;
+                for arg in &send.args {
+                    self.scan_operand(arg)?;
+                    self.send_args_used = true;
+                }
                 if !self.sends_used {
                     self.sends_used = true;
                     self.hosts.insert(HostFn::Revert);
@@ -928,16 +1143,16 @@ impl<'a> Backend<'a> {
                 match op {
                     ChronoOp::VerifyProof { .. } | ChronoOp::VerifyRange { .. } => {
                         let Some(signer) = op.signer_bytes() else {
-                            return self.error(
-                                "ChronoQuery proof check needs a 32-byte hex `signer` key",
-                            );
+                            return self
+                                .error("ChronoQuery proof check needs a 32-byte hex `signer` key");
                         };
                         let _ = self.intern_blob(&signer)?;
-                        self.hosts.insert(if matches!(op, ChronoOp::VerifyProof { .. }) {
-                            HostFn::ChronoVerifyProof
-                        } else {
-                            HostFn::ChronoVerifyRange
-                        });
+                        self.hosts
+                            .insert(if matches!(op, ChronoOp::VerifyProof { .. }) {
+                                HostFn::ChronoVerifyProof
+                            } else {
+                                HostFn::ChronoVerifyRange
+                            });
                     }
                     ChronoOp::StringField { field } | ChronoOp::U64Field { field } => {
                         let _ = self.intern_blob(field.as_bytes())?;
@@ -1016,31 +1231,49 @@ impl<'a> Backend<'a> {
                 self.scan_operand(key)?;
                 self.scan_operand(amount)
             }
-            ExprKind::AssetMerge {
-                asset,
-                left,
-                right,
-            } => {
+            ExprKind::AssetMerge { asset, left, right } => {
                 if !self
                     .contract
                     .assets
                     .iter()
                     .any(|declaration| declaration.name == *asset)
                 {
-                    return self.error(format!(
-                        "AssetMerge references undeclared asset `{asset}`"
-                    ));
+                    return self.error(format!("AssetMerge references undeclared asset `{asset}`"));
                 }
                 self.scan_operand(left)?;
                 self.scan_operand(right)
             }
-            ExprKind::AssetMint { .. } => self.error(
-                "CoreIR WASM back end does not support linear asset minting (AssetMint) because baals-wasm-v1 exposes no capability host function",
-            ),
-            ExprKind::AssetBurn { .. } => self.error(
-                "CoreIR WASM back end does not support linear asset burning (AssetBurn) because baals-wasm-v1 exposes no capability host function",
-            ),
+            ExprKind::AssetMint { asset, cap, amount } => {
+                self.check_capability("AssetMint", asset, cap)?;
+                self.scan_operand(amount)
+            }
+            ExprKind::AssetBurn { asset, cap, value } => {
+                self.check_capability("AssetBurn", asset, cap)?;
+                self.unit_used = true;
+                self.scan_operand(value)
+            }
         }
+    }
+
+    /// Mint and burn need a declared asset and the role capability `cap`,
+    /// which only a `by role cap` guard grants (as in the interpreter).
+    fn check_capability(&self, what: &str, asset: &str, cap: &str) -> Result<(), String> {
+        if !self
+            .contract
+            .assets
+            .iter()
+            .any(|declaration| declaration.name == asset)
+        {
+            return self.error(format!("{what} references undeclared asset `{asset}`"));
+        }
+        let handler = &self.contract.handlers[self.handler_index];
+        if !matches!(&handler.by, CallerSpec::Role(role) if role == cap) {
+            return self.error(format!(
+                "{what} needs capability Cap<{cap}>, which handler `{}` only has when guarded `by {cap}`",
+                handler.name
+            ));
+        }
+        Ok(())
     }
 
     fn operand_addr(&self, operand: &Operand) -> Result<u32, String> {
@@ -1126,8 +1359,14 @@ impl<'a> Backend<'a> {
             self.state_key_ptr,
             self.state_key_len,
         ));
-        if self.sends_used {
+        if self.sends_used || self.access_control {
             wat.push_str(HEX_DECODE32_WAT);
+        }
+        if self.send_args_used {
+            wat.push_str(&send_args_wat());
+        }
+        if self.access_control {
+            wat.push_str(&self.wat_access_control());
         }
         let preserve_legacy = self.contract.handlers.len() == 1
             && self.contract.handlers[0].name == "main"
@@ -1157,6 +1396,9 @@ impl<'a> Backend<'a> {
                 exports.push("main".to_string());
             }
         }
+        if self.access_control {
+            exports.extend(ACCESS_EXPORTS.iter().map(|name| name.to_string()));
+        }
         exports.push("memory".to_string());
         exports.sort();
         exports.dedup();
@@ -1169,6 +1411,219 @@ impl<'a> Backend<'a> {
             imports: import_names,
             exports,
         })
+    }
+
+    /// `init`, `grant_role`, `revoke_role` and the `$sender_has_role` guard.
+    fn wat_access_control(&self) -> String {
+        let key = self.role_key_buf;
+        let prefix = ROLE_KEY_PREFIX.len();
+        let account = self.account_buf;
+        let admin = self.blob_ptr(ADMIN_KEY);
+        let admin_len = ADMIN_KEY.len();
+        let one = self.blob_ptr(&[1u8]);
+        let blob = |text: &str| (self.blob_ptr(text.as_bytes()), text.len());
+        let (not_admin, not_admin_len) = blob(NOT_ADMIN);
+        let (already, already_len) = blob(ALREADY_INITIALIZED);
+        let (bad, bad_len) = blob(BAD_ROLE_ARGS);
+        let revert = |ptr: u32, len: usize| {
+            format!(
+                "      i32.const {ptr}\n      i32.const {len}\n      call $revert\n      i32.const 0\n      i64.const 0\n      i64.store\n      i32.const 8\n      return\n"
+            )
+        };
+        let revert_not_admin = revert(not_admin, not_admin_len);
+        let revert_already = revert(already, already_len);
+        let revert_bad = revert(bad, bad_len);
+        // Role-change exports: two bincode arguments (role name, account as
+        // 32 bytes or 64 hex digits) copied into the key buffer, then the
+        // admin check, then the change.
+        let role_change = |name: &str, action: &str| {
+            format!(
+                r#"  (func (export "{name}") (param $args_ptr i32) (param $args_len i32) (result i32)
+    (local $end i32) (local $role_ptr i32) (local $role_len i32) (local $acct_ptr i32) (local $acct_len i32)
+    local.get $args_len
+    i32.const 24
+    i32.lt_u
+    if
+{revert_bad}    end
+    local.get $args_ptr
+    local.get $args_len
+    i32.add
+    local.set $end
+    local.get $args_ptr
+    i64.load
+    i64.const 2
+    i64.ne
+    if
+{revert_bad}    end
+    local.get $args_ptr
+    i32.load offset=12
+    if
+{revert_bad}    end
+    local.get $args_ptr
+    i32.load offset=8
+    local.tee $role_len
+    i32.eqz
+    local.get $role_len
+    i32.const {MAX_ROLE_NAME}
+    i32.gt_u
+    i32.or
+    if
+{revert_bad}    end
+    local.get $args_ptr
+    i32.const 16
+    i32.add
+    local.tee $role_ptr
+    local.get $role_len
+    i32.add
+    local.tee $acct_ptr
+    i32.const 8
+    i32.add
+    local.get $end
+    i32.gt_u
+    if
+{revert_bad}    end
+    local.get $acct_ptr
+    i32.load offset=4
+    if
+{revert_bad}    end
+    local.get $acct_ptr
+    i32.load
+    local.set $acct_len
+    local.get $acct_ptr
+    i32.const 8
+    i32.add
+    local.tee $acct_ptr
+    local.get $acct_len
+    i32.add
+    local.get $end
+    i32.ne
+    if
+{revert_bad}    end
+    local.get $acct_len
+    i32.const 32
+    i32.eq
+    if
+      i32.const {account}
+      local.get $acct_ptr
+      i32.const 32
+      call $copy
+    else
+      local.get $acct_ptr
+      local.get $acct_len
+      i32.const {account}
+      call $hex_decode32
+      i32.eqz
+      if
+{revert_bad}      end
+    end
+    local.get $role_ptr
+    local.get $role_len
+    i32.const {account}
+    call $role_key
+    local.set $role_len
+    ;; Arguments are copied out: reading the sender may reuse their memory.
+    i32.const {admin}
+    i32.const {admin_len}
+    i32.const {READ_BUF}
+    i32.const {READ_BUF_CAP}
+    call $storage_read
+    i32.const 32
+    i32.ne
+    if
+{revert_not_admin}    end
+    i32.const {HOST_OUT}
+    call $get_sender
+    i32.const {READ_BUF}
+    i32.const 32
+    i32.const {HOST_OUT}
+    i32.const 32
+    call $bytes_eq
+    i32.eqz
+    if
+{revert_not_admin}    end
+{action}    i32.const 0
+    i64.const 0
+    i64.store
+    i32.const 8
+  )
+"#
+            )
+        };
+        let grant = role_change(
+            "grant_role",
+            &format!(
+                "    i32.const {key}\n    local.get $role_len\n    i32.const {one}\n    i32.const 1\n    call $storage_write\n    drop\n"
+            ),
+        );
+        let revoke = role_change(
+            "revoke_role",
+            &format!(
+                "    i32.const {key}\n    local.get $role_len\n    call $storage_remove\n    drop\n"
+            ),
+        );
+        format!(
+            r#"  (func $role_key (param $role_ptr i32) (param $role_len i32) (param $account i32) (result i32)
+    i32.const {key_body}
+    local.get $role_ptr
+    local.get $role_len
+    call $copy
+    i32.const {key_body}
+    local.get $role_len
+    i32.add
+    i32.const 0
+    i32.store8
+    i32.const {key_body_plus1}
+    local.get $role_len
+    i32.add
+    local.get $account
+    i32.const 32
+    call $copy
+    local.get $role_len
+    i32.const {fixed}
+    i32.add
+  )
+  (func $sender_has_role (param $role_ptr i32) (param $role_len i32) (result i32)
+    i32.const {HOST_OUT}
+    call $get_sender
+    local.get $role_ptr
+    local.get $role_len
+    i32.const {HOST_OUT}
+    call $role_key
+    local.set $role_len
+    i32.const {key}
+    local.get $role_len
+    i32.const {READ_BUF}
+    i32.const {READ_BUF_CAP}
+    call $storage_read
+    i32.const 0
+    i32.gt_s
+  )
+  (func (export "init") (param $args_ptr i32) (param $args_len i32) (result i32)
+    i32.const {admin}
+    i32.const {admin_len}
+    i32.const {READ_BUF}
+    i32.const {READ_BUF_CAP}
+    call $storage_read
+    if
+{revert_already}    end
+    i32.const {HOST_OUT}
+    call $get_sender
+    i32.const {admin}
+    i32.const {admin_len}
+    i32.const {HOST_OUT}
+    i32.const 32
+    call $storage_write
+    drop
+    i32.const 0
+    i64.const 0
+    i64.store
+    i32.const 8
+  )
+{grant}{revoke}"#,
+            key_body = key + prefix as u32,
+            key_body_plus1 = key + prefix as u32 + 1,
+            fixed = prefix + 33,
+        )
     }
 
     /// Emits the exact single-handler/`main`/parameterless entry point shape
@@ -1221,6 +1676,15 @@ impl<'a> Backend<'a> {
 
     fn emit_handler_body(&self, out: &mut String, index: usize) -> Result<(), String> {
         let handler = &self.contract.handlers[index];
+        if let Some(role) = guard_role(handler) {
+            let role_ptr = self.blob_ptr(role.as_bytes());
+            let reason = self.blob_ptr(UNAUTHORIZED.as_bytes());
+            out.push_str(&format!(
+                "    i32.const {role_ptr}\n    i32.const {}\n    call $sender_has_role\n    i32.eqz\n    if\n      i32.const {reason}\n      i32.const {}\n      call $revert\n      i64.const 0\n      return\n    end\n",
+                role.len(),
+                UNAUTHORIZED.len()
+            ));
+        }
         if let Some(expected) = &handler.in_state {
             let expected_ptr = self.blob_ptr(expected.as_bytes());
             let expected_len = expected.len() as u32;
@@ -1328,10 +1792,38 @@ impl<'a> Backend<'a> {
         } else {
             let route_ptr = self.blob_ptr(send.route.as_bytes());
             let route_len = send.route.len();
-            let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
-            let args_len = SEND_NO_ARGS.len();
+            let args_wat = if send.args.is_empty() {
+                let args_ptr = self.blob_ptr(&SEND_NO_ARGS);
+                let args_len = SEND_NO_ARGS.len();
+                format!("    i32.const {args_ptr}\n    i32.const {args_len}\n")
+            } else {
+                // bincode `Vec<Vec<u8>>` in a fresh buffer: $t0 = start,
+                // $t1 = write position. Each argument carries the bytes the
+                // callee's parameter decoder expects for its type.
+                let addrs = send
+                    .args
+                    .iter()
+                    .map(|arg| self.operand_addr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push_str("    i32.const 8\n");
+                for addr in &addrs {
+                    out.push_str(&format!(
+                        "    i32.const {addr}\n    call $send_arg_size\n    i32.add\n    i32.const 8\n    i32.add\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "    call $alloc\n    local.tee $t0\n    i64.const {}\n    i64.store\n    local.get $t0\n    i32.const 8\n    i32.add\n    local.set $t1\n",
+                    addrs.len()
+                ));
+                for addr in &addrs {
+                    out.push_str(&format!(
+                        "    i32.const {addr}\n    local.get $t1\n    call $send_arg_write\n    local.set $t1\n"
+                    ));
+                }
+                "    local.get $t0\n    local.get $t1\n    local.get $t0\n    i32.sub\n".to_string()
+            };
             out.push_str(&format!(
-                "    i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n    i32.const {args_ptr}\n    i32.const {args_len}\n{amount_wat}    call $call_contract\n    i32.const 0\n    i32.lt_s\n{revert_failed}"
+                "    i32.const {callee}\n    i32.const 32\n    i32.const {route_ptr}\n    i32.const {route_len}\n{args_wat}{amount_wat}    call $call_contract\n    i32.const 0\n    i32.lt_s\n{revert_failed}"
             ));
         }
         Ok(())
@@ -1809,11 +2301,24 @@ impl<'a> Backend<'a> {
                     "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {b}\n{pad}call $u128_add\n"
                 ));
             }
-            ExprKind::AssetMint { .. } => {
-                return Err("CoreIR WASM back end does not support linear asset minting".to_string())
+            ExprKind::AssetMint { amount, .. } => {
+                // The capability was checked at compile time and the role
+                // guard at the handler's start: minting yields the amount
+                // as a linear value the handler stores.
+                let a = self.operand_addr(amount)?;
+                out.push_str(&tag_check(&pad, a, TAG_UINT));
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i32.const {a}\n{pad}i32.const {SLOT_SIZE}\n{pad}call $copy\n"
+                ));
             }
-            ExprKind::AssetBurn { .. } => {
-                return Err("CoreIR WASM back end does not support linear asset burning".to_string())
+            ExprKind::AssetBurn { value, .. } => {
+                // Burning consumes the linear amount (taken from storage by
+                // the handler) and yields unit.
+                let a = self.operand_addr(value)?;
+                out.push_str(&tag_check(&pad, a, TAG_UINT));
+                out.push_str(&format!(
+                    "{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store\n{pad}i32.const {dest}\n{pad}i64.const 0\n{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {TAG_UNIT}\n{pad}i32.store offset=16\n"
+                ));
             }
         }
         Ok(())
@@ -3935,11 +4440,110 @@ mod tests {
     fn sending_contract(recipient: &str) -> CoreContract {
         let mut contract = contract_with(vec![], vec![]);
         contract.handlers[0].sends.push(SendMessage {
+            args: vec![],
             route: "ping".to_string(),
             recipient: Operand::Lit(Literal::Text(recipient.to_string())),
             value: None,
         });
         contract
+    }
+
+    #[test]
+    fn send_arguments_are_encoded_as_the_callees_parameters() {
+        use crate::baals::args::{encode_args_bincode, encode_call_arg};
+        let mut contract = sending_contract(CALLEE_HEX);
+        contract.handlers[0].sends[0].args = vec![
+            Operand::Lit(Literal::UInt(300)),
+            Operand::Lit(Literal::Int(-2)),
+            Operand::Lit(Literal::Bool(true)),
+            Operand::Lit(Literal::Text("memo".to_string())),
+            Operand::Lit(Literal::Bytes(vec![0xde, 0xad])),
+        ];
+        let host = run_send(&contract, 0);
+        assert_eq!(host.revert, None);
+        let expected = encode_args_bincode(&[
+            300u128.to_le_bytes().to_vec(),
+            (-2i128).to_le_bytes().to_vec(),
+            vec![1],
+            b"memo".to_vec(),
+            vec![0xde, 0xad],
+        ]);
+        assert_eq!(host.calls[0].2, expected);
+        // The same bytes `canvas call --arg` sends for those values.
+        assert_eq!(
+            host.calls[0].2,
+            encode_args_bincode(&[
+                encode_call_arg(&serde_json::json!(300)).unwrap(),
+                encode_call_arg(&serde_json::json!(-2)).unwrap(),
+                encode_call_arg(&serde_json::json!(true)).unwrap(),
+                encode_call_arg(&serde_json::json!("memo")).unwrap(),
+                vec![0xde, 0xad],
+            ])
+        );
+
+        // A compiled callee decodes them into its parameters.
+        let callee = CoreContract::new("Callee").with_handler(Handler {
+            params: vec![
+                Param {
+                    name: "amount".to_string(),
+                    ty: CoreType::UInt { bits: 128 },
+                },
+                Param {
+                    name: "delta".to_string(),
+                    ty: CoreType::Int { bits: 128 },
+                },
+                Param {
+                    name: "flag".to_string(),
+                    ty: CoreType::Bool,
+                },
+                Param {
+                    name: "memo".to_string(),
+                    ty: CoreType::Text,
+                },
+                Param {
+                    name: "blob".to_string(),
+                    ty: CoreType::Bytes,
+                },
+            ],
+            ..named_handler(
+                "ping",
+                vec![Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![Operand::Param(0), Operand::Param(3), Operand::Param(4)],
+                }],
+            )
+        });
+        let args: Vec<Vec<u8>> = [
+            300u128.to_le_bytes().to_vec(),
+            (-2i128).to_le_bytes().to_vec(),
+            vec![1],
+            b"memo".to_vec(),
+            vec![0xde, 0xad],
+        ]
+        .to_vec();
+        let result = call_with_storage(&callee, "ping", &args, &BTreeMap::new()).unwrap();
+        use crate::core::interp::Value;
+        let mut expected = Vec::new();
+        encode_value(&Value::UInt(300), &mut expected);
+        encode_value(&Value::Text("memo".to_string()), &mut expected);
+        encode_value(&Value::Bytes(vec![0xde, 0xad]), &mut expected);
+        assert_eq!(event_data(&result, 0), expected);
+
+        // Unit values cannot be passed, and native payments take none.
+        let mut unit = sending_contract(CALLEE_HEX);
+        unit.handlers[0].sends[0].args = vec![Operand::Lit(Literal::Unit)];
+        let trapped = std::panic::catch_unwind(|| run_send(&unit, 0));
+        assert!(trapped.is_err(), "a unit argument traps");
+        let mut paying = sending_contract(CALLEE_HEX);
+        paying.handlers[0].sends[0].route = NATIVE_ROUTE.to_string();
+        paying.handlers[0].sends[0].value = Some(AssetTransfer {
+            asset: NATIVE_ASSET.to_string(),
+            amount: Operand::Lit(Literal::UInt(1)),
+        });
+        paying.handlers[0].sends[0].args = vec![Operand::Lit(Literal::UInt(1))];
+        assert!(compile_core_contract(&paying)
+            .unwrap_err()
+            .contains("cannot pass arguments"));
     }
 
     #[derive(Default)]
@@ -4058,6 +4662,7 @@ mod tests {
     fn value_send(route: &str, asset: &str, amount: u128) -> CoreContract {
         let mut contract = contract_with(vec![], vec![]);
         contract.handlers[0].sends.push(SendMessage {
+            args: vec![],
             route: route.to_string(),
             recipient: Operand::Lit(Literal::Text(CALLEE_HEX.to_string())),
             value: Some(AssetTransfer {
@@ -4167,6 +4772,7 @@ mod tests {
             vec![put("flags", "sent", Operand::Lit(Literal::Bool(true)))],
         );
         contract.handlers[0].sends.push(SendMessage {
+            args: vec![],
             route: "ping".to_string(),
             recipient: Operand::Lit(Literal::Text(CALLEE_HEX.to_string())),
             value: None,
@@ -5596,6 +6202,155 @@ mod tests {
         assert!(compile_core_contract(&bad).unwrap_err().contains("signer"));
     }
 
+    /// `mint`/`burn` by `Minter`, `peek` by anyone, all reporting the
+    /// caller's balance.
+    fn token_contract() -> CoreContract {
+        use crate::core::{AssetDecl, AssetKind};
+        let balance_of = |first: u32| {
+            vec![
+                Stmt::Bind {
+                    result: ValueId(first),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "balances".to_string(),
+                        key: var(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![var(first)],
+                },
+            ]
+        };
+        let mut mint = vec![
+            bind(0, ExprKind::CallerAddress),
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: true,
+                expr: ExprKind::AssetMint {
+                    asset: "Coin".to_string(),
+                    cap: "Minter".to_string(),
+                    amount: Operand::Lit(Literal::UInt(5)),
+                },
+            },
+            Stmt::PutStorage {
+                map: "balances".to_string(),
+                key: var(0),
+                value: var(1),
+            },
+        ];
+        mint.extend(balance_of(2));
+        let mut burn = vec![
+            bind(0, ExprKind::CallerAddress),
+            Stmt::Bind {
+                result: ValueId(1),
+                linear: true,
+                expr: ExprKind::StorageTake {
+                    map: "balances".to_string(),
+                    key: var(0),
+                    amount: Operand::Lit(Literal::UInt(2)),
+                },
+            },
+            bind(
+                2,
+                ExprKind::AssetBurn {
+                    asset: "Coin".to_string(),
+                    cap: "Minter".to_string(),
+                    value: var(1),
+                },
+            ),
+        ];
+        burn.extend(balance_of(3));
+        let mut peek = vec![bind(0, ExprKind::CallerAddress)];
+        peek.extend(balance_of(1));
+        let minter = |name: &str, body| Handler {
+            by: CallerSpec::Role("Minter".to_string()),
+            ..named_handler(name, body)
+        };
+        CoreContract::new("Token")
+            .with_assets(vec![AssetDecl {
+                name: "Coin".to_string(),
+                kind: AssetKind::Coin,
+            }])
+            .with_roles(&["Minter"])
+            .with_storage(vec![map("balances", CoreType::Asset("Coin".to_string()))])
+            .with_handler(minter("mint", mint))
+            .with_handler(minter("burn", burn))
+            .with_handler(named_handler("peek", peek))
+    }
+
+    #[test]
+    fn role_guards_admin_grants_and_mint_burn_follow_the_interpreter() {
+        use crate::core::interp::{Caller, Interpreter, Value};
+        let contract = token_contract();
+        let module = compile_core_contract(&contract).unwrap();
+        for export in ["init", "grant_role", "revoke_role"] {
+            assert!(module.exports.contains(&export.to_string()), "{export}");
+        }
+        let mut storage = BTreeMap::new();
+        let mut step = |method: &str, args: &[Vec<u8>]| -> Result<Vec<u8>, String> {
+            let result = call_with_storage(&contract, method, args, &storage)?;
+            storage = result.env_storage.clone();
+            Ok(result
+                .events
+                .first()
+                .map(|_| event_data(&result, 0))
+                .unwrap_or_default())
+        };
+        let uint = |value: u128| {
+            let mut out = vec![TAG_UINT as u8];
+            out.extend_from_slice(&value.to_le_bytes());
+            out
+        };
+        let reverted = |result: Result<Vec<u8>, String>, reason: &str| {
+            let error = result.unwrap_err();
+            assert!(error.contains(&hex::encode(reason)), "{reason}: {error}");
+        };
+        let sender_hex = hex::encode([0x11u8; 32]).into_bytes();
+        let grant = [b"Minter".to_vec(), sender_hex.clone()];
+
+        reverted(step("mint", &[]), UNAUTHORIZED);
+        reverted(step("grant_role", &grant), NOT_ADMIN);
+        step("init", &[]).unwrap();
+        reverted(step("init", &[]), ALREADY_INITIALIZED);
+        reverted(step("grant_role", &[b"Minter".to_vec()]), BAD_ROLE_ARGS);
+        reverted(
+            step("grant_role", &[b"Minter".to_vec(), b"zz".to_vec()]),
+            BAD_ROLE_ARGS,
+        );
+        step("grant_role", &grant).unwrap();
+        assert_eq!(step("mint", &[]).unwrap(), uint(5));
+        assert_eq!(step("mint", &[]).unwrap(), uint(10));
+        assert_eq!(step("burn", &[]).unwrap(), uint(8));
+        assert_eq!(step("peek", &[]).unwrap(), uint(8));
+        // Raw 32-byte accounts work too; revoking ends minting.
+        step("revoke_role", &[b"Minter".to_vec(), vec![0x11; 32]]).unwrap();
+        reverted(step("mint", &[]), UNAUTHORIZED);
+
+        // The interpreter agrees for a caller holding the role.
+        let caller = Caller::anyone()
+            .with_role("Minter")
+            .with_address(&hex::encode([0x11u8; 32]));
+        let mut interpreter = Interpreter::new(contract.clone());
+        for (method, expected) in [("mint", 5), ("mint", 10), ("burn", 8)] {
+            let outcome = interpreter.call(method, &[], &caller).unwrap();
+            assert_eq!(outcome.events[0].data, vec![Value::UInt(expected)]);
+        }
+
+        // Minting outside a matching role guard does not compile, and the
+        // generated exports' names are reserved.
+        let mut unguarded = token_contract();
+        unguarded.handlers[0].by = CallerSpec::Anyone;
+        assert!(compile_core_contract(&unguarded)
+            .unwrap_err()
+            .contains("Cap<Minter>"));
+        let mut clash = token_contract();
+        clash.handlers[2].name = "init".to_string();
+        assert!(compile_core_contract(&clash)
+            .unwrap_err()
+            .contains("refuses handler named `init`"));
+    }
+
     #[test]
     fn revert_records_reason_and_stops_execution() {
         let contract = contract_with(
@@ -6655,14 +7410,15 @@ mod tests {
             .unwrap_err()
             .contains("does not support handler parameter type"));
 
-        let mut actor = base();
-        actor.handlers[0].by = CallerSpec::Actor("owner".to_string());
-        assert!(compile_core_contract(&actor)
+        let mut undeclared = base();
+        undeclared.handlers[0].by = CallerSpec::Role("Owner".to_string());
+        assert!(compile_core_contract(&undeclared)
             .unwrap_err()
-            .contains("only supports handler guards"));
+            .contains("undeclared role `Owner`"));
 
         let mut sending = base();
         sending.handlers[0].sends.push(SendMessage {
+            args: vec![],
             route: "ping".to_string(),
             recipient: Operand::Lit(Literal::Text("0xabc".to_string())),
             value: Some(AssetTransfer {
@@ -6687,7 +7443,7 @@ mod tests {
         );
         assert!(compile_core_contract(&mint)
             .unwrap_err()
-            .contains("linear asset"));
+            .contains("undeclared asset `Coin`"));
 
         // Payment reads the BaaLS call value (zero in local simulation).
         let payment = contract_with(
@@ -6727,7 +7483,7 @@ mod tests {
             ));
         assert!(compile_core_contract(&burn)
             .unwrap_err()
-            .contains("linear asset burning"));
+            .contains("needs capability Cap<Minter>"));
 
         let unsupported_key = CoreContract::new("Test")
             .with_storage(vec![StorageField {

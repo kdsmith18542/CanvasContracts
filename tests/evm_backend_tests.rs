@@ -546,6 +546,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         Effect::Send("native".to_string()),
     ];
     payout.sends = vec![SendMessage {
+        args: vec![],
         route: "native".to_string(),
         recipient: Operand::Param(0),
         value: Some(AssetTransfer {
@@ -601,6 +602,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
             .with_handler(bad)
     };
     let route_call = with_send(SendMessage {
+        args: vec![],
         route: "notify".to_string(),
         recipient: Operand::Param(0),
         value: None,
@@ -617,6 +619,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .contains("function _canvasCallRoute(address recipient, bytes4 selector) internal"));
     assert!(!compiled_route.source.contains("_canvasSendNative"));
     let route_with_value = with_send(SendMessage {
+        args: vec![],
         route: "notify".to_string(),
         recipient: Operand::Param(0),
         value: Some(AssetTransfer {
@@ -629,6 +632,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .to_string()
         .contains("only the `native` route supports value transfers"));
     let invalid_route = with_send(SendMessage {
+        args: vec![],
         route: "not a selector".to_string(),
         recipient: Operand::Param(0),
         value: None,
@@ -638,6 +642,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .to_string()
         .contains("send route"));
     let text_route_recipient = with_send(SendMessage {
+        args: vec![],
         route: "notify".to_string(),
         recipient: Operand::Lit(Literal::Text("0xrecipient".to_string())),
         value: None,
@@ -647,6 +652,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .to_string()
         .contains("route call recipient must be address-typed"));
     let valueless_native = with_send(SendMessage {
+        args: vec![],
         route: "native".to_string(),
         recipient: Operand::Param(0),
         value: None,
@@ -656,6 +662,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .to_string()
         .contains("value-less native message"));
     let wrong_asset = with_send(SendMessage {
+        args: vec![],
         route: "native".to_string(),
         recipient: Operand::Param(0),
         value: Some(AssetTransfer {
@@ -668,6 +675,7 @@ fn native_send_generates_helper_lock_and_write_modifiers() {
         .to_string()
         .contains("only the `Native` asset"));
     let text_recipient = with_send(SendMessage {
+        args: vec![],
         route: "native".to_string(),
         recipient: Operand::Lit(Literal::Text("0xrecipient".to_string())),
         value: Some(AssetTransfer {

@@ -189,6 +189,7 @@ fn flag_contract(map: &str, poke_target: Option<&str>) -> canvas_contracts::core
     if let Some(target) = poke_target {
         let mut poke = handler("poke", vec![Effect::Send("set".to_string())], vec![]);
         poke.sends.push(SendMessage {
+            args: vec![],
             route: "set".to_string(),
             recipient: Operand::Lit(Literal::Text(target.to_string())),
             value: None,
@@ -327,6 +328,7 @@ fn vault_contract(
         sends: vec![],
     };
     let value_send = |route: &str, to: &str, amount: u128| SendMessage {
+        args: vec![],
         route: route.to_string(),
         recipient: Operand::Lit(Literal::Text(to.to_string())),
         value: Some(AssetTransfer {
@@ -476,6 +478,165 @@ fn local_node_moves_value_through_contract_sends_and_broadcasts_contract_events(
         assert!(!refused.success, "only {drained} left to pay 300 from");
         assert_eq!(contract_balance(&vault), drained);
         assert_eq!(client.account_balance(&payee).unwrap(), 900);
+    })
+    .pipe_unwind();
+
+    let _ = manager.shutdown();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// `mint` by role `Minter`: adds 5 to the caller's balance and emits it.
+fn minter_contract() -> canvas_contracts::core::CoreContract {
+    use canvas_contracts::core::{
+        AssetDecl, AssetKind, CallerSpec, CoreContract, CoreType, ExprKind, Handler, Literal,
+        Operand, Stmt, StorageField, ValueId,
+    };
+    let var = |id| Operand::Var(ValueId(id));
+    CoreContract::new("Token")
+        .with_assets(vec![AssetDecl {
+            name: "Coin".to_string(),
+            kind: AssetKind::Coin,
+        }])
+        .with_roles(&["Minter"])
+        .with_storage(vec![StorageField {
+            name: "balances".to_string(),
+            ty: CoreType::Map {
+                key: Box::new(CoreType::Text),
+                value: Box::new(CoreType::Asset("Coin".to_string())),
+                max_entries: None,
+            },
+        }])
+        .with_handler(Handler {
+            name: "mint".to_string(),
+            by: CallerSpec::Role("Minter".to_string()),
+            uses: vec![],
+            in_state: None,
+            next_state: None,
+            params: vec![],
+            body: vec![
+                Stmt::Bind {
+                    result: ValueId(0),
+                    linear: false,
+                    expr: ExprKind::CallerAddress,
+                },
+                Stmt::Bind {
+                    result: ValueId(1),
+                    linear: true,
+                    expr: ExprKind::AssetMint {
+                        asset: "Coin".to_string(),
+                        cap: "Minter".to_string(),
+                        amount: Operand::Lit(Literal::UInt(5)),
+                    },
+                },
+                Stmt::PutStorage {
+                    map: "balances".to_string(),
+                    key: var(0),
+                    value: var(1),
+                },
+                Stmt::Bind {
+                    result: ValueId(2),
+                    linear: false,
+                    expr: ExprKind::StorageGet {
+                        map: "balances".to_string(),
+                        key: var(0),
+                    },
+                },
+                Stmt::Emit {
+                    event: "Minted".to_string(),
+                    data: vec![var(2)],
+                },
+            ],
+            sends: vec![],
+        })
+}
+
+#[test]
+#[ignore = "requires CANVAS_BAALSD_PATH pointing at a built baalsd"]
+fn local_node_deployer_is_admin_and_role_guards_hold() {
+    use canvas_contracts::adapter::{BaaLSAdapter, LedgerAdapter};
+    use canvas_contracts::core::wasm_backend::compile_core_contract;
+
+    assert!(
+        std::env::var("CANVAS_BAALSD_PATH").is_ok(),
+        "set CANVAS_BAALSD_PATH to an absolute baalsd path"
+    );
+    const PORT: u16 = 18094;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.app.data_dir = data.path().to_path_buf();
+    config.baals.enable_local_node = true;
+    config.baals.local_node_port = PORT;
+    config.baals.node_url = format!("http://127.0.0.1:{PORT}");
+
+    let mut manager = BaalsNodeManager::new(&config).unwrap();
+    manager.initialize().expect("baalsd should start");
+    let client = HttpBaalsClient::new(&config).unwrap();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if client.get_block_info(0).is_ok() {
+            break;
+        }
+    }
+    let operator_key =
+        hex::encode(std::fs::read(data.path().join("baals-node").join("consensus.key")).unwrap());
+    let fund = |seed: u8| -> (String, String) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let account = hex::encode(signing.verifying_key().to_bytes());
+        client
+            .create_account(&account, 1_000_000_000, &operator_key)
+            .expect("local node should fund the key");
+        (hex::encode(signing.to_bytes()), account)
+    };
+    let (admin_key, admin) = fund(77);
+    let (outsider_key, outsider) = fund(78);
+    let adapter = BaaLSAdapter::new(&config).unwrap();
+
+    let result = (|| {
+        let module = compile_core_contract(&minter_contract()).unwrap();
+        assert!(module.exports.contains(&"init".to_string()));
+        // The deploy carries an init payload, so `init` makes the deployer
+        // admin inside the deploy transaction.
+        let token = client
+            .deploy_contract(&module.wasm_bytes, serde_json::Value::Null, &admin_key)
+            .unwrap()
+            .contract_address;
+        let call = |key: &str, method: &str, args: Vec<serde_json::Value>| {
+            adapter.call_contract(&token, method, args, key).unwrap()
+        };
+        // BaaLS reports reverts without the contract's reason; the reasons
+        // (ALREADY_INITIALIZED, UNAUTHORIZED, NOT_ADMIN) are checked in the
+        // back end's simulator tests.
+        let refused = |key: &str, method: &str, args: Vec<serde_json::Value>, _reason: &str| {
+            let outcome = call(key, method, args);
+            assert!(!outcome.success, "{method} should be refused");
+        };
+        let grant = |account: &str| {
+            vec![
+                serde_json::json!("Minter"),
+                serde_json::json!(account.to_string()),
+            ]
+        };
+
+        refused(&outsider_key, "init", vec![], "ALREADY_INITIALIZED");
+        refused(&admin_key, "mint", vec![], "UNAUTHORIZED");
+        refused(&outsider_key, "grant_role", grant(&outsider), "NOT_ADMIN");
+
+        let granted = call(&admin_key, "grant_role", grant(&admin));
+        assert!(granted.success, "{:?}", granted.output);
+        let minted = call(&admin_key, "mint", vec![]);
+        assert!(minted.success, "{:?}", minted.output);
+        refused(&outsider_key, "mint", vec![], "UNAUTHORIZED");
+
+        let granted = call(&admin_key, "grant_role", grant(&outsider));
+        assert!(granted.success, "{:?}", granted.output);
+        let minted = call(&outsider_key, "mint", vec![]);
+        assert!(minted.success, "{:?}", minted.output);
+
+        let revoked = call(&admin_key, "revoke_role", grant(&outsider));
+        assert!(revoked.success, "{:?}", revoked.output);
+        refused(&outsider_key, "mint", vec![], "UNAUTHORIZED");
     })
     .pipe_unwind();
 

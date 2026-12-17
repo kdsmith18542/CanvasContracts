@@ -635,6 +635,7 @@ fn expected_escrow_core() -> CoreContract {
                 },
             ],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: param_op(0),
                 value: Some(AssetTransfer {
@@ -2892,6 +2893,7 @@ contract PaymentContract {
     assert_eq!(
         refund.sends,
         vec![SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: param_op(0),
             value: Some(AssetTransfer {
@@ -2937,6 +2939,7 @@ contract PaymentContract {
     assert_eq!(
         outcome.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xbuyer".to_string()),
             asset: Some("Native".to_string()),
@@ -3525,6 +3528,7 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
         params: vec![param("to", addr_ty())],
         body: vec![],
         sends: vec![SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: param_op(0),
             value: None,
@@ -3542,6 +3546,7 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
         params: vec![],
         body: vec![],
         sends: vec![SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Operand::Lit(Literal::UInt(5)),
             value: None,
@@ -3559,6 +3564,7 @@ fn core_to_text_refuses_forms_ccl_cannot_represent() {
         params: vec![param("amount", uint_ty())],
         body: vec![],
         sends: vec![SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: param_op(0),
             value: Some(AssetTransfer {
@@ -3614,6 +3620,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         notify.sends[0],
         SendMessage {
+            args: vec![],
             route: "notify".to_string(),
             recipient: param_op(0),
             value: None,
@@ -3623,6 +3630,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         ping.sends[0],
         SendMessage {
+            args: vec![],
             route: "ping".to_string(),
             recipient: Operand::Lit(Literal::Text("0xcontract".to_string())),
             value: None,
@@ -3632,6 +3640,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         pay.sends[0],
         SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: param_op(0),
             value: Some(AssetTransfer {
@@ -3659,6 +3668,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         pay_sender.sends[0],
         SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: var(0),
             value: Some(AssetTransfer {
@@ -3671,6 +3681,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         donate.sends[0],
         SendMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Operand::Lit(Literal::Text("0xcharity".to_string())),
             value: Some(AssetTransfer {
@@ -3688,6 +3699,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         notified.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "notify".to_string(),
             recipient: Value::Text("0xabc".to_string()),
             asset: None,
@@ -3698,6 +3710,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         pinged.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "ping".to_string(),
             recipient: Value::Text("0xcontract".to_string()),
             asset: None,
@@ -3714,6 +3727,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         paid.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xbob".to_string()),
             asset: Some("Native".to_string()),
@@ -3730,6 +3744,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         sender_pay.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xalice".to_string()),
             asset: Some("Native".to_string()),
@@ -3744,6 +3759,7 @@ fn messaging_sends_parse_print_lower_and_execute() {
     assert_eq!(
         donated.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xcharity".to_string()),
             asset: Some("Native".to_string()),

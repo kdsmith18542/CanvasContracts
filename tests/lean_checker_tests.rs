@@ -243,6 +243,7 @@ fn escrow_contract() -> CoreContract {
                 },
             ],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: param_op(0),
                 value: Some(AssetTransfer {
@@ -568,6 +569,7 @@ fn valid_types_contract() -> CoreContract {
             params: vec![param("to", addr_ty()), param("amount", uint_ty())],
             body: vec![bind(0, true, ExprKind::Param { index: 1 })],
             sends: vec![SendMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: param_op(0),
                 value: Some(AssetTransfer {

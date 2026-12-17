@@ -110,6 +110,7 @@ pub struct OutgoingMessage {
     pub recipient: Value,
     pub asset: Option<String>,
     pub amount: Option<u128>,
+    pub args: Vec<Value>,
 }
 
 /// An event emitted by a handler.
@@ -1039,7 +1040,13 @@ impl Frame<'_> {
             }
             None => (None, None),
         };
+        let args = send
+            .args
+            .iter()
+            .map(|arg| self.operand(arg))
+            .collect::<Result<Vec<_>, _>>()?;
         self.sends.push(OutgoingMessage {
+            args,
             route: send.route.clone(),
             recipient,
             asset,
@@ -1486,6 +1493,7 @@ mod tests {
                     },
                 ],
                 sends: vec![SendMessage {
+                    args: vec![],
                     route: "native".to_string(),
                     recipient: Operand::Param(0),
                     value: Some(AssetTransfer {
@@ -1535,6 +1543,7 @@ mod tests {
         assert_eq!(
             outcome.sends,
             vec![OutgoingMessage {
+                args: vec![],
                 route: "native".to_string(),
                 recipient: text("seller"),
                 asset: Some("Native".to_string()),

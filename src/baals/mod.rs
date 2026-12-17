@@ -718,7 +718,7 @@ impl BaalsClient for HttpBaalsClient {
             ));
         }
         let signing_key = decode_signing_key(private_key)?;
-        let init_payload = encode_init_payload(&constructor_args)?;
+        let init_payload = deploy_init_payload(wasm_bytes, &constructor_args)?;
         let gas_limit = self.config.baals.deploy_gas_limit;
         let (tx_hash, receipt) = self.submit_signed(&signing_key, gas_limit, |header| {
             tx::ContractDeployTx {
@@ -1158,6 +1158,35 @@ impl BaalsNodeManager {
 /// Init payload for deploy. No constructor arguments means no init call: the
 /// node only runs `init` when the payload is non-empty.
 /// Constructor arguments as the deploy's init payload (JSON bytes), or none.
+/// BaaLS runs a contract's `init` export at deploy only when the deploy
+/// carries a non-empty init payload. Modules that export `init` (Canvas
+/// emits one to make the deployer admin) always get one, so `init` runs in
+/// the deploy transaction and nobody else can call it first.
+fn deploy_init_payload(
+    wasm_bytes: &[u8],
+    constructor_args: &serde_json::Value,
+) -> CanvasResult<Option<Vec<u8>>> {
+    let payload = encode_init_payload(constructor_args)?;
+    if payload.as_ref().is_some_and(|bytes| !bytes.is_empty()) || !exports_init(wasm_bytes) {
+        return Ok(payload);
+    }
+    Ok(Some(b"{}".to_vec()))
+}
+
+fn exports_init(wasm_bytes: &[u8]) -> bool {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(wasmparser::Payload::ExportSection(reader)) = payload else {
+            continue;
+        };
+        for export in reader.into_iter().flatten() {
+            if export.name == "init" && matches!(export.kind, wasmparser::ExternalKind::Func) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn encode_init_payload(constructor_args: &serde_json::Value) -> CanvasResult<Option<Vec<u8>>> {
     if constructor_args.is_null() {
         return Ok(None);
@@ -1225,6 +1254,27 @@ mod tests {
         let mut config = Config::default();
         config.baals.node_url = String::new();
         assert!(create_client(&config).is_err());
+    }
+
+    #[test]
+    fn test_modules_exporting_init_always_get_an_init_payload() {
+        let with_init = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "init") (param i32 i32) (result i32) i32.const 0))"#,
+        )
+        .unwrap();
+        let without = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
+        let none = serde_json::Value::Null;
+        assert_eq!(
+            deploy_init_payload(&with_init, &none).unwrap(),
+            Some(b"{}".to_vec())
+        );
+        assert_eq!(deploy_init_payload(&without, &none).unwrap(), None);
+        let args = serde_json::json!({"a": 1});
+        assert_eq!(
+            deploy_init_payload(&with_init, &args).unwrap(),
+            Some(br#"{"a":1}"#.to_vec())
+        );
     }
 
     #[test]

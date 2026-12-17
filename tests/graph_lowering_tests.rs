@@ -2290,6 +2290,7 @@ fn transfer_value_lowers_to_native_send_with_sender_recipient() {
     assert_eq!(
         outcome.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xalice".to_string()),
             asset: Some("Native".to_string()),
@@ -2399,6 +2400,7 @@ fn transfer_value_amount_resolves_connected_arithmetic_and_property_recipient() 
     assert_eq!(
         outcome.sends,
         vec![OutgoingMessage {
+            args: vec![],
             route: "native".to_string(),
             recipient: Value::Text("0xrecipient".to_string()),
             asset: Some("Native".to_string()),
@@ -2531,12 +2533,14 @@ fn call_contract_lowers_to_valueless_messages_with_text_or_sender_recipients() {
         outcome.sends,
         vec![
             OutgoingMessage {
+                args: vec![],
                 route: "ping".to_string(),
                 recipient: Value::Text("0xaaa".to_string()),
                 asset: None,
                 amount: None,
             },
             OutgoingMessage {
+                args: vec![],
                 route: "pong".to_string(),
                 recipient: Value::Text("0xcaller".to_string()),
                 asset: None,
