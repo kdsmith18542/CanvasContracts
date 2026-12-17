@@ -87,12 +87,28 @@ const SEND_NO_ARGS: [u8; 8] = [0; 8];
 const SEND_BAD_RECIPIENT: &str = "send recipient is not a 32-byte BaaLS contract id";
 const SEND_BAD_PAYEE: &str = "payment recipient is not a 32-byte BaaLS wallet key";
 const SEND_AMOUNT_TOO_LARGE: &str = "send amount exceeds the BaaLS value range";
+
 /// The asset a BaaLS chain moves natively; contract-declared assets live in
 /// contract storage and have no host transfer.
 const NATIVE_ASSET: &str = "Native";
 /// Route of a plain payment (the graph's TransferValue node): the recipient is
 /// a wallet, paid with `baals_transfer_value` instead of a contract call.
 const NATIVE_ROUTE: &str = "native";
+
+/// Export tail for a handler with a result: the low 8 bytes, then the high
+/// limb and a 16-byte length when the result does not fit 64 bits.
+const WIDE_RESULT_TAIL: &str = "    i64.store\n    global.get $result_wide\n    if (result i32)\n      i32.const 8\n      global.get $result_high\n      i64.store\n      i32.const 16\n    else\n      i32.const 8\n    end\n  )\n";
+
+/// The operand a handler returns: the last top-level `GraphResult` emit with
+/// one value (what CCL `return` lowers to).
+fn handler_result_operand(handler: &Handler) -> Option<Operand> {
+    handler.body.iter().rev().find_map(|stmt| match stmt {
+        Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
+            Some(data[0].clone())
+        }
+        _ => None,
+    })
+}
 
 /// Whether a send is a plain native payment to a wallet.
 /// `$send_arg_size(slot)` and `$send_arg_write(slot, pos) -> pos'`: one
@@ -661,6 +677,9 @@ struct Backend<'a> {
     /// an 8-byte result buffer (0 until used).
     view_callee_buf: u32,
     view_out_buf: u32,
+    /// Some handler returns a result: declare `$result_wide`/`$result_high`
+    /// so a uint/int outside 64 bits is returned as 16 bytes, not truncated.
+    wide_results: bool,
     access_control: bool,
     /// Buffer for role membership keys.
     role_key_buf: u32,
@@ -704,6 +723,7 @@ impl<'a> Backend<'a> {
             send_args_used: false,
             view_callee_buf: 0,
             view_out_buf: 0,
+            wide_results: false,
             access_control: false,
             role_key_buf: 0,
             account_buf: 0,
@@ -816,6 +836,11 @@ impl<'a> Backend<'a> {
                 Ok(())
             }
             Operand::Lit(literal) => {
+                // An int literal needs the int return path and helpers just
+                // like a `Const` int binding.
+                if matches!(literal, Literal::Int(_)) {
+                    self.int_used = true;
+                }
                 self.intern_literal(literal)?;
                 Ok(())
             }
@@ -961,6 +986,9 @@ impl<'a> Backend<'a> {
                 param_slots.push(self.alloc_static(SLOT_SIZE, 8)?);
             }
             self.handler_params.push(param_slots);
+            if handler_result_operand(handler).is_some() {
+                self.wide_results = true;
+            }
             if handler.in_state.is_some() || handler.next_state.is_some() {
                 self.typestate_used = true;
                 self.hosts.insert(HostFn::StorageRead);
@@ -1165,7 +1193,7 @@ impl<'a> Backend<'a> {
                 }
                 if self.view_callee_buf == 0 {
                     self.view_callee_buf = self.alloc_static(32, 8)?;
-                    self.view_out_buf = self.alloc_static(8, 8)?;
+                    self.view_out_buf = self.alloc_static(16, 8)?;
                 }
                 self.hosts.insert(HostFn::ViewContract);
                 self.hosts.insert(HostFn::Revert);
@@ -1378,6 +1406,10 @@ impl<'a> Backend<'a> {
             "  (global $heap (mut i32) (i32.const {}))\n",
             heap_base
         ));
+        if self.wide_results {
+            wat.push_str("  (global $result_wide (mut i32) (i32.const 0))\n");
+            wat.push_str("  (global $result_high (mut i64) (i64.const 0))\n");
+        }
         if !image.is_empty() {
             wat.push_str(&format!("  (data (i32.const {}) \"", SLOT_BASE));
             for byte in &image {
@@ -1676,9 +1708,15 @@ impl<'a> Backend<'a> {
         out.push_str("    (local $t0 i32) (local $t1 i32) (local $t2 i32) (local $ev_pos i32)\n");
         self.emit_handler_body(&mut out, 0)?;
         out.push_str("  )\n");
+        let tail = if handler_result_operand(&self.contract.handlers[0]).is_some() {
+            WIDE_RESULT_TAIL
+        } else {
+            "    i64.store\n    i32.const 8\n  )\n"
+        };
         out.push_str(
-            "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const 0\n    call $main_impl\n    i64.store\n    i32.const 8\n  )\n",
+            "  (func (export \"main\") (param $args_ptr i32) (param $args_len i32) (result i32)\n    i32.const 0\n    call $main_impl\n",
         );
+        out.push_str(tail);
         Ok(out)
     }
 
@@ -1710,9 +1748,14 @@ impl<'a> Backend<'a> {
         if has_params {
             out.push_str("    local.get $args_ptr\n    local.get $args_len\n");
         }
-        out.push_str(&format!(
-            "    call $handler_{index}_impl\n    i64.store\n    i32.const 8\n  )\n"
-        ));
+        out.push_str(&format!("    call $handler_{index}_impl\n"));
+        out.push_str(
+            if handler_result_operand(&self.contract.handlers[index]).is_some() {
+                WIDE_RESULT_TAIL
+            } else {
+                "    i64.store\n    i32.const 8\n  )\n"
+            },
+        );
         Ok(out)
     }
 
@@ -1758,15 +1801,22 @@ impl<'a> Backend<'a> {
         for send in &handler.sends {
             self.emit_send(out, send)?;
         }
-        // Return the last top-level GraphResult operand when it is a uint or bool.
-        let result_operand = handler.body.iter().rev().find_map(|stmt| match stmt {
-            Stmt::Emit { event, data } if event == RESULT_EVENT && data.len() == 1 => {
-                Some(data[0].clone())
-            }
-            _ => None,
-        });
-        if let Some(operand) = result_operand {
+        // Return the last top-level GraphResult operand when it is a uint,
+        // bool or int. A uint or int outside 64 bits also records its high
+        // limb, and the export returns all 16 bytes instead of truncating.
+        if let Some(operand) = handler_result_operand(handler) {
             let addr = self.operand_addr(&operand)?;
+            out.push_str(&format!(
+                "    i32.const {addr}\n    i32.load offset=16\n    i32.const {TAG_UINT}\n    i32.eq\n    i32.const {addr}\n    i64.load offset=8\n    i64.const 0\n    i64.ne\n    i32.and\n"
+            ));
+            if self.int_used {
+                out.push_str(&format!(
+                    "    i32.const {addr}\n    i32.load offset=16\n    i32.const {TAG_INT}\n    i32.eq\n    i32.const {addr}\n    i64.load offset=8\n    i32.const {addr}\n    i64.load\n    i64.const 63\n    i64.shr_s\n    i64.ne\n    i32.and\n    i32.or\n"
+                ));
+            }
+            out.push_str(&format!(
+                "    global.set $result_wide\n    i32.const {addr}\n    i64.load offset=8\n    global.set $result_high\n"
+            ));
             if self.int_used {
                 out.push_str(&format!(
                     "    (if (result i64)\n      (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_UINT}))\n      (then (i64.load (i32.const {addr})))\n      (else\n        (if (result i64)\n          (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_BOOL}))\n          (then (i64.load (i32.const {addr})))\n          (else\n            (if (result i64)\n              (i32.eq (i32.load offset=16 (i32.const {addr})) (i32.const {TAG_INT}))\n              (then (i64.load (i32.const {addr})))\n              (else (i64.const 0)))))))\n"
@@ -1884,10 +1934,11 @@ impl<'a> Backend<'a> {
     }
 
     /// `ContractView`: decodes the 64-hex contract id, calls the method
-    /// read-only through `env.baals_view_contract` and stores its 8-byte
-    /// result (a Canvas handler's return value) typed as `returns`. Any
-    /// failure, a bad id, or a result of the wrong size or bool range
-    /// reverts with `VIEW_FAILED`, like the interpreter.
+    /// read-only through `env.baals_view_contract` and stores its result (a
+    /// Canvas handler's return value: 8 bytes, or 16 for a uint/int beyond
+    /// 64 bits) typed as `returns`. Any failure, a bad id, or a result of the
+    /// wrong size or bool range reverts with `VIEW_FAILED`, like the
+    /// interpreter.
     #[allow(clippy::too_many_arguments)]
     fn emit_contract_view(
         &self,
@@ -1914,26 +1965,33 @@ impl<'a> Backend<'a> {
         out.push_str(&fail);
         let args_wat = self.emit_call_args(out, pad, args)?;
         let method_ptr = self.blob_ptr(method.as_bytes());
+        // $t2 = result length: 8 bytes, or 16 for a uint/int beyond 64 bits.
         out.push_str(&format!(
-            "{pad}i32.const {callee}\n{pad}i32.const 32\n{pad}i32.const {method_ptr}\n{pad}i32.const {}\n{args_wat}{pad}i32.const {result}\n{pad}i32.const 8\n{pad}call $view_contract\n{pad}i32.const 8\n{pad}i32.ne\n",
+            "{pad}i32.const {callee}\n{pad}i32.const 32\n{pad}i32.const {method_ptr}\n{pad}i32.const {}\n{args_wat}{pad}i32.const {result}\n{pad}i32.const 16\n{pad}call $view_contract\n{pad}local.tee $t2\n{pad}i32.const 8\n{pad}i32.ne\n{pad}local.get $t2\n{pad}i32.const 16\n{pad}i32.ne\n{pad}i32.and\n",
             method.len()
         ));
         out.push_str(&fail);
+        let wide = format!("{pad}local.get $t2\n{pad}i32.const 16\n{pad}i32.eq\n");
         let (tag, high) = match returns {
             CoreType::Int { .. } => (
                 TAG_INT,
                 format!(
-                    "{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.const 63\n{pad}i64.shr_s\n"
+                    "{wide}{pad}if (result i64)\n{pad}  i32.const {result}\n{pad}  i64.load offset=8\n{pad}else\n{pad}  i32.const {result}\n{pad}  i64.load\n{pad}  i64.const 63\n{pad}  i64.shr_s\n{pad}end\n"
                 ),
             ),
             CoreType::Bool => {
                 out.push_str(&format!(
-                    "{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.const 1\n{pad}i64.gt_u\n"
+                    "{pad}local.get $t2\n{pad}i32.const 8\n{pad}i32.ne\n{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.const 1\n{pad}i64.gt_u\n{pad}i32.or\n"
                 ));
                 out.push_str(&fail);
                 (TAG_BOOL, format!("{pad}i64.const 0\n"))
             }
-            _ => (TAG_UINT, format!("{pad}i64.const 0\n")),
+            _ => (
+                TAG_UINT,
+                format!(
+                    "{wide}{pad}if (result i64)\n{pad}  i32.const {result}\n{pad}  i64.load offset=8\n{pad}else\n{pad}  i64.const 0\n{pad}end\n"
+                ),
+            ),
         };
         out.push_str(&format!(
             "{pad}i32.const {dest}\n{pad}i32.const {result}\n{pad}i64.load\n{pad}i64.store\n{pad}i32.const {dest}\n{high}{pad}i64.store offset=8\n{pad}i32.const {dest}\n{pad}i32.const {tag}\n{pad}i32.store offset=16\n"
@@ -4706,6 +4764,33 @@ mod tests {
     }
 
     #[test]
+    fn results_beyond_64_bits_return_16_bytes() {
+        let returning = |value: Literal| {
+            CoreContract::new("Result").with_handler(named_handler(
+                "get",
+                vec![Stmt::Emit {
+                    event: RESULT_EVENT.to_string(),
+                    data: vec![Operand::Lit(value)],
+                }],
+            ))
+        };
+        let run = |value: Literal| {
+            let wasm = compile_core_contract(&returning(value)).unwrap().wasm_bytes;
+            run_callee(&wasm, "get", &[0u8; 8]).unwrap()
+        };
+        assert_eq!(run(Literal::UInt(u64::MAX as u128)), u64::MAX.to_le_bytes());
+        assert_eq!(run(Literal::UInt(1u128 << 64)), (1u128 << 64).to_le_bytes());
+        assert_eq!(run(Literal::UInt(u128::MAX)), u128::MAX.to_le_bytes());
+        assert_eq!(run(Literal::Int(-5)), (-5i64).to_le_bytes());
+        assert_eq!(run(Literal::Int(i64::MIN as i128)), i64::MIN.to_le_bytes());
+        let below = i64::MIN as i128 - 1;
+        assert_eq!(run(Literal::Int(below)), below.to_le_bytes());
+        let above = i64::MAX as i128 + 1;
+        assert_eq!(run(Literal::Int(above)), above.to_le_bytes());
+        assert_eq!(run(Literal::Bool(true)), 1u64.to_le_bytes());
+    }
+
+    #[test]
     fn contract_views_return_the_callees_typed_result() {
         // Oracle.quote(x) returns x + 1; Oracle.negate(x) returns 0 - x;
         // Oracle.even(x) returns x == 4; Oracle.fail() reverts.
@@ -4825,6 +4910,19 @@ mod tests {
         assert_eq!(host.views[0].0, hex::decode(CALLEE_HEX).unwrap());
         assert_eq!(host.views[0].1, "quote");
         assert_eq!(output, 42u64.to_le_bytes());
+
+        // A u128 beyond 64 bits crosses the view intact (16-byte result).
+        let big = (1u128 << 100) + 7;
+        let (host, output) = run_view(
+            &viewer(
+                "quote",
+                vec![Operand::Lit(Literal::UInt(big))],
+                uint.clone(),
+            ),
+            &oracle,
+        );
+        assert_eq!(host.revert, None);
+        assert_eq!(output, (big + 1).to_le_bytes());
 
         let (host, output) = run_view(
             &viewer(

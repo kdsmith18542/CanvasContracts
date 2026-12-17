@@ -502,13 +502,14 @@ fn hostile_profile_valid_modules_fail_closed_under_fuel() {
     )];
     assert_execution_refused("infinite loop", &infinite.build(), "Execution failed");
 
-    // Wrong result length (not the 8-byte i64 the BaaLS ABI expects).
+    // Wrong result length (neither the 8-byte word nor the 16-byte wide
+    // result the BaaLS ABI allows).
     let mut wrong_len = TestModule::valid();
-    wrong_len.bodies = vec![(vec![], vec![Instruction::I32Const(16), Instruction::End])];
+    wrong_len.bodies = vec![(vec![], vec![Instruction::I32Const(12), Instruction::End])];
     assert_execution_refused(
         "wrong result length",
         &wrong_len.build(),
-        "Expected an 8-byte i64 result",
+        "Expected an 8- or 16-byte result",
     );
 
     // Unreachable trap.

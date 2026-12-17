@@ -170,9 +170,13 @@ impl LedgerAdapter for BaaLSAdapter {
             .client
             .query_contract(contract_address, function_name, &payload)?;
         let mut response = serde_json::json!({ "result_hex": hex::encode(&result) });
-        // CoreIR handlers return their result as an 8-byte little-endian word.
+        // CoreIR handlers return their result as an 8-byte little-endian
+        // word, or 16 bytes for a uint/int beyond 64 bits.
         if let Ok(word) = <[u8; 8]>::try_from(result.as_slice()) {
             response["result_u64"] = serde_json::json!(u64::from_le_bytes(word));
+        } else if let Ok(wide) = <[u8; 16]>::try_from(result.as_slice()) {
+            response["result_u128"] = serde_json::json!(u128::from_le_bytes(wide).to_string());
+            response["result_i128"] = serde_json::json!(i128::from_le_bytes(wide).to_string());
         }
         Ok(response)
     }

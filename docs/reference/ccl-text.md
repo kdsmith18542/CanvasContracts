@@ -153,8 +153,10 @@ contract <Name> {
     a bounded `Map<K, V, N>` at capacity aborts with `map_full` (updates to an
     existing key and inserts after a `take` frees an entry succeed);
   - `emit <Event>(<arg>, ...)`;
-  - `return <expr>` — the handler's result, the 8-byte little-endian word a
-    BaaLS caller, query or `view_*` call receives (`uint`, `int` or `bool`).
+  - `return <expr>` — the handler's result, the little-endian word a BaaLS
+    caller, query or `view_*` call receives (`uint`, `int` or `bool`): 8
+    bytes, or 16 for a `uint` of 2^64 or more or an `int` outside the i64
+    range, so large values are never truncated.
     Only allowed as the last top-level statement; it lowers to
     `Emit { event: "GraphResult", data: [<expr>] }` and adds
     `uses emit(GraphResult)` if it is missing (a handler with no other
@@ -237,8 +239,8 @@ contract <Name> {
     write storage, send messages or move value, so it cannot reenter state.
     A failing callee, a missing method or a result of another type reverts
     with `VIEW_FAILED`. It compiles to `env.baals_view_contract` and is
-    refused by the EVM back end for now. Callee results are 8 bytes, so
-    `view_uint` sees at most the low 64 bits of a larger `u128`;
+    refused by the EVM back end for now. Full `u128`/`i128` values cross a
+    view intact (see `return`);
   - `old(expr)` — pre-handler snapshot expression, valid only inside
     `ensures` postconditions (see Specs above).
 - **Payment**: `payment` is the incoming native coin sent with the call

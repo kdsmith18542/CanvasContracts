@@ -3606,10 +3606,15 @@ still open), the rest of the language core and items 8–10.
       whole-handler asset conservation theorem.
     - Live baalsd test: a CCL consumer views a CCL oracle in a query and in
       a transaction; a view of a missing contract fails.
-    - Limits: results are the callee's 8-byte return word, so `view_uint`
-      sees the low 64 bits of a larger `u128`; synchronous calls that change
-      the callee's state remain unsupported by design (sends run after the
-      body).
+    - Handler results are 8 bytes, or 16 for a uint/int beyond 64 bits
+      (previously silently truncated to the low 64 bits). The local
+      simulator reports `result_u128`/`result_i128`/`result_hex` and the
+      BaaLS adapter `result_u128`/`result_i128` for wide results; views read
+      both sizes. A literal `int` result now uses the int return path (it
+      returned 0 before). Golden hashes for `storage_rw` and
+      `dormancy_oracle` were regenerated for this intentional change.
+    - Limit: synchronous calls that change the callee's state remain
+      unsupported by design (sends run after the body).
 
 ## Working Agreements
 

@@ -732,6 +732,9 @@ impl WasmRuntime {
             },
         };
         let entry_ty = entry_func.ty(&store);
+        // A CoreIR handler returns 8 bytes, or 16 for a uint/int beyond 64
+        // bits (then `result` is the low word and the full value is added).
+        let mut wide: Option<[u8; 16]> = None;
         let result = if is_baals_entry(&entry_ty) {
             // BaaLS convention: bincode-encoded Vec<Vec<u8>> args at offset 0,
             // result bytes read back from offset 0.
@@ -759,17 +762,20 @@ impl WasmRuntime {
                     hex::encode(reason)
                 )));
             }
-            if result_len != 8 {
+            if result_len != 8 && result_len != 16 {
                 return Err(CanvasError::Wasm(format!(
-                    "Expected an 8-byte i64 result, contract returned {} bytes",
+                    "Expected an 8- or 16-byte result, contract returned {} bytes",
                     result_len
                 )));
             }
-            let mut out = [0u8; 8];
+            let mut out = [0u8; 16];
             memory
-                .read(&store, 0, &mut out)
+                .read(&store, 0, &mut out[..result_len as usize])
                 .map_err(|e| CanvasError::Wasm(format!("Failed to read result: {}", e)))?;
-            i64::from_le_bytes(out)
+            if result_len == 16 {
+                wide = Some(out);
+            }
+            i64::from_le_bytes(out[..8].try_into().expect("8 bytes"))
         } else if method == "main" && args.is_empty() {
             let main = entry_func
                 .typed::<(), i64>(&store)
@@ -790,8 +796,14 @@ impl WasmRuntime {
         let host_state = store.into_data();
         let events = host_state.events;
 
+        let mut output = serde_json::json!({"result": result});
+        if let Some(bytes) = wide {
+            output["result_hex"] = serde_json::json!(hex::encode(bytes));
+            output["result_u128"] = serde_json::json!(u128::from_le_bytes(bytes).to_string());
+            output["result_i128"] = serde_json::json!(i128::from_le_bytes(bytes).to_string());
+        }
         Ok(SimulationResult {
-            output: serde_json::json!({"result": result}),
+            output,
             gas_used,
             events,
             execution_time,

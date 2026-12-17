@@ -170,7 +170,7 @@ rules that the Lean semantics will define:
   The CoreIR WASM back end calls `env.baals_view_contract`, which runs the
   callee with storage writes, nested calls and value refused and its side
   effects discarded, so a view cannot reenter the caller's state. The view
-  reads the callee's 8-byte result word.
+  reads the callee's result: 8 bytes, or 16 for a uint/int beyond 64 bits.
 - **Linear values:** a value bound with `linear: true` must be consumed exactly
   once by a later operand (storage put, send, merge, burn). Reusing it aborts
   with `LinearUsedTwice`; leaving it unconsumed aborts with `LinearDropped`.
